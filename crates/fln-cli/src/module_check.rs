@@ -2017,13 +2017,25 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
         for def_name in &config.definition_names {
             let label = def_name.to_display_string();
             let Some(sol_info) = sol_env.find(def_name) else {
-                return Err(Failure::new(1, "definition-mismatch", format!("solution closure does not declare definition `{label}`")));
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("solution closure does not declare definition `{label}`"),
+                ));
             };
             let Some(ch_info) = lookup_challenge(def_name) else {
-                return Err(Failure::new(1, "definition-mismatch", format!("challenge closure does not declare definition `{label}`")));
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("challenge closure does not declare definition `{label}`"),
+                ));
             };
             if !is_definition_constant(sol_info) || !is_definition_constant(ch_info) {
-                return Err(Failure::new(1, "definition-mismatch", format!("required definition `{label}` is not a definition in both closures")));
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("required definition `{label}` is not a definition in both closures"),
+                ));
             }
             def_queue.push_back(def_name.clone());
         }
