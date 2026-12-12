@@ -1,0 +1,2268 @@
+//! Heap-planned pattern matrices lowered to the ordinary checked match backend.
+//!
+//! This layer never learns constructors by evaluating a discriminant. It splits
+//! source rows in order, retains all discriminants in checked local bindings,
+//! and leaves constructor typing, coverage and index equations to the existing
+//! elaborator. Every original row has an elaboration witness: a redundant row
+//! cannot hide an ill-typed body when a generated fallback is unnecessary.
+use super::*;
+pub(super) mod arguments;
+mod coverage;
+pub(super) mod definitions;
+mod functions;
+mod literals;
+pub(super) mod named;
+pub(super) mod records;
+use fln_env::constants::ConstantInfo;
+use fln_syntax::source::{ByteSpan, SourceInfo};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Head {
+    relative: bool,
+    name: Name,
+}
+struct Constructor<'a> {
+    head: Head,
+    syntax: Cow<'a, Syntax>,
+    fields: Vec<usize>,
+    /// Labels stay attached to their written fields until the typed backend resolves the head.
+    labels: Vec<Option<Name>>,
+    /// Written with a trailing `..`: `fields` is a prefix, the rest are `_`.
+    ellipsis: bool,
+    record: bool,
+}
+enum Pattern<'a> {
+    Bind(Option<Name>),
+    Named { name: Name, pattern: usize },
+    Constructor(Constructor<'a>),
+    Literal(literals::LiteralPattern<'a>),
+}
+#[derive(Clone)]
+struct Row<'a> {
+    patterns: Vec<usize>,
+    bindings: Vec<(Name, Name)>,
+    named_pattern_columns: HashSet<Name>,
+    body: &'a Syntax,
+    witness: Name,
+}
+struct Matrix<'a> {
+    recursive_root: bool,
+    subjects: Vec<Name>,
+    rows: Vec<Row<'a>>,
+}
+struct Alternative {
+    pattern: Syntax,
+}
+
+fn null(args: Vec<Syntax>) -> Syntax {
+    Syntax::node(Name::from_components(["null"]), args)
+}
+fn atom(text: &str) -> Syntax {
+    Syntax::atom(SourceInfo::None, text)
+}
+pub(super) fn identifier(name: Name) -> Syntax {
+    Syntax::Ident {
+        info: SourceInfo::None,
+        raw_val: ByteSpan::default().into(),
+        val: name,
+        preresolved: Vec::new(),
+    }
+}
+
+/// Generated empty matrix obligations are compiler input. Neither their proof
+/// operation nor their already-bound columns may be replaced by a source macro.
+pub(super) fn prepared_empty_matrix(
+    syntax: &Syntax,
+) -> Result<Option<&[Syntax]>, NatDefinitionElabError> {
+    if syntax.kind() != Some(&parser_kind(&["Term", "flnPreparedEmptyMatrix"])) {
+        return Ok(None);
+    }
+    let [columns] = expect_node(
+        syntax,
+        &parser_kind(&["Term", "flnPreparedEmptyMatrix"]),
+        1,
+        "prepared empty matrix",
+    )?
+    else {
+        return Err(invalid());
+    };
+    let columns = expect_null_args(columns, "prepared empty matrix columns")?;
+    if columns.is_empty()
+        || columns.iter().any(
+            |column| !matches!(column, Syntax::Ident { preresolved, .. } if preresolved.is_empty()),
+        )
+    {
+        return Err(invalid());
+    }
+    Ok(Some(columns))
+}
+/// `..` as a generated pattern's last argument (`Term.ellipsis`).
+fn ellipsis() -> Syntax {
+    Syntax::node(parser_kind(&["Term", "ellipsis"]), vec![atom("..")])
+}
+fn wildcard() -> Syntax {
+    Syntax::node(parser_kind(&["Term", "hole"]), vec![atom("_")])
+}
+fn bind(name: Name, value: Syntax, body: Syntax) -> Syntax {
+    let declaration = Syntax::node(
+        parser_kind(&["Term", "letIdDecl"]),
+        vec![
+            Syntax::node(parser_kind(&["Term", "letId"]), vec![identifier(name)]),
+            null(vec![]),
+            null(vec![]),
+            atom(":="),
+            value,
+        ],
+    );
+    Syntax::node(
+        parser_kind(&["Term", "let"]),
+        vec![
+            atom("let"),
+            Syntax::node(parser_kind(&["Term", "letConfig"]), vec![null(vec![])]),
+            Syntax::node(parser_kind(&["Term", "letDecl"]), vec![declaration]),
+            atom(";"),
+            body,
+        ],
+    )
+}
+fn invalid() -> NatDefinitionElabError {
+    failure(SourceInferenceError::Match(
+        matching::MatchError::InvalidPattern,
+    ))
+}
+fn sequence(syntax: &Syntax) -> Result<Vec<&Syntax>, NatDefinitionElabError> {
+    let elements = expect_null_args(syntax, "pattern matrix columns")?;
+    if elements.is_empty() || elements.len() % 2 == 0 {
+        return Err(invalid());
+    }
+    let mut columns = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        if index % 2 == 0 {
+            columns.push(element);
+        } else {
+            expect_atom(element, ",", "pattern column separator")?;
+        }
+    }
+    Ok(columns)
+}
+fn flat(pattern: &Syntax) -> bool {
+    let variable = |s: &Syntax| {
+        matches!(s, Syntax::Ident { .. }) || s.kind() == Some(&parser_kind(&["Term", "hole"]))
+    };
+    if let Syntax::Node { kind, args, .. } = pattern
+        && kind == &parser_kind(&["Term", "app"])
+    {
+        return matches!(args.as_slice(), [_, Syntax::Node { args, .. }] if args.iter().all(variable));
+    }
+    variable(pattern) || pattern.kind() == Some(&parser_kind(&["Term", "dotIdent"]))
+}
+fn complex(syntax: &Syntax, environment: &Environment) -> bool {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return false;
+    };
+    if kind != &parser_kind(&["Term", "match"]) || args.len() != 6 {
+        return false;
+    }
+    let Ok(discriminants) = expect_null_args(&args[3], "discriminants") else {
+        return false;
+    };
+    if discriminants.len() != 1 {
+        return true;
+    }
+    let Ok(alts) = expect_node(
+        &args[5],
+        &parser_kind(&["Term", "matchAlts"]),
+        1,
+        "alternatives",
+    ) else {
+        return false;
+    };
+    let Ok(alts) = expect_null_args(&alts[0], "alternatives") else {
+        return false;
+    };
+    alts.iter().any(|alt| {
+        let Ok(alt) = expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")
+        else {
+            return false;
+        };
+        let Ok([row]) = expect_null_args(&alt[1], "pattern row") else {
+            return false;
+        };
+        let Ok([pattern]) = expect_null_args(row, "pattern") else {
+            return true;
+        };
+        if !flat(pattern) {
+            return true;
+        }
+        // A catch-all can bind a value of an abstract type without any
+        // inductive-family lookup. Let the matrix compiler retain its checked
+        // input binding and detect redundant rows instead of demanding a
+        // constructor recursor for an otherwise ordinary function argument.
+        match pattern {
+            Syntax::Ident { val, .. } => {
+                !matches!(environment.find(val), Some(ConstantInfo::Ctor(_)))
+                    && val != &Name::from_components(["true"])
+                    && val != &Name::from_components(["false"])
+            }
+            Syntax::Node { kind, .. } => kind == &parser_kind(&["Term", "hole"]),
+            _ => false,
+        }
+    })
+}
+
+/// The element patterns of `⟨p, …⟩`, if `syntax` is one.
+pub(super) fn anonymous_elements(
+    syntax: &Syntax,
+) -> Result<Option<Vec<&Syntax>>, NatDefinitionElabError> {
+    let kind = parser_kind(&["Term", "anonymousCtor"]);
+    if syntax.kind() != Some(&kind) {
+        return Ok(None);
+    }
+    let parts = expect_node(syntax, &kind, 3, "anonymous constructor pattern")?;
+    expect_atom(&parts[0], "⟨", "anonymous constructor opener")?;
+    expect_atom(&parts[2], "⟩", "anonymous constructor closer")?;
+    let items = expect_null_args(&parts[1], "anonymous constructor fields")?;
+    let mut elements = Vec::with_capacity(items.len().div_ceil(2));
+    for (index, item) in items.iter().enumerate() {
+        if index % 2 == 0 {
+            elements.push(item);
+        } else {
+            expect_atom(item, ",", "anonymous constructor separator")?;
+        }
+    }
+    if items.len() % 2 == 0 && !items.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(elements))
+}
+
+/// The head standing for "the only constructor" in a generated match.
+pub(super) fn anonymous_head() -> Syntax {
+    Syntax::node(
+        parser_kind(&["Term", "anonymousCtor"]),
+        vec![atom("⟨"), null(Vec::new()), atom("⟩")],
+    )
+}
+
+/// `if let p := e then a else b` is `match e with | p => a | _ => b` (`termIfLet`'s macro,
+/// `Init/Notation.lean`).
+fn expand_if_let(mut syntax: Syntax, pattern: bool) -> Syntax {
+    let rewrite = !pattern
+        && matches!(&syntax, Syntax::Node { kind, args, .. }
+            if kind == &Name::from_components(["termIfLet"]) && args.len() == 9);
+    if !rewrite {
+        return syntax;
+    }
+    let Syntax::Node { args, .. } = &mut syntax else {
+        unreachable!("checked notation");
+    };
+    let mut take = |index: usize| std::mem::replace(&mut args[index], null(vec![]));
+    let (case, value, yes, no) = (take(2), take(4), take(6), take(8));
+    let alternative = |pattern: Syntax, body: Syntax| {
+        Syntax::node(
+            parser_kind(&["Term", "matchAlt"]),
+            vec![atom("|"), null(vec![null(vec![pattern])]), atom("=>"), body],
+        )
+    };
+    Syntax::node(
+        parser_kind(&["Term", "match"]),
+        vec![
+            atom("match"),
+            null(vec![]),
+            null(vec![]),
+            null(vec![Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![null(vec![]), value],
+            )]),
+            atom("with"),
+            Syntax::node(
+                parser_kind(&["Term", "matchAlts"]),
+                vec![null(vec![
+                    alternative(case, yes),
+                    alternative(
+                        Syntax::node(parser_kind(&["Term", "hole"]), vec![atom("_")]),
+                        no,
+                    ),
+                ])],
+            ),
+        ],
+    )
+}
+
+/// `e matches p | q` is `match e with | p => true | q => true | _ => false` (the macro of
+/// `Lean.«term_Matches_|»`, `Init/Notation.lean`, which shares one `true` between the
+/// alternatives; one alternative per pattern means the same).
+fn expand_matches(mut syntax: Syntax, pattern: bool) -> Syntax {
+    let rewrite = !pattern
+        && matches!(&syntax, Syntax::Node { kind, args, .. }
+            if kind == &Name::from_components(["Lean", "term_Matches_|"]) && args.len() == 3);
+    if !rewrite {
+        return syntax;
+    }
+    let Syntax::Node { args, .. } = &mut syntax else {
+        unreachable!("checked notation");
+    };
+    let value = std::mem::replace(&mut args[0], null(vec![]));
+    let Syntax::Node { args: listed, .. } = &mut args[2] else {
+        return syntax;
+    };
+    let alternative = |pattern: Syntax, body: Syntax| {
+        Syntax::node(
+            parser_kind(&["Term", "matchAlt"]),
+            vec![atom("|"), null(vec![null(vec![pattern])]), atom("=>"), body],
+        )
+    };
+    let mut alternatives: Vec<Syntax> = listed
+        .iter()
+        .step_by(2)
+        .map(|pattern| {
+            alternative(
+                pattern.clone(),
+                identifier(Name::from_components(["Bool", "true"])),
+            )
+        })
+        .collect();
+    alternatives.push(alternative(
+        wildcard(),
+        identifier(Name::from_components(["Bool", "false"])),
+    ));
+    Syntax::node(
+        parser_kind(&["Term", "match"]),
+        vec![
+            atom("match"),
+            null(vec![]),
+            null(vec![]),
+            null(vec![Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![null(vec![]), value],
+            )]),
+            atom("with"),
+            Syntax::node(
+                parser_kind(&["Term", "matchAlts"]),
+                vec![null(alternatives)],
+            ),
+        ],
+    )
+}
+
+/// Whether `syntax` is a term `let` whose declaration is a pattern (`letPatDecl`, `let ⟨a, b⟩ := p`)
+/// with no `letConfig` option, which [`expand_let_pattern`] rewrites.
+fn let_pattern(syntax: &Syntax) -> bool {
+    matches!(syntax, Syntax::Node { kind, args, .. }
+        if kind == &parser_kind(&["Term", "let"])
+            && args.len() == 5
+            && matches!(&args[1], Syntax::Node { kind, args: config, .. }
+                if kind == &parser_kind(&["Term", "letConfig"])
+                    && matches!(config.as_slice(), [Syntax::Node { args: options, .. }]
+                        if options.is_empty()))
+            && matches!(&args[2], Syntax::Node { kind, args: declaration, .. }
+                if kind == &parser_kind(&["Term", "letDecl"])
+                    && matches!(declaration.as_slice(), [Syntax::Node { kind, args: parts, .. }]
+                        if kind == &parser_kind(&["Term", "letPatDecl"])
+                            && parts.len() == 5
+                            && parts[0].kind() != Some(&parser_kind(&["Term", "hole"]))
+                            && matches!(&parts[1], Syntax::Node { args, .. } if args.is_empty()))))
+}
+
+/// `let p := v; b` with a pattern is `match v with | p => b`, and `let p : T := v; b` is
+/// `match (v : T) with | p => b` (`elabLetDeclCore`'s `letPatDecl` case, `Lean/Elab/Binders.lean`).
+/// A `let`, `let rec` or `where` declaration by equations, `go : T | p => e …` (`letEqnsDecl`).
+fn let_equations(syntax: &Syntax) -> bool {
+    matches!(syntax, Syntax::Node { kind, args, .. }
+        if kind == &parser_kind(&["Term", "letEqnsDecl"]) && args.len() == 4)
+}
+
+fn expand_let_pattern(mut syntax: Syntax, pattern: bool) -> Syntax {
+    if pattern || !let_pattern(&syntax) {
+        return syntax;
+    }
+    let Syntax::Node { args, .. } = &mut syntax else {
+        unreachable!("checked let");
+    };
+    let body = std::mem::replace(&mut args[4], null(vec![]));
+    let Syntax::Node {
+        args: declaration, ..
+    } = &mut args[2]
+    else {
+        unreachable!("checked declaration");
+    };
+    let Syntax::Node { args: parts, .. } = &mut declaration[0] else {
+        unreachable!("checked pattern declaration");
+    };
+    let case = std::mem::replace(&mut parts[0], null(vec![]));
+    let value = std::mem::replace(&mut parts[4], null(vec![]));
+    let annotation = match &mut parts[2] {
+        Syntax::Node { args: spec, .. } => match spec.as_mut_slice() {
+            [Syntax::Node { args: typed, .. }] if typed.len() == 2 => {
+                Some(std::mem::replace(&mut typed[1], null(vec![])))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let value = match annotation {
+        Some(type_) => Syntax::node(
+            parser_kind(&["Term", "typeAscription"]),
+            vec![atom("("), value, atom(":"), null(vec![type_]), atom(")")],
+        ),
+        None => value,
+    };
+    Syntax::node(
+        parser_kind(&["Term", "match"]),
+        vec![
+            atom("match"),
+            null(vec![]),
+            null(vec![]),
+            null(vec![Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![null(vec![]), value],
+            )]),
+            atom("with"),
+            Syntax::node(
+                parser_kind(&["Term", "matchAlts"]),
+                vec![null(vec![Syntax::node(
+                    parser_kind(&["Term", "matchAlt"]),
+                    vec![atom("|"), null(vec![null(vec![case])]), atom("=>"), body],
+                )])],
+            ),
+        ],
+    )
+}
+
+/// `‹T›` is `(by assumption : T)` (`macro "‹" type:term "›" : term`, `Init/Tactics.lean`).
+/// The pin's `<|`, `$` and `|>` macros (vendored `Init/Notation.lean:522-570`) flatten an
+/// application function: `f x <| a` and `f x $ a` are `f x a`, and `a |> f x` is `f x a`, not
+/// `(f x) a`. A pipeline whose function is no application is read by the term driver itself.
+fn pipeline_parts(syntax: &Syntax) -> Option<(usize, usize)> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return None;
+    };
+    let (function, argument) = if kind == &Name::from_components(["term_<|_"])
+        || kind == &Name::from_components(["term_$__"])
+    {
+        (0, 2)
+    } else if kind == &Name::from_components(["term_|>_"]) {
+        (2, 0)
+    } else {
+        return None;
+    };
+    (args.len() == 3 && args[function].kind() == Some(&parser_kind(&["Term", "app"])))
+        .then_some((function, argument))
+}
+
+fn expand_pipeline(mut syntax: Syntax, pattern: bool) -> Syntax {
+    let Some((function, argument)) = pipeline_parts(&syntax).filter(|_| !pattern) else {
+        return syntax;
+    };
+    let Syntax::Node { info, args, .. } = &mut syntax else {
+        unreachable!("checked notation");
+    };
+    let value = std::mem::replace(&mut args[argument], null(vec![]));
+    let Syntax::Node {
+        args: application, ..
+    } = &mut args[function]
+    else {
+        unreachable!("checked application");
+    };
+    let head = std::mem::replace(&mut application[0], null(vec![]));
+    let Syntax::Node {
+        args: arguments, ..
+    } = &mut application[1]
+    else {
+        return syntax;
+    };
+    let mut arguments = std::mem::take(arguments);
+    arguments.push(value);
+    Syntax::Node {
+        info: *info,
+        kind: parser_kind(&["Term", "app"]),
+        args: vec![head, null(arguments)],
+    }
+}
+
+/// The applicative sequencing notations (`Init/Notation.lean:432-440`): `x <*> y` is
+/// `Seq.seq x fun _ : Unit => y`, and `x <* y` and `x *> y` are `SeqLeft.seqLeft` and
+/// `SeqRight.seqRight` alike. The macro names its constants where `Init` declares them, so they
+/// are root-qualified here.
+fn sequence_parts(syntax: &Syntax) -> Option<[&'static str; 2]> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return None;
+    };
+    let (spelling, function) = [
+        ("<*>", ["Seq", "seq"]),
+        ("<*", ["SeqLeft", "seqLeft"]),
+        ("*>", ["SeqRight", "seqRight"]),
+    ]
+    .into_iter()
+    .find(|(spelling, _)| kind == &Name::str(Name::anonymous(), format!("term_{spelling}_")))?;
+    (args.len() == 3 && matches!(&args[1], Syntax::Atom { val, .. } if val == spelling))
+        .then_some(function)
+}
+
+fn expand_sequence(mut syntax: Syntax, pattern: bool) -> Syntax {
+    let Some(function) = sequence_parts(&syntax).filter(|_| !pattern) else {
+        return syntax;
+    };
+    let Syntax::Node { info, args, .. } = &mut syntax else {
+        unreachable!("checked notation");
+    };
+    let root = |components: &[&str]| {
+        identifier(Name::from_components(
+            std::iter::once("_root_").chain(components.iter().copied()),
+        ))
+    };
+    let right = std::mem::replace(&mut args[2], null(vec![]));
+    let left = std::mem::replace(&mut args[0], null(vec![]));
+    let thunk = Syntax::node(
+        parser_kind(&["Term", "fun"]),
+        vec![
+            atom("fun"),
+            Syntax::node(
+                parser_kind(&["Term", "basicFun"]),
+                vec![
+                    null(vec![wildcard()]),
+                    null(vec![Syntax::node(
+                        parser_kind(&["Term", "typeSpec"]),
+                        vec![atom(":"), root(&["Unit"])],
+                    )]),
+                    atom("=>"),
+                    right,
+                ],
+            ),
+        ],
+    );
+    Syntax::Node {
+        info: *info,
+        kind: parser_kind(&["Term", "app"]),
+        args: vec![root(&function), null(vec![left, thunk])],
+    }
+}
+
+fn expand_assumption(mut syntax: Syntax, pattern: bool) -> Syntax {
+    let rewrite = !pattern
+        && matches!(&syntax, Syntax::Node { kind, args, .. }
+            if kind == &Name::from_components(["term‹_›"]) && args.len() == 3);
+    if !rewrite {
+        return syntax;
+    }
+    let Syntax::Node { args, .. } = &mut syntax else {
+        unreachable!("checked notation");
+    };
+    let type_ = std::mem::replace(&mut args[1], null(vec![]));
+    let proof = Syntax::node(
+        parser_kind(&["Term", "byTactic"]),
+        vec![
+            atom("by"),
+            Syntax::node(
+                parser_kind(&["Tactic", "tacticSeq"]),
+                vec![Syntax::node(
+                    parser_kind(&["Tactic", "tacticSeq1Indented"]),
+                    vec![null(vec![Syntax::node(
+                        parser_kind(&["Tactic", "assumption"]),
+                        vec![atom("assumption")],
+                    )])],
+                )],
+            ),
+        ],
+    );
+    Syntax::node(
+        parser_kind(&["Term", "typeAscription"]),
+        vec![atom("("), proof, atom(":"), null(vec![type_]), atom(")")],
+    )
+}
+
+/// A field defined by equations, `toString | true => "t" | false => "f"`, is the field
+/// `toString := fun | true => "t" | false => "f"`. The equations become the pattern lambda when
+/// their own node is rebuilt (and are compiled there, as any `fun | …`); the field holding a bare
+/// lambda in its definition slot, which only this produces, then gets its `:=` definition.
+fn expand_field_equations(mut syntax: Syntax, pattern: bool) -> Syntax {
+    if pattern {
+        return syntax;
+    }
+    let equations = parser_kind(&["Term", "structInstFieldEqns"]);
+    let field = parser_kind(&["Term", "structInstField"]);
+    let lambda = parser_kind(&["Term", "fun"]);
+    match &mut syntax {
+        Syntax::Node { kind, args, .. }
+            if *kind == equations
+                && args.len() == 2
+                && matches!(&args[0], Syntax::Node { args, .. } if args.is_empty()) =>
+        {
+            let alternatives = std::mem::replace(&mut args[1], null(vec![]));
+            Syntax::node(lambda, vec![atom("fun"), alternatives])
+        }
+        Syntax::Node { kind, args, .. } if *kind == field && args.len() == 2 => {
+            if let Syntax::Node { args: payload, .. } = &mut args[1]
+                && payload.len() == 3
+                && payload[2].kind() == Some(&lambda)
+            {
+                let value = std::mem::replace(&mut payload[2], null(vec![]));
+                payload[2] = Syntax::node(
+                    parser_kind(&["Term", "structInstFieldDef"]),
+                    vec![atom(":="), null(vec![]), value],
+                );
+            }
+            syntax
+        }
+        _ => syntax,
+    }
+}
+
+fn pattern_function(syntax: &Syntax) -> bool {
+    matches!(syntax, Syntax::Node {kind,args,..}
+        if kind == &parser_kind(&["Term","fun"])
+        && matches!(args.get(1), Some(Syntax::Node {kind,..})
+            if kind == &parser_kind(&["Term","matchAlts"])))
+}
+
+impl Context {
+    fn complex_pattern_match(&mut self, syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+        self.complex_pattern_match_opt(syntax, false)
+    }
+
+    pub(super) fn complex_pattern_match_for_elab(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.complex_pattern_match_opt(syntax, true)
+    }
+
+    fn complex_pattern_match_opt(
+        &mut self,
+        syntax: &Syntax,
+        allow_speculative: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if complex(syntax, &self.txn.env) {
+            return Ok(true);
+        }
+        if syntax.kind() != Some(&parser_kind(&["Term", "match"])) {
+            return Ok(false);
+        }
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "pattern matrix",
+        )?;
+        let alts = expect_node(
+            &parts[5],
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "alternatives",
+        )?;
+        let alts = expect_null_args(&alts[0], "alternatives")?;
+        // Only an actual scoped tag overrides the ordinary flat constructor
+        // lane. Relative constructors retain their existing indexed behavior.
+        let discriminants = sequence(&parts[3])?;
+        let column_families = if allow_speculative {
+            self.pattern_column_families_for_elab(&discriminants, alts)?
+        } else {
+            self.pattern_column_families(&discriminants)?
+        };
+        self.has_definition_patterns_with_families(alts, &column_families)
+    }
+
+    /// Compile a `Term.match` deferred past `rewrite_syntax` (once enclosing
+    /// `let`/`fun`/`match` locals are in `self.txn.lctx`) and wrap its
+    /// required-row scope identically to `rewrite_syntax`.
+    pub(super) fn compile_deferred_pattern_matrix(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let mut required = Vec::new();
+        let compiled =
+            self.compile_pattern_matrix_inner(syntax, &mut required, None, None, true)?;
+        Ok(if required.is_empty() {
+            compiled
+        } else {
+            Syntax::node(
+                parser_kind(&["Term", "matrixScope"]),
+                vec![
+                    null(required.into_iter().map(identifier).collect()),
+                    compiled,
+                ],
+            )
+        })
+    }
+
+    /// The pin's `expandLetEqnsDecl` (`Lean/Elab/Binders.lean:885-889`): the declaration
+    /// `go : T | p₁, p₂ => e …` is `go : T := fun x₁ x₂ => match x₁, x₂ with | p₁, p₂ => e …`,
+    /// one fresh argument per pattern of the first alternative (`expandMatchAltsIntoMatch`,
+    /// `:487-558`). The arguments are names no source can write, and the `match` is left to the
+    /// ordinary lowering, which reads a recursive local's root `match` as its recursion.
+    ///
+    /// The pin writes `@fun`, so an argument also takes a declared type's leading implicit
+    /// binder (`f : {n : Nat} → Nat | _ => 0` matches on `n`). Explicit discriminants likewise
+    /// preserve an argument that is itself an implicitly quantified function.
+    fn let_equations_as_value(
+        &mut self,
+        mut syntax: Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let Syntax::Node { info, args, .. } = &mut syntax else {
+            unreachable!("checked declaration by equations");
+        };
+        let info = *info;
+        let mut take = |index: usize| std::mem::replace(&mut args[index], null(vec![]));
+        let (name, binders, annotation, alternatives) = (take(0), take(1), take(2), take(3));
+        let arity = self.equation_arity(&alternatives)?;
+        let mut names = Vec::new();
+        let mut discriminants = Vec::new();
+        for index in 0..arity {
+            self.tick()?;
+            let serial = self.next;
+            let _ = self.fresh_name()?;
+            let fresh = Name::num(Name::anonymous(), serial);
+            names.push(identifier(fresh.clone()));
+            if index != 0 {
+                discriminants.push(atom(","));
+            }
+            discriminants.push(Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![
+                    null(vec![]),
+                    Syntax::node(
+                        parser_kind(&["Term", "explicit"]),
+                        vec![atom("@"), identifier(fresh)],
+                    ),
+                ],
+            ));
+        }
+        let body = Syntax::node(
+            parser_kind(&["Term", "match"]),
+            vec![
+                atom("match"),
+                null(vec![]),
+                null(vec![]),
+                null(discriminants),
+                atom("with"),
+                alternatives,
+            ],
+        );
+        let value = Syntax::node(
+            parser_kind(&["Term", "fun"]),
+            vec![
+                atom("fun"),
+                Syntax::node(
+                    parser_kind(&["Term", "basicFun"]),
+                    vec![null(names), null(vec![]), atom("=>"), body],
+                ),
+            ],
+        );
+        let value = Syntax::node(parser_kind(&["Term", "explicit"]), vec![atom("@"), value]);
+        Ok(Syntax::Node {
+            info,
+            kind: parser_kind(&["Term", "letIdDecl"]),
+            args: vec![name, binders, annotation, atom(":="), value],
+        })
+    }
+
+    /// `syntax` with every declaration by equations replaced by its `letIdDecl`
+    /// ([`Self::let_equations_as_value`]), or `None` when it has none. The tree is rebuilt with
+    /// an explicit stack, children before their node.
+    fn expand_let_equations(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        let mut scan = vec![syntax];
+        let mut found = false;
+        while let Some(node) = scan.pop() {
+            self.tick()?;
+            if overload::syntax_alternatives(node).is_some()
+                || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+            {
+                continue;
+            }
+            if let_equations(node) {
+                found = true;
+                break;
+            }
+            if let Syntax::Node { args, .. } = node {
+                scan.extend(args);
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+        enum Task<'a> {
+            Visit(&'a Syntax),
+            Build(&'a Syntax, usize),
+        }
+        let mut tasks = vec![Task::Visit(syntax)];
+        let mut built = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(node)
+                    if overload::syntax_alternatives(node).is_some()
+                        || node.kind() == Some(&parser_kind(&["Term", "binderTactic"])) =>
+                {
+                    built.push(self.copy_pattern_syntax(node)?);
+                }
+                Task::Visit(node @ Syntax::Node { args, .. }) => {
+                    tasks.push(Task::Build(node, built.len()));
+                    tasks.extend(args.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(leaf) => built.push(leaf.clone()),
+                Task::Build(Syntax::Node { info, kind, .. }, start) => {
+                    let node = Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args: built.split_off(start),
+                    };
+                    built.push(if let_equations(&node) {
+                        self.let_equations_as_value(node)?
+                    } else {
+                        node
+                    });
+                }
+                Task::Build(..) => unreachable!("only nodes are built"),
+            }
+        }
+        Ok(built.pop())
+    }
+
+    /// Pattern lambdas are ordinary lambdas over fresh private names. Domain
+    /// inference/checking stays in the existing lambda elaborator. The body's
+    /// original alternatives go through the same matrix compiler as match.
+    fn compile_pattern_function(
+        &mut self,
+        mut syntax: Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let Syntax::Node { args, .. } = &mut syntax else {
+            return Err(invalid());
+        };
+        if args.len() != 2 {
+            return Err(invalid());
+        }
+        let alternatives = args.pop().expect("validated pattern function");
+        let keyword = args.pop().expect("validated function keyword");
+        if !matches!(&keyword, Syntax::Atom {val,..} if val == "fun" || val == "λ") {
+            return Err(invalid());
+        }
+        let arity = self.equation_arity(&alternatives)?;
+        let mut names = Vec::new();
+        let mut discriminants = Vec::new();
+        for index in 0..arity {
+            self.tick()?;
+            let serial = self.next;
+            let _ = self.fresh_name()?;
+            let name = Name::num(Name::anonymous(), serial);
+            names.push(identifier(name.clone()));
+            if index != 0 {
+                discriminants.push(atom(","));
+            }
+            discriminants.push(Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![
+                    null(vec![]),
+                    Syntax::node(
+                        parser_kind(&["Term", "explicit"]),
+                        vec![atom("@"), identifier(name)],
+                    ),
+                ],
+            ));
+        }
+        let body = Syntax::node(
+            parser_kind(&["Term", "match"]),
+            vec![
+                atom("match"),
+                null(vec![]),
+                null(vec![]),
+                null(discriminants),
+                atom("with"),
+                alternatives,
+            ],
+        );
+        let mut required = Vec::new();
+        let body = self.compile_pattern_matrix(&body, &mut required, None)?;
+        // Coverage belongs to the match body. Keeping this scope inside the
+        // lambda also preserves an enclosing `@fun` telescope marker.
+        let body = if required.is_empty() {
+            body
+        } else {
+            Syntax::node(
+                parser_kind(&["Term", "matrixScope"]),
+                vec![null(required.into_iter().map(identifier).collect()), body],
+            )
+        };
+        Ok(Syntax::node(
+            parser_kind(&["Term", "fun"]),
+            vec![
+                keyword,
+                Syntax::node(
+                    parser_kind(&["Term", "basicFun"]),
+                    vec![null(names), null(vec![]), atom("=>"), body],
+                ),
+            ],
+        ))
+    }
+
+    fn matrix_name(&mut self) -> Result<Name, NatDefinitionElabError> {
+        let id = self.next;
+        self.fresh_name()?;
+        // Numeric components below anonymous are not spellable source binders.
+        // They also satisfy the ordinary backend's unqualified-name invariant.
+        Ok(Name::num(Name::anonymous(), id))
+    }
+    pub(super) fn copy_pattern_syntax(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let mut pending = vec![syntax];
+        while let Some(syntax) = pending.pop() {
+            self.tick()?;
+            if let Syntax::Node { args, .. } = syntax {
+                pending.extend(args);
+            }
+        }
+        Ok(syntax.clone())
+    }
+
+    /// Parse constructor structure without recursive calls or source reparsing.
+    /// Unknown qualified names are not downgraded to binders. Relative heads are
+    /// deliberately not merged with a guessed family: the typed backend decides.
+    fn matrix_pattern<'a>(
+        &mut self,
+        syntax: &'a Syntax,
+        arena: &mut Vec<Pattern<'a>>,
+    ) -> Result<usize, NatDefinitionElabError> {
+        enum Task<'a> {
+            Visit(&'a Syntax),
+            Constructor(Head, Cow<'a, Syntax>, usize, Vec<Option<Name>>, bool, bool),
+            Named(Name),
+        }
+        let mut pending = vec![Task::Visit(syntax)];
+        let mut values = Vec::new();
+        while let Some(task) = pending.pop() {
+            self.tick()?;
+            match task {
+                Task::Named(name) => {
+                    let pattern = values.pop().ok_or_else(invalid)?;
+                    values.push(arena.len());
+                    arena.push(Pattern::Named { name, pattern });
+                }
+                Task::Constructor(head, syntax, start, labels, ellipsis, record) => {
+                    let fields = values.split_off(start);
+                    values.push(arena.len());
+                    arena.push(Pattern::Constructor(Constructor {
+                        head,
+                        syntax,
+                        fields,
+                        labels,
+                        ellipsis,
+                        record,
+                    }));
+                }
+                Task::Visit(syntax) => {
+                    if let Some(inner) = parenthesized_inner(syntax)? {
+                        pending.push(Task::Visit(inner));
+                        continue;
+                    }
+                    if let Some((name, pattern)) = named::parts(syntax)? {
+                        pending.push(Task::Named(name));
+                        pending.push(Task::Visit(pattern));
+                        continue;
+                    }
+                    if let Some(record) = records::parts(syntax)? {
+                        pending.push(Task::Constructor(
+                            Head {
+                                relative: true,
+                                name: Name::anonymous(),
+                            },
+                            Cow::Borrowed(syntax),
+                            values.len(),
+                            record
+                                .fields
+                                .iter()
+                                .map(|(label, _)| Some(label.clone()))
+                                .collect(),
+                            record.ellipsis,
+                            true,
+                        ));
+                        pending.extend(
+                            record
+                                .fields
+                                .into_iter()
+                                .rev()
+                                .map(|(_, value)| Task::Visit(value)),
+                        );
+                        continue;
+                    }
+                    // `⟨p, …⟩`: a constructor pattern whose head is the column type's only
+                    // constructor. The head is the empty `⟨⟩`, which the ordinary match
+                    // backend resolves against the discriminant's family.
+                    if let Some(elements) = anonymous_elements(syntax)? {
+                        pending.push(Task::Constructor(
+                            Head {
+                                relative: true,
+                                name: Name::anonymous(),
+                            },
+                            Cow::Owned(anonymous_head()),
+                            values.len(),
+                            vec![None; elements.len()],
+                            false,
+                            false,
+                        ));
+                        pending.extend(elements.into_iter().rev().map(Task::Visit));
+                        continue;
+                    }
+                    let (head, arguments) = if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "app"])
+                    {
+                        let [head, arguments] = args.as_slice() else {
+                            return Err(invalid());
+                        };
+                        (head, expect_null_args(arguments, "constructor fields")?)
+                    } else {
+                        (syntax, &[][..])
+                    };
+                    // `c a ..` (`Term.ellipsis`, only ever last): the remaining arguments are
+                    // `_`, however many the constructor turns out to have (vendored
+                    // `Lean/Elab/PatternVar.lean:360-366`).
+                    let (arguments, ellipsis) = application::split_ellipsis(arguments)?;
+                    if let Some(literal) = self.decode_pattern_literal(head)? {
+                        if !arguments.is_empty() || ellipsis {
+                            return Err(invalid());
+                        }
+                        values.push(arena.len());
+                        arena.push(Pattern::Literal(literal));
+                        continue;
+                    }
+                    let constructor = match head {
+                        Syntax::Node { kind, args, .. }
+                            if kind == &parser_kind(&["Term", "dotIdent"]) =>
+                        {
+                            let [dot, Syntax::Ident { val, .. }] = args.as_slice() else {
+                                return Err(invalid());
+                            };
+                            expect_atom(dot, ".", "relative constructor")?;
+                            Some(Head {
+                                relative: true,
+                                name: val.clone(),
+                            })
+                        }
+                        Syntax::Ident { val, .. } => {
+                            let resolved = self
+                                .resolve_source_name(val)?
+                                .unwrap_or_else(|| val.clone());
+                            let val = &resolved;
+                            if matches!(self.txn.env.find(val), Some(ConstantInfo::Ctor(_))) {
+                                Some(Head {
+                                    relative: false,
+                                    name: val.clone(),
+                                })
+                            } else if val == &Name::from_components(["true"])
+                                || val == &Name::from_components(["false"])
+                            {
+                                Some(Head {
+                                    relative: false,
+                                    name: Name::from_components(["Bool"]).append_core(val),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(head_key) = constructor {
+                        let mut labels = Vec::new();
+                        let mut fields = Vec::new();
+                        let mut names = HashSet::new();
+                        for argument in arguments {
+                            self.tick()?;
+                            match arguments::named_argument(argument)? {
+                                Some((name, value)) => {
+                                    if !names.insert(name.clone()) {
+                                        return Err(failure(
+                                            SourceInferenceError::DuplicateNamedArgument(name),
+                                        ));
+                                    }
+                                    labels.push(Some(name));
+                                    fields.push(value);
+                                }
+                                None => {
+                                    labels.push(None);
+                                    fields.push(argument);
+                                }
+                            }
+                        }
+                        pending.push(Task::Constructor(
+                            head_key,
+                            Cow::Borrowed(head),
+                            values.len(),
+                            labels,
+                            ellipsis,
+                            false,
+                        ));
+                        pending.extend(fields.into_iter().rev().map(Task::Visit));
+                    } else {
+                        if !arguments.is_empty() || ellipsis {
+                            return Err(invalid());
+                        }
+                        let name = matching::pattern_name(head)?;
+                        values.push(arena.len());
+                        arena.push(Pattern::Bind(name));
+                    }
+                }
+            }
+        }
+        values.pop().ok_or_else(invalid)
+    }
+
+    pub(super) fn compile_pattern_matrix(
+        &mut self,
+        syntax: &Syntax,
+        required: &mut Vec<Name>,
+        recursive_column: Option<usize>,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        self.compile_pattern_matrix_recording(syntax, required, recursive_column, None)
+    }
+
+    // Lean.Meta.Match.firstRefutablePattern picks a column from the first
+    // surviving row. Moving the entire column keeps row priority and all
+    // other columns' relative order. This matters even for nondependent
+    // matches: splitting an unknown variable can block definitional reduction.
+    fn select_row_major_column(
+        &mut self,
+        matrix: &mut Matrix<'_>,
+        arena: &[Pattern<'_>],
+    ) -> Result<(), NatDefinitionElabError> {
+        for (index, &root) in matrix.rows[0].patterns.iter().enumerate() {
+            self.tick()?;
+            let mut pattern = root;
+            while let Pattern::Named { pattern: inner, .. } = &arena[pattern] {
+                self.tick()?;
+                pattern = *inner;
+            }
+            if matches!(&arena[pattern], Pattern::Bind(_)) {
+                continue;
+            }
+            if index != 0 {
+                matrix.subjects[..=index].rotate_right(1);
+                for row in &mut matrix.rows {
+                    self.tick()?;
+                    row.patterns[..=index].rotate_right(1);
+                }
+            }
+            return Ok(());
+        }
+        // No refutable pattern is left in the winning row. Remaining rows
+        // cannot win this branch; their independent source witnesses remain
+        // required by matrixScope across the whole decision tree.
+        matrix.rows.truncate(1);
+        Ok(())
+    }
+
+    fn compile_pattern_matrix_recording(
+        &mut self,
+        syntax: &Syntax,
+        required: &mut Vec<Name>,
+        recursive_column: Option<usize>,
+        original: Option<&Syntax>,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        self.compile_pattern_matrix_inner(syntax, required, recursive_column, original, false)
+    }
+
+    fn compile_pattern_matrix_inner(
+        &mut self,
+        syntax: &Syntax,
+        required: &mut Vec<Name>,
+        recursive_column: Option<usize>,
+        original: Option<&Syntax>,
+        allow_speculative: bool,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let recursive_root = recursive_column.is_some();
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "pattern matrix",
+        )?;
+        if !matching::generalizing_annotation(&parts[1])? {
+            // Matrix lowering needs the relationships between its generated
+            // columns. Until it can retain those with captured source locals,
+            // never discard an explicit request to disable generalization.
+            return Err(failure(SourceInferenceError::Match(
+                matching::MatchError::UnsupportedGeneralization,
+            )));
+        }
+        expect_empty_null(&parts[2], "explicit motive")?;
+        let discriminants = sequence(&parts[3])?;
+        let alts = expect_node(
+            &parts[5],
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "alternatives",
+        )?;
+        let alts = expect_null_args(&alts[0], "alternatives")?;
+        if alts.is_empty() || alts.len() > 256 || discriminants.len() > 64 {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        // Keep each expansion alive for the whole compilation. Both the
+        // decision matrix and its independent pattern-typing witness borrow
+        // these exact trees; neither re-executes a stateful macro or continues
+        // reasoning about the literal that the macro replaced.
+        let mut expanded_patterns = Vec::with_capacity(alts.len());
+        for alt in alts {
+            self.tick()?;
+            let alt = expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")?;
+            let expanded = self.expand_pattern_macros(&alt[1])?;
+            if matches!(expanded, Cow::Owned(_)) {
+                self.check_preresolved_pattern_syntax(&expanded)?;
+            }
+            expanded_patterns.push(expanded);
+        }
+        if original.is_some_and(|original| {
+            self.equation_pattern_source == Some(std::ptr::from_ref(original).addr())
+        }) || self.equation_root_rows(alts)
+        {
+            let patterns = expanded_patterns
+                .iter()
+                .map(|pattern| self.copy_pattern_syntax(pattern))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.equation_patterns = Some(std::sync::Arc::new(patterns));
+        }
+        let mut arena = vec![Pattern::Bind(None)];
+        let mut rows = Vec::new();
+        let finite_types = self.finite_pattern_columns(&discriminants, &expanded_patterns)?;
+        let mut finite_patterns = false;
+        // Keep normalized patterns alive alongside their original typing
+        // witnesses. Normalization never replaces the source-side obligation.
+        let mut finite_rows = Vec::with_capacity(expanded_patterns.len());
+        for expanded in &expanded_patterns {
+            let finite = self.expand_finite_pattern_row(expanded, &finite_types)?;
+            finite_patterns |= finite.is_some();
+            finite_rows.push(finite);
+        }
+        let column_families = if allow_speculative {
+            self.pattern_column_families_for_elab(&discriminants, alts)?
+        } else {
+            self.pattern_column_families(&discriminants)?
+        };
+        let mut definition_rows = Vec::with_capacity(expanded_patterns.len());
+        for (expanded, finite) in expanded_patterns.iter().zip(&finite_rows) {
+            definition_rows.push(self.expand_definition_pattern_row(
+                finite.as_ref().unwrap_or(expanded),
+                &column_families,
+            )?);
+        }
+        let definition_patterns = definition_rows.iter().any(Option::is_some);
+        for (((alt, expanded), finite), definition) in alts
+            .iter()
+            .zip(&expanded_patterns)
+            .zip(&finite_rows)
+            .zip(&definition_rows)
+        {
+            self.tick()?;
+            let alt = expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")?;
+            let expanded = definition.as_ref().or(finite.as_ref()).unwrap_or(expanded);
+            let [row] = expect_null_args(expanded, "one pattern row")? else {
+                return Err(invalid());
+            };
+            let columns = sequence(row)?;
+            if columns.len() != discriminants.len() {
+                return Err(invalid());
+            }
+            let start = arena.len();
+            let patterns = columns
+                .into_iter()
+                .map(|column| self.matrix_pattern(column, &mut arena))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut bound = HashSet::new();
+            for pattern in &arena[start..] {
+                let name = match pattern {
+                    Pattern::Bind(Some(name)) | Pattern::Named { name, .. } => Some(name),
+                    _ => None,
+                };
+                if let Some(name) = name
+                    && !bound.insert(name.clone())
+                {
+                    return Err(failure(SourceInferenceError::Match(
+                        matching::MatchError::DuplicateVariable,
+                    )));
+                }
+            }
+            let witness = self.fresh_name()?;
+            self.register_local_function_row(&witness)?;
+            required.push(witness.clone());
+            rows.push(Row {
+                patterns,
+                body: &alt[3],
+                bindings: Vec::new(),
+                named_pattern_columns: HashSet::new(),
+                witness,
+            });
+        }
+        let mut inputs = Vec::new();
+        let mut subjects = Vec::new();
+        // The pin elaborates the atomic discriminants of a match as written once more, before
+        // its inputs (`deprecated.rs`): when one of them names a deprecated constant, the first
+        // input carries them all, so that each is reported in the pin's order.
+        let mut rechecked: Vec<Syntax> = if !recursive_root
+            && matches!(&parts[0], Syntax::Atom { info, .. } if matches!(info, SourceInfo::Original { .. }))
+            && !(discriminants.len() == 1 && self.simple_match(alts))
+        {
+            discriminants
+                .iter()
+                .filter_map(|discriminant| match discriminant {
+                    Syntax::Node { args, .. } => args.get(1),
+                    _ => None,
+                })
+                .filter(|term| super::deprecated::atomic_discriminant(term).is_some())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut deprecated = false;
+        for term in &rechecked {
+            deprecated |= self.names_deprecated_constant(term);
+        }
+        if !deprecated {
+            rechecked.clear();
+        }
+        for discriminant in discriminants {
+            let parts = expect_node(
+                discriminant,
+                &parser_kind(&["Term", "matchDiscr"]),
+                2,
+                "discriminant",
+            )?;
+            expect_empty_null(&parts[0], "discriminant equality annotation")?;
+            let fresh = self.matrix_name()?;
+            if self.traces.enabled() {
+                self.trace_pattern_inputs.insert(fresh.clone());
+            }
+            // Retain every original expression, even a wildcard-only column.
+            // Every column has a private identity, including global constants.
+            // Elimination follows exact local aliases when abstracting motives;
+            // the original expression still occurs in precisely this binding.
+            subjects.push(fresh.clone());
+            inputs.push((fresh, self.copy_pattern_syntax(&parts[1])?));
+        }
+        if !rechecked.is_empty()
+            && let Some((_, first)) = inputs.first_mut()
+        {
+            let value = std::mem::replace(first, Syntax::Missing);
+            *first = Syntax::node(
+                parser_kind(&["Term", super::deprecated::RECHECK]),
+                vec![null(rechecked), value],
+            );
+        }
+        // A match as written is typed as the pin types its patterns once every input is bound
+        // (`pattern_typing`); the bodies play no part, so only the pattern rows are kept.
+        if !recursive_root
+            && (definition_patterns
+                || matches!(&parts[0], Syntax::Atom { info, .. } if matches!(info, SourceInfo::Original { .. })))
+            && let Some((last, _)) = inputs.last()
+        {
+            let mut patterns = Vec::new();
+            for (alt, expanded) in alts.iter().zip(&expanded_patterns) {
+                self.tick()?;
+                let parts =
+                    expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")?;
+                let pattern = self.copy_pattern_syntax(expanded)?;
+                patterns.push(Syntax::node(
+                    parser_kind(&["Term", "matchAlt"]),
+                    vec![parts[0].clone(), pattern, parts[2].clone(), wildcard()],
+                ));
+            }
+            self.pattern_typing_checks.insert(
+                last.clone(),
+                (
+                    inputs.iter().map(|(name, _)| name.clone()).collect(),
+                    patterns,
+                ),
+            );
+        }
+        // Structural selection changes the decision-tree split, not argument
+        // order or row priority. Original inputs retain their checked bindings.
+        let root_column = recursive_column.unwrap_or(0);
+        if root_column != 0 {
+            if root_column >= subjects.len() {
+                return Err(invalid());
+            }
+            subjects.swap(0, root_column);
+            for row in &mut rows {
+                self.tick()?;
+                row.patterns.swap(0, root_column);
+            }
+        }
+        let row_major = self.txn.options.get_bool(
+            &Name::from_components(["backward", "match", "rowMajor"]),
+            true,
+        );
+        enum Task<'a> {
+            Build(Matrix<'a>),
+            Finish(Name, Vec<Alternative>, usize, bool),
+            Literal(Syntax, usize),
+        }
+        let mut pending = vec![Task::Build(Matrix {
+            subjects,
+            rows,
+            recursive_root,
+        })];
+        let mut built = Vec::new();
+        while let Some(task) = pending.pop() {
+            self.tick()?;
+            match task {
+                Task::Literal(test, start) => {
+                    let bodies = built.split_off(start);
+                    if bodies.len() != 2 {
+                        return Err(invalid());
+                    }
+                    let alternatives = ["true", "false"]
+                        .into_iter()
+                        .zip(bodies)
+                        .map(|(name, body)| {
+                            Syntax::node(
+                                parser_kind(&["Term", "matchAlt"]),
+                                vec![
+                                    atom("|"),
+                                    null(vec![null(vec![identifier(Name::from_components([
+                                        "Bool", name,
+                                    ]))])]),
+                                    atom("=>"),
+                                    body,
+                                ],
+                            )
+                        })
+                        .collect();
+                    built.push(Syntax::node(
+                        parser_kind(&["Term", "matchMatrix"]),
+                        vec![
+                            atom("match"),
+                            null(vec![]),
+                            null(vec![]),
+                            null(vec![Syntax::node(
+                                parser_kind(&["Term", "matchDiscr"]),
+                                vec![null(vec![]), test],
+                            )]),
+                            atom("with"),
+                            Syntax::node(
+                                parser_kind(&["Term", "matchAlts"]),
+                                vec![null(alternatives)],
+                            ),
+                        ],
+                    ));
+                }
+                Task::Finish(subject, alternatives, start, root) => {
+                    let bodies = built.split_off(start);
+                    let alternatives = alternatives
+                        .into_iter()
+                        .zip(bodies)
+                        .map(|(alt, mut body)| {
+                            self.tick()?;
+                            if root {
+                                // Re-evaluate other columns in the generalized
+                                // recursive branch, not in the captured caller.
+                                for (name, value) in inputs.iter().rev() {
+                                    body =
+                                        bind(name.clone(), self.copy_pattern_syntax(value)?, body);
+                                }
+                            }
+                            Ok(Syntax::node(
+                                parser_kind(&["Term", "matchAlt"]),
+                                vec![
+                                    atom("|"),
+                                    null(vec![null(vec![alt.pattern])]),
+                                    atom("=>"),
+                                    body,
+                                ],
+                            ))
+                        })
+                        .collect::<Result<_, NatDefinitionElabError>>()?;
+                    let discriminant = if root {
+                        inputs[root_column].1.clone()
+                    } else {
+                        identifier(subject)
+                    };
+                    built.push(Syntax::node(
+                        parser_kind(&["Term", "matchMatrix"]),
+                        vec![
+                            atom("match"),
+                            null(vec![]),
+                            null(vec![]),
+                            null(vec![Syntax::node(
+                                parser_kind(&["Term", "matchDiscr"]),
+                                vec![null(vec![]), discriminant],
+                            )]),
+                            atom("with"),
+                            Syntax::node(
+                                parser_kind(&["Term", "matchAlts"]),
+                                vec![null(alternatives)],
+                            ),
+                        ],
+                    ));
+                }
+                Task::Build(mut matrix) => {
+                    if matrix.rows.is_empty() {
+                        let subject = matrix.subjects.first().ok_or_else(invalid)?;
+                        built.push(if finite_patterns {
+                            coverage::empty_case(&matrix.subjects)
+                        } else {
+                            coverage::missing_case(subject.clone())
+                        });
+                        continue;
+                    }
+                    if matrix.subjects.is_empty() {
+                        let row = matrix.rows.remove(0);
+                        let mut body = self.copy_pattern_syntax(row.body)?;
+                        body = Syntax::node(
+                            parser_kind(&["Term", "matrixBranch"]),
+                            vec![identifier(row.witness), body],
+                        );
+                        // Subjects are private numeric names, so introducing
+                        // source aliases is simultaneous even for swapped names.
+                        for (name, subject) in row.bindings.into_iter().rev() {
+                            self.tick()?;
+                            let kind = if row.named_pattern_columns.contains(&subject) {
+                                "matrixAliasWithEquality"
+                            } else {
+                                "matrixAlias"
+                            };
+                            body = Syntax::node(
+                                parser_kind(&["Term", kind]),
+                                vec![identifier(name), identifier(subject), body],
+                            );
+                        }
+                        built.push(body);
+                        continue;
+                    }
+                    if row_major && !matrix.recursive_root {
+                        self.select_row_major_column(&mut matrix, &arena)?;
+                    }
+                    let subject = matrix.subjects.remove(0);
+                    self.bind_named_matrix_column(&mut matrix, &subject, &arena)?;
+                    if let Some((test, hit, miss)) =
+                        self.literal_matrix_split(&mut matrix, &subject, &mut arena)?
+                    {
+                        pending.push(Task::Literal(test, built.len()));
+                        pending.push(Task::Build(miss));
+                        pending.push(Task::Build(hit));
+                        continue;
+                    }
+                    // Relative and qualified spellings may denote one head.
+                    // Resolve only against explicit admitted constructors in
+                    // this column; use the qualified spelling in the generated
+                    // match so a foreign family's pattern is never erased.
+                    let explicit: Vec<_> = matrix
+                        .rows
+                        .iter()
+                        .filter_map(|row| {
+                            let Pattern::Constructor(c) = &arena[row.patterns[0]] else {
+                                return None;
+                            };
+                            if c.head.relative {
+                                return None;
+                            }
+                            match self.txn.env.find(&c.head.name) {
+                                Some(ConstantInfo::Ctor(ctor)) => {
+                                    Some((c.head.clone(), ctor.induct.clone()))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let mut canonical = HashMap::new();
+                    for row in &matrix.rows {
+                        self.tick()?;
+                        let Pattern::Constructor(c) = &arena[row.patterns[0]] else {
+                            continue;
+                        };
+                        let mut head = c.head.clone();
+                        if head.relative {
+                            for (candidate, family) in &explicit {
+                                self.tick()?;
+                                if family.append_core(&c.head.name) == candidate.name
+                                    || c.head.name.is_anonymous()
+                                        && matches!(self.txn.env.find(family), Some(ConstantInfo::Induct(info)) if info.ctors.len() == 1)
+                                {
+                                    if !head.relative && head != *candidate {
+                                        return Err(invalid());
+                                    }
+                                    head = candidate.clone();
+                                }
+                            }
+                        }
+                        canonical.insert(c.head.clone(), head);
+                    }
+                    let mut heads = Vec::new();
+                    let mut has_fallback = false;
+                    for row in &matrix.rows {
+                        self.tick()?;
+                        has_fallback |= matches!(&arena[row.patterns[0]], Pattern::Bind(_));
+                        if let Pattern::Constructor(constructor) = &arena[row.patterns[0]]
+                            && !heads.iter().any(|h: &usize| matches!(&arena[*h], Pattern::Constructor(c) if canonical[&c.head] == canonical[&constructor.head]))
+                        { heads.push(row.patterns[0]); }
+                    }
+                    if heads.is_empty() {
+                        if matrix.recursive_root {
+                            return Err(failure(SourceInferenceError::Recursion(
+                                recursion::RecursionError::RootMatchRequired,
+                            )));
+                        }
+                        for row in &mut matrix.rows {
+                            if let Pattern::Bind(Some(name)) = &arena[row.patterns.remove(0)] {
+                                row.bindings.push((name.clone(), subject.clone()));
+                            }
+                        }
+                        pending.push(Task::Build(matrix));
+                        continue;
+                    }
+                    let needs_fallback = (has_fallback || finite_patterns)
+                        && !self.matrix_constructors_exhaustive(&heads, &arena, &canonical)?;
+                    let mut branches = Vec::new();
+                    let mut alternatives = Vec::new();
+                    for pattern in heads {
+                        let Pattern::Constructor(constructor) = &arena[pattern] else {
+                            unreachable!()
+                        };
+                        let named = matrix.rows.iter().any(|row| {
+                            matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
+                                if canonical[&other.head] == canonical[&constructor.head]
+                                    && (other.record || other.labels.iter().any(Option::is_some)))
+                        });
+                        // A pattern without `..` fixes the head's arity in this column, and one
+                        // with `..` may write a prefix of it. When every pattern of the head
+                        // ends in `..`, the longest prefix is split here and the generated
+                        // pattern keeps `..`, so the typed backend supplies the rest.
+                        let mut exact = None;
+                        let mut slots = Vec::new();
+                        let mut layouts = HashMap::new();
+                        for row in &matrix.rows {
+                            self.tick()?;
+                            if let Pattern::Constructor(other) = &arena[row.patterns[0]]
+                                && canonical[&other.head] == canonical[&constructor.head]
+                            {
+                                let mut layout = Vec::new();
+                                for slot in arguments::slots(&other.labels) {
+                                    self.tick()?;
+                                    let index = match slots.iter().position(|known| *known == slot)
+                                    {
+                                        Some(index) => index,
+                                        None => {
+                                            let index = slots.len();
+                                            slots.push(slot);
+                                            index
+                                        }
+                                    };
+                                    layout.push(index);
+                                }
+                                layouts.insert(row.patterns[0], layout);
+                                if !named && !other.ellipsis {
+                                    if exact.is_some_and(|arity| arity != other.fields.len()) {
+                                        return Err(invalid());
+                                    }
+                                    exact = Some(other.fields.len());
+                                }
+                            }
+                        }
+                        if exact.is_some_and(|arity| arity < slots.len()) {
+                            return Err(invalid());
+                        }
+                        if slots.len() > 256 {
+                            return Err(failure(SourceInferenceError::ResourceLimit));
+                        }
+                        let fields: Vec<_> = (0..slots.len())
+                            .map(|_| self.matrix_name())
+                            .collect::<Result<_, _>>()?;
+                        let mut rows = Vec::new();
+                        for row in &matrix.rows {
+                            self.tick()?;
+                            let mut copy = row.clone();
+                            match &arena[copy.patterns.remove(0)] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
+                                    let mut columns = vec![0; fields.len()];
+                                    for (field, column) in
+                                        other.fields.iter().zip(&layouts[&row.patterns[0]])
+                                    {
+                                        columns[*column] = *field;
+                                    }
+                                    copy.patterns.splice(..0, columns);
+                                }
+                                Pattern::Constructor(_) => continue,
+                                Pattern::Literal(_) | Pattern::Named { .. } => {
+                                    return Err(invalid());
+                                }
+                                Pattern::Bind(name) => {
+                                    if let Some(name) = name {
+                                        copy.bindings.push((name.clone(), subject.clone()));
+                                    }
+                                    copy.patterns
+                                        .splice(..0, std::iter::repeat_n(0, fields.len()));
+                                }
+                            }
+                            if copy.named_pattern_columns.contains(&subject) {
+                                for field in &fields {
+                                    self.tick()?;
+                                    copy.named_pattern_columns.insert(field.clone());
+                                }
+                            }
+                            rows.push(copy);
+                        }
+                        let mut subjects = fields.clone();
+                        subjects.extend(matrix.subjects.iter().cloned());
+                        let resolved = &canonical[&constructor.head];
+                        let head = if constructor.record {
+                            anonymous_head()
+                        } else if resolved.relative {
+                            self.copy_pattern_syntax(&constructor.syntax)?
+                        } else {
+                            // This name was resolved against the admitted
+                            // environment already. Preserve that identity on
+                            // re-entry: an enclosing namespace may contain a
+                            // different declaration with the same suffix.
+                            let name =
+                                if self.source_scope.user_name(&resolved.name) != resolved.name {
+                                    // A current-module private core name is
+                                    // already exact. `_root_` is a source prefix;
+                                    // putting it before an internal numeric name
+                                    // would make that identity unrecognizable.
+                                    resolved.name.clone()
+                                } else {
+                                    Name::from_components(["_root_"]).append_core(&resolved.name)
+                                };
+                            identifier(name)
+                        };
+                        let pattern = if named {
+                            // Each row retains its argument layout. Only the ordinary typed
+                            // matcher can resolve `.mk`, validate labels, and identify columns
+                            // that select one field through different named/positional layouts.
+                            let mut rows = Vec::new();
+                            for row in &matrix.rows {
+                                self.tick()?;
+                                let Pattern::Constructor(other) = &arena[row.patterns[0]] else {
+                                    continue;
+                                };
+                                if canonical[&other.head] != canonical[&constructor.head] {
+                                    continue;
+                                }
+                                let mut args: Vec<_> = other
+                                    .labels
+                                    .iter()
+                                    .zip(&layouts[&row.patterns[0]])
+                                    .map(|(label, column)| {
+                                        arguments::argument(
+                                            label,
+                                            identifier(fields[*column].clone()),
+                                        )
+                                    })
+                                    .collect();
+                                if other.ellipsis {
+                                    args.push(ellipsis());
+                                }
+                                rows.push(if other.record {
+                                    let record =
+                                        records::parts(&other.syntax)?.ok_or_else(invalid)?;
+                                    let mut annotation = record
+                                        .annotation
+                                        .map(|syntax| self.copy_pattern_syntax(syntax))
+                                        .transpose()?;
+                                    if let Some(mut type_) = annotation.take() {
+                                        // Earlier pattern columns are private until the row's
+                                        // body. An annotation still sees their written aliases.
+                                        for (name, subject) in row.bindings.iter().rev() {
+                                            self.tick()?;
+                                            type_ = Syntax::node(
+                                                parser_kind(&["Term", "matrixAlias"]),
+                                                vec![
+                                                    identifier(name.clone()),
+                                                    identifier(subject.clone()),
+                                                    type_,
+                                                ],
+                                            );
+                                        }
+                                        annotation = Some(type_);
+                                    }
+                                    Syntax::node(
+                                        parser_kind(&["Term", "matrixRecordLayout"]),
+                                        vec![null(args), null(annotation.into_iter().collect())],
+                                    )
+                                } else {
+                                    null(args)
+                                });
+                            }
+                            Syntax::node(
+                                parser_kind(&["Term", "matrixCtorPattern"]),
+                                vec![head, null(rows)],
+                            )
+                        } else {
+                            let mut arguments: Vec<_> =
+                                fields.into_iter().map(identifier).collect();
+                            if exact.is_none() {
+                                arguments.push(ellipsis());
+                            }
+                            if arguments.is_empty() {
+                                head
+                            } else {
+                                Syntax::node(
+                                    parser_kind(&["Term", "app"]),
+                                    vec![head, null(arguments)],
+                                )
+                            }
+                        };
+                        alternatives.push(Alternative { pattern });
+                        branches.push(Matrix {
+                            subjects,
+                            rows,
+                            recursive_root: false,
+                        });
+                    }
+                    // Catchall rows already participate, in source order, in
+                    // every explicit constructor branch. When those branches
+                    // cover the family there is no additional input on which
+                    // to run the catchall-only submatrix. Compiling it anyway
+                    // can invent a coverage failure in a later literal column
+                    // (notably when structural recursion reorders columns).
+                    // Keep every row's required elaboration witness: dropping
+                    // an unreachable fallback must not hide an invalid body.
+                    let mut fallback = Vec::new();
+                    if needs_fallback {
+                        for row in matrix.rows {
+                            self.tick()?;
+                            if let Pattern::Bind(name) = &arena[row.patterns[0]] {
+                                let mut copy = row.clone();
+                                copy.patterns.remove(0);
+                                if let Some(name) = name {
+                                    copy.bindings.push((name.clone(), subject.clone()));
+                                }
+                                fallback.push(copy);
+                            }
+                        }
+                    }
+                    if !fallback.is_empty() || (finite_patterns && needs_fallback) {
+                        alternatives.push(Alternative {
+                            pattern: wildcard(),
+                        });
+                        let subjects = if fallback.is_empty() {
+                            std::iter::once(subject.clone())
+                                .chain(matrix.subjects)
+                                .collect()
+                        } else {
+                            matrix.subjects
+                        };
+                        branches.push(Matrix {
+                            recursive_root: false,
+                            subjects,
+                            rows: fallback,
+                        });
+                    }
+                    pending.push(Task::Finish(
+                        subject,
+                        alternatives,
+                        built.len(),
+                        matrix.recursive_root,
+                    ));
+                    pending.extend(branches.into_iter().rev().map(Task::Build));
+                }
+            }
+        }
+        let mut result = built.pop().ok_or_else(invalid)?;
+        if !recursive_root {
+            for (name, value) in inputs.into_iter().rev() {
+                result = bind(name, value, result);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Lower a generated pattern conditional at its construction site. Its
+    /// branch bodies have already been processed by the do worklist, so do not
+    /// walk or expand them again. The ordinary matrix compiler and coverage
+    /// witnesses remain authoritative for the new match.
+    pub(super) fn lower_do_pattern_match(
+        &mut self,
+        syntax: Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        self.tick()?;
+        // The ordinary flat-match checker already owns exhaustive constructor
+        // arms and discriminant equality binders. Use the identical selection
+        // as the surrounding pattern walk, rather than forcing those matches
+        // through a matrix pass that cannot preserve named equalities yet.
+        if !self.complex_pattern_match(&syntax)? {
+            return Ok(syntax);
+        }
+        let mut required = Vec::new();
+        let body = self.compile_pattern_matrix(&syntax, &mut required, None)?;
+        Ok(if required.is_empty() {
+            body
+        } else {
+            Syntax::node(
+                parser_kind(&["Term", "matrixScope"]),
+                vec![null(required.into_iter().map(identifier).collect()), body],
+            )
+        })
+    }
+
+    /// Rebuild once, inside out. Ordinary flat matches are not cloned or changed.
+    /// `| p₁ | p₂ => rhs` as `| p₁ => rhs` and `| p₂ => rhs`: the pin's `expandMatchAlt`
+    /// (vendored Lean/Elab/BindersUtil.lean), which its term and do `match` apply to their
+    /// alternatives before elaborating them, as its equations do through `expandEqnsIntoMatch`.
+    /// Each copy keeps the same right-hand side. A name one group binds and another does not is
+    /// then simply unbound in that copy, as at the pin.
+    pub(super) fn expand_match_alternatives<'a>(
+        &mut self,
+        syntax: &'a Syntax,
+    ) -> Result<Cow<'a, Syntax>, NatDefinitionElabError> {
+        let mut scan = vec![syntax];
+        let mut needed = false;
+        while let Some(node) = scan.pop() {
+            self.tick()?;
+            if overload::syntax_alternatives(node).is_some()
+                || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+            {
+                continue;
+            }
+            if alternative_groups(node) > 1 {
+                needed = true;
+                break;
+            }
+            if let Syntax::Node { args, .. } = node {
+                scan.extend(args);
+            }
+        }
+        if !needed {
+            return Ok(Cow::Borrowed(syntax));
+        }
+        enum Task<'a> {
+            Visit(&'a Syntax),
+            Build(&'a Syntax, usize),
+        }
+        let null = Name::from_components(["null"]);
+        let mut tasks = vec![Task::Visit(syntax)];
+        let mut built: Vec<Syntax> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(node)
+                    if overload::syntax_alternatives(node).is_some()
+                        || node.kind() == Some(&parser_kind(&["Term", "binderTactic"])) =>
+                {
+                    built.push(self.copy_pattern_syntax(node)?);
+                }
+                Task::Visit(node @ Syntax::Node { args, .. }) => {
+                    tasks.push(Task::Build(node, built.len()));
+                    tasks.extend(args.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(leaf) => built.push(leaf.clone()),
+                Task::Build(Syntax::Node { info, kind, .. }, start) => {
+                    let mut args = built.split_off(start);
+                    // Alternatives live in the `null` node of their `matchAlts`.
+                    if *kind == null && args.iter().any(|arg| alternative_groups(arg) > 1) {
+                        args = args.into_iter().flat_map(split_alternative).collect();
+                    }
+                    built.push(Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args,
+                    });
+                }
+                Task::Build(..) => unreachable!("only nodes are built"),
+            }
+        }
+        built
+            .pop()
+            .map(Cow::Owned)
+            .ok_or_else(|| failure(SourceInferenceError::Scope))
+    }
+
+    pub(super) fn lower_pattern_matrices<'a>(
+        &mut self,
+        syntax: &'a Syntax,
+    ) -> Result<Cow<'a, Syntax>, NatDefinitionElabError> {
+        // Preparation can execute pattern macros and emit diagnostics. Each
+        // parser alternative gets this pass inside its own speculative Context,
+        // including choices returned by an imported macro expansion.
+        if overload::syntax_alternatives(syntax).is_some() {
+            return Ok(Cow::Borrowed(syntax));
+        }
+        if let Some(marked) = self.mark_equation_source(syntax)? {
+            return Ok(Cow::Owned(
+                self.lower_pattern_matrices(&marked)?.into_owned(),
+            ));
+        }
+        // A declaration by equations is its `letIdDecl` first, as the pin expands it before its
+        // `let` elaborates; the scan below reads every `let rec` declaration as one.
+        if let Some(expanded) = self.expand_let_equations(syntax)? {
+            return Ok(Cow::Owned(
+                self.lower_pattern_matrices(&expanded)?.into_owned(),
+            ));
+        }
+        let mut scan = vec![syntax];
+        let mut needed = false;
+        let mut mutation = false;
+        let mut nested = false;
+        let mut loops = false;
+        let mut local_roots = HashSet::new();
+        while let Some(node) = scan.pop() {
+            self.tick()?;
+            if node.kind() == Some(&parser_kind(&["Term", "localRecValue"]))
+                || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+                || overload::syntax_alternatives(node).is_some()
+            {
+                continue;
+            }
+            mutation |= do_notation::is_mutation(node);
+            nested |= node.kind() == Some(&parser_kind(&["Term", "nestedAction"]));
+            loops |= do_notation::is_while_loop(node);
+            needed |= self.complex_pattern_match(node)?
+                || pattern_function(node)
+                || diagnostics::is_diagnostic(node)
+                || collections::is_notation(node)
+                || cdot::is_cdot(node)
+                || binders::is_exists(node)
+                || binders::is_binder_predicate(node)
+                || node.kind() == Some(&parser_kind(&["Term", "binderDefault"]))
+                || record_terms::is_field_notation(node)
+                || self.fun_patterns(node)?
+                || node.kind() == Some(&Name::from_components(["term‹_›"]))
+                || node.kind() == Some(&Name::from_components(["termIfLet"]))
+                || let_pattern(node)
+                || node.kind() == Some(&Name::from_components(["Lean", "term_Matches_|"]))
+                || node.kind() == Some(&parser_kind(&["Term", "structInstFieldEqns"]))
+                || node.kind() == Some(&parser_kind(&["Term", "do"]))
+                || do_notation::is_term_block(node)
+                || pipeline_parts(node).is_some()
+                || sequence_parts(node).is_some();
+            if let Syntax::Node { args, .. } = node {
+                if node.kind() == Some(&parser_kind(&["Term", "letrec"])) {
+                    let binding = self.let_parts(args, false, true)?;
+                    let root = self.recursive_lambda_body(binding.value)?;
+                    local_roots.insert(std::ptr::from_ref(root));
+                }
+                scan.extend(args);
+            }
+        }
+        // `while` is its `for` loop first: the pin's macro expands before the element elaborates.
+        if loops {
+            let expanded = self.expand_while_loops(syntax)?;
+            return Ok(Cow::Owned(
+                self.lower_pattern_matrices(&expanded)?.into_owned(),
+            ));
+        }
+        // `(← e)` becomes `let x ← e` before its element first, as the pin expands an element's
+        // nested actions before elaborating it; a reassignment's action is then the mutation's.
+        if nested && let Some(lifted) = self.lift_nested_actions(syntax)? {
+            return Ok(Cow::Owned(
+                self.lower_pattern_matrices(&lifted)?.into_owned(),
+            ));
+        }
+        if mutation {
+            // `let mut` and reassignment become immutable `do` first; the result has none left.
+            let rewritten = self.eliminate_do_mutation(syntax)?;
+            return Ok(Cow::Owned(
+                self.lower_pattern_matrices(&rewritten)?.into_owned(),
+            ));
+        }
+        if !needed {
+            return Ok(Cow::Borrowed(syntax));
+        }
+        let mut root = syntax;
+        while let Some(inner) = parenthesized_inner(root)? {
+            self.tick()?;
+            root = inner;
+        }
+        enum Task<'a> {
+            Visit(&'a Syntax, bool),
+            Node(&'a Syntax, usize, bool),
+        }
+        let alternative_kind = parser_kind(&["Term", "matchAlt"]);
+        let mut tasks = vec![Task::Visit(syntax, false)];
+        let mut built = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(node, _)
+                    if node.kind() == Some(&parser_kind(&["Term", "localRecValue"]))
+                        || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+                        || overload::syntax_alternatives(node).is_some() =>
+                {
+                    built.push(self.copy_pattern_syntax(node)?);
+                }
+                Task::Visit(node @ Syntax::Node { kind, args, .. }, pattern) => {
+                    tasks.push(Task::Node(node, built.len(), pattern));
+                    for (index, argument) in args.iter().enumerate().rev() {
+                        self.tick()?;
+                        let pattern = if kind == &alternative_kind
+                            || kind == &parser_kind(&["Term", "doIfLet"])
+                        {
+                            index == 1
+                        } else if kind == &Name::from_components(["termIfLet"])
+                            || kind == &Name::from_components(["Lean", "term_Matches_|"])
+                        {
+                            index == 2
+                        } else if kind == &parser_kind(&["Term", "doPatDecl"])
+                            || kind == &parser_kind(&["Term", "letPatDecl"])
+                        {
+                            pattern || index == 0
+                        } else {
+                            pattern
+                        };
+                        tasks.push(Task::Visit(argument, pattern));
+                    }
+                }
+                Task::Visit(leaf, _) => built.push(leaf.clone()),
+                Task::Node(original @ Syntax::Node { info, kind, .. }, start, pattern) => {
+                    let node = Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args: built.split_off(start),
+                    };
+                    // `·` first: collection notation would turn a tuple into `Prod.mk`.
+                    let node = self.expand_cdot_node(node, pattern)?;
+                    let node = self.expand_diagnostic_node(node, original, pattern)?;
+                    let node = self.expand_collection_node(node, pattern)?;
+                    let node = self.expand_do_node(node, pattern)?;
+                    let node = self.expand_binder_predicate_node(node, pattern)?;
+                    let node = self.expand_optional_binder_node(node, pattern, false)?;
+                    let node = self.expand_exists_node(node, pattern)?;
+                    let node = self.expand_record_field_node(node, pattern)?;
+                    let node = self.expand_offset_pattern(node, pattern)?;
+                    let node = self.expand_fun_patterns(node, pattern)?;
+                    let node = expand_field_equations(node, pattern);
+                    let node = expand_assumption(node, pattern);
+                    let node = expand_if_let(node, pattern);
+                    let node = expand_let_pattern(node, pattern);
+                    let node = expand_matches(node, pattern);
+                    let node = expand_pipeline(node, pattern);
+                    let node = expand_sequence(node, pattern);
+                    let mut required = Vec::new();
+                    let node = if local_roots.contains(&std::ptr::from_ref(original))
+                        && self.complex_pattern_match(&node)?
+                    {
+                        // Keep all bodies inside this owned syntax tree. The
+                        // term driver can borrow and retry them on its heap
+                        // worklist, without recursive host calls or leaking an
+                        // arena. Header identities and typing are resolved only
+                        // when the local definition is actually elaborated.
+                        self.local_recursive_matrices(node)?
+                    } else if pattern_function(&node) {
+                        self.compile_pattern_function(node)?
+                    } else if self.complex_pattern_match(&node)?
+                        && (std::ptr::eq(original, root)
+                            || !self.has_unresolved_dot_definition_pattern(&node)?)
+                    {
+                        let column = if std::ptr::eq(original, root) {
+                            self.recursion.as_mut().filter(|r| r.pending).map(|r| {
+                                r.matrix = true;
+                                r.column
+                            })
+                        } else {
+                            None
+                        };
+                        self.compile_pattern_matrix_recording(
+                            &node,
+                            &mut required,
+                            column,
+                            Some(original),
+                        )?
+                    } else {
+                        node
+                    };
+                    // Coverage belongs to this match's actual elaboration, not
+                    // to an unchosen tactic alternative elsewhere in the term.
+                    built.push(if required.is_empty() {
+                        node
+                    } else {
+                        Syntax::node(
+                            parser_kind(&["Term", "matrixScope"]),
+                            vec![null(required.into_iter().map(identifier).collect()), node],
+                        )
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(Cow::Owned(built.pop().expect("rewritten root")))
+    }
+
+    /// The original matrix, ordinary decision tree, then one tree per possible
+    /// root column. Trees are only candidate syntax: each selected body still
+    /// passes the ordinary coverage, termination, type, and kernel checks.
+    /// An impossible structural split is retained as a missing candidate, not
+    /// turned into a failure in an unchosen tactic branch.
+    fn local_recursive_matrices(&mut self, node: Syntax) -> Result<Syntax, NatDefinitionElabError> {
+        let parts = expect_node(
+            &node,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "local recursive matrix",
+        )?;
+        let discriminants = expect_null_args(&parts[3], "local recursive discriminants")?;
+        let columns = discriminants.len().div_ceil(2);
+        let mut bodies = vec![self.copy_pattern_syntax(&node)?];
+        for column in std::iter::once(None).chain((0..columns).map(Some)) {
+            self.tick()?;
+            let mut required = Vec::new();
+            let body = match self.compile_pattern_matrix(&node, &mut required, column) {
+                Ok(body) => body,
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
+                    recursion::RecursionError::RootMatchRequired,
+                ))) if column.is_some() => {
+                    bodies.push(Syntax::Missing);
+                    continue;
+                }
+                Err(problem) => return Err(problem),
+            };
+            bodies.push(if required.is_empty() {
+                body
+            } else {
+                Syntax::node(
+                    parser_kind(&["Term", "matrixScope"]),
+                    vec![null(required.into_iter().map(identifier).collect()), body],
+                )
+            });
+        }
+        Ok(Syntax::node(
+            parser_kind(&["Term", "localRecValue"]),
+            bodies,
+        ))
+    }
+}
+
+/// The number of pattern groups of a `matchAlt` (`| p₁ | p₂ => rhs` has two), else 0.
+fn alternative_groups(syntax: &Syntax) -> usize {
+    match syntax {
+        Syntax::Node { kind, args, .. }
+            if *kind == parser_kind(&["Term", "matchAlt"]) && args.len() == 4 =>
+        {
+            match &args[1] {
+                Syntax::Node { args: groups, .. } => groups.len().div_ceil(2),
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// One `matchAlt` per pattern group, each with the alternative's own `|`, `=>` and right-hand side.
+fn split_alternative(alternative: Syntax) -> Vec<Syntax> {
+    if alternative_groups(&alternative) <= 1 {
+        return vec![alternative];
+    }
+    let Syntax::Node { info, kind, args } = &alternative else {
+        unreachable!("an alternative with groups is a node");
+    };
+    let Syntax::Node { args: groups, .. } = &args[1] else {
+        unreachable!("an alternative's groups are a node");
+    };
+    groups
+        .iter()
+        .step_by(2)
+        .map(|group| Syntax::Node {
+            info: *info,
+            kind: kind.clone(),
+            args: vec![
+                args[0].clone(),
+                Syntax::node(Name::from_components(["null"]), vec![group.clone()]),
+                args[2].clone(),
+                args[3].clone(),
+            ],
+        })
+        .collect()
+}

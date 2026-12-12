@@ -4,7 +4,7 @@
 //! delayed assignments, assignment justifications, DAG-preserving instantiation, occurs-check,
 //! and targeted wake-up dependency tracking.
 
-use crate::lctx::LocalContext;
+use crate::lctx::{LocalContext, LocalDecl};
 use fln_core::expr::{Expr, ExprNode, FVarId, MVarId};
 use fln_core::name::Name;
 use std::collections::{HashMap, HashSet};
@@ -57,6 +57,10 @@ pub struct MetavarDecl {
     pub depth: u32,
     pub origin: Option<Name>,
     pub delayed: Option<DelayedAssignment>,
+    /// The pin's `numScopeArgs`: a metavariable that abstracts this many parameters out of
+    /// another (`elimMVarDeps`). Applied to exactly that many arguments it may be solved by
+    /// constant approximation without `constApprox` (`processConstApprox`).
+    pub scope_args: Option<usize>,
 }
 
 /// Error arising from invalid metavariable operations.
@@ -65,6 +69,7 @@ pub enum MetavarError {
     AlreadyAssigned { id: MVarId },
     OccursCheckFailed { id: MVarId },
     SyntheticOpaqueBlocked { id: MVarId },
+    ReadOnly { id: MVarId },
     NotDeclared { id: MVarId },
 }
 
@@ -86,6 +91,11 @@ impl std::fmt::Display for MetavarError {
                 "cannot assign synthetic opaque metavariable ?{} via standard unification",
                 id.0.to_display_string()
             ),
+            Self::ReadOnly { id } => write!(
+                f,
+                "cannot assign metavariable ?{} from an enclosing scope",
+                id.0.to_display_string()
+            ),
             Self::NotDeclared { id } => write!(
                 f,
                 "metavariable ?{} is not declared",
@@ -102,9 +112,83 @@ impl std::error::Error for MetavarError {}
 pub struct MetavarStore {
     decls: HashMap<MVarId, MetavarDecl>,
     assignments: HashMap<MVarId, MetavarAssignment>,
+    /// In a temporary metavariable scope, only declarations created inside it
+    /// are assignable. Checkpoints carry this permission set with their store.
+    assignment_scope: Option<HashSet<MVarId>>,
     /// Reverse edges from types, local contexts, assignment values and explicit reads.
     readers: HashMap<MVarId, HashSet<MVarId>>,
+    /// The next index the unifier may use for a fresh local (`_fln_unify_local.N`).
+    unify_locals: FreshLocalCounter,
+    /// Monotone counter incremented on every accepted metavariable assignment.
+    revision: AssignmentRevision,
+    /// Operational O(delta) undo log active only during speculative unifier trials.
+    undo: MVarUndoTrail,
 }
+
+#[derive(Debug)]
+enum MVarUndo {
+    Declared {
+        id: MVarId,
+        prev_decl: Option<MetavarDecl>,
+        added_to_scope: bool,
+        added_readers: Vec<MVarId>,
+    },
+    Assigned {
+        id: MVarId,
+        prev_revision: u64,
+        added_readers: Vec<MVarId>,
+    },
+}
+
+/// Operational undo log for speculative in-place trials. Cloned stores start
+/// outside any trial, and semantic equality ignores the trail.
+#[derive(Debug, Default)]
+struct MVarUndoTrail {
+    active: usize,
+    entries: Vec<MVarUndo>,
+}
+
+impl Clone for MVarUndoTrail {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for MVarUndoTrail {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MVarUndoTrail {}
+
+/// A name generator, like the pin's `ngen`: it only ever advances, and it travels
+/// with every copy of the store, so no unification batch reuses an identity an
+/// earlier batch created and nothing has to walk the store to avoid one. It is not
+/// part of the store's meaning, so two stores that differ only here are equal.
+#[derive(Debug, Clone, Copy, Default)]
+struct FreshLocalCounter(u64);
+
+impl PartialEq for FreshLocalCounter {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FreshLocalCounter {}
+
+/// Operational monotone counter tracking assignment mutations across checkpoints.
+/// Semantic equality ignores the counter; transaction leak audits compare it explicitly.
+#[derive(Debug, Clone, Copy, Default)]
+struct AssignmentRevision(u64);
+
+impl PartialEq for AssignmentRevision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AssignmentRevision {}
 
 /// Expression children, including metadata. One inventory serves substitution
 /// and dependency discovery so a container cannot be transparent to only one.
@@ -130,9 +214,82 @@ fn expression_children(expr: &Expr) -> [Option<&Expr>; 3] {
     }
 }
 
+/// `f a₁ … aₙ`'s arguments, in order, when its head `f` is an assigned metavariable.
+fn assigned_head<'a>(
+    assignments: &'a HashMap<MVarId, MetavarAssignment>,
+    expr: &'a Expr,
+) -> Option<(&'a MetavarAssignment, Vec<&'a Expr>)> {
+    let mut arguments = Vec::new();
+    let mut head = expr;
+    while let ExprNode::App { f, a } = head.node() {
+        arguments.push(a);
+        head = f;
+    }
+    let ExprNode::MVar { id } = head.node() else {
+        return None;
+    };
+    if arguments.is_empty() {
+        return None;
+    }
+    arguments.reverse();
+    Some((assignments.get(id)?, arguments))
+}
+
+/// The pin's `apply_beta` (`kernel/instantiate.cpp`) with `preserve_data = false` and
+/// `zeta = true`: each leading lambda of `f` consumes one argument, a `let` or metadata
+/// on that spine is removed while arguments remain, and the arguments left over are
+/// applied to the result. The result is not reduced further.
+fn apply_beta(f: &Expr, arguments: &[Expr]) -> Result<Expr, fln_core::expr::TooManyBoundVars> {
+    let mut term = f.clone();
+    let mut consumed = 0;
+    loop {
+        match term.node() {
+            ExprNode::Lam { body, .. } => {
+                consumed += 1;
+                if consumed == arguments.len() {
+                    return body.subst_loose(0, arguments);
+                }
+                term = body.clone();
+            }
+            ExprNode::LetE { value, body, .. } => {
+                term = body.subst_loose(0, std::slice::from_ref(value))?;
+            }
+            ExprNode::MData { expr, .. } => term = expr.clone(),
+            _ => {
+                let head = term.subst_loose(0, &arguments[..consumed])?;
+                return Ok(arguments[consumed..]
+                    .iter()
+                    .fold(head, |function, argument| {
+                        Expr::app(function, argument.clone())
+                    }));
+            }
+        }
+    }
+}
+
 impl MetavarStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn restrict_assignments_to_new(&mut self) {
+        self.assignment_scope = Some(HashSet::new());
+    }
+
+    /// A private substitution store for closing residual metavariables into
+    /// universally quantified kernel obligations. Its assignments are temporary
+    /// bound-local substitutions, not elaboration solutions; never publish this
+    /// copy back into a transaction. The original store retains its scope.
+    pub(crate) fn clone_for_validation(&self) -> Self {
+        let mut copy = self.clone();
+        copy.assignment_scope = None;
+        copy
+    }
+
+    pub(crate) fn assignment_permitted(&self, id: &MVarId) -> bool {
+        self.assignment_scope
+            .as_ref()
+            .is_none_or(|fresh| fresh.contains(id))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -151,8 +308,169 @@ impl MetavarStore {
         &self.assignments
     }
 
+    /// Monotone revision counter incremented whenever an assignment commits into this store.
+    pub fn assignment_revision(&self) -> u64 {
+        self.revision.0
+    }
+
+    /// The first index the next unification batch may use for a fresh local.
+    pub(crate) fn unify_locals(&self) -> u64 {
+        self.unify_locals.0
+    }
+
+    /// Record how far a batch advanced the fresh-local counter; it never moves back.
+    pub(crate) fn advance_unify_locals(&mut self, next: u64) {
+        self.unify_locals.0 = self.unify_locals.0.max(next);
+    }
+
     pub fn get_decl(&self, id: &MVarId) -> Option<&MetavarDecl> {
         self.decls.get(id)
+    }
+
+    /// Insert a generalized dependency only into a saved scope that already
+    /// contains its auto-bound anchor. Other scopes and all metavariable
+    /// metadata stay intact. The caller meters the declaration/context walks.
+    pub(crate) fn begin_trial(&mut self) -> usize {
+        self.undo.active += 1;
+        self.undo.entries.len()
+    }
+
+    pub(crate) fn commit_trial(&mut self, mark: usize) {
+        debug_assert!(self.undo.active > 0);
+        debug_assert!(mark <= self.undo.entries.len());
+        self.undo.active -= 1;
+        if self.undo.active == 0 {
+            self.undo.entries.clear();
+        }
+    }
+
+    pub(crate) fn rollback_trial(&mut self, mark: usize) -> usize {
+        debug_assert!(self.undo.active > 0);
+        debug_assert!(mark <= self.undo.entries.len());
+        let mut undone = 0usize;
+        while self.undo.entries.len() > mark {
+            let entry = self.undo.entries.pop().expect("trail above mark");
+            undone += 1;
+            match entry {
+                MVarUndo::Declared {
+                    id,
+                    prev_decl,
+                    added_to_scope,
+                    added_readers,
+                } => {
+                    match prev_decl {
+                        Some(decl) => {
+                            self.decls.insert(id.clone(), decl);
+                        }
+                        None => {
+                            self.decls.remove(&id);
+                        }
+                    }
+                    if added_to_scope && let Some(fresh) = &mut self.assignment_scope {
+                        fresh.remove(&id);
+                    }
+                    for read in added_readers {
+                        undone += 1;
+                        if let Some(readers) = self.readers.get_mut(&read) {
+                            readers.remove(&id);
+                            if readers.is_empty() {
+                                self.readers.remove(&read);
+                            }
+                        }
+                    }
+                }
+                MVarUndo::Assigned {
+                    id,
+                    prev_revision,
+                    added_readers,
+                } => {
+                    self.assignments.remove(&id);
+                    self.revision = AssignmentRevision(prev_revision);
+                    for dep in added_readers {
+                        undone += 1;
+                        if let Some(readers) = self.readers.get_mut(&dep) {
+                            readers.remove(&id);
+                            if readers.is_empty() {
+                                self.readers.remove(&dep);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.undo.active -= 1;
+        if self.undo.active == 0 {
+            self.undo.entries.clear();
+        }
+        undone
+    }
+
+    pub(crate) fn insert_local_before(
+        &mut self,
+        id: &MVarId,
+        anchor: &FVarId,
+        local: &LocalDecl,
+    ) -> Result<bool, MetavarError> {
+        debug_assert_eq!(self.undo.active, 0);
+        let declaration = self
+            .decls
+            .get(id)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?;
+        let Some(position) = declaration
+            .lctx
+            .decls()
+            .iter()
+            .position(|entry| &entry.id == anchor)
+        else {
+            return Ok(false);
+        };
+        if declaration.lctx.contains(&local.id) {
+            return Ok(false);
+        }
+        let mut locals = declaration.lctx.decls().to_vec();
+        locals.insert(position, local.clone());
+        let mut lctx = LocalContext::new();
+        for entry in locals {
+            match entry.value {
+                Some(value) => {
+                    lctx.add_let(entry.id, entry.user_name, entry.type_, value);
+                }
+                None => {
+                    lctx.add_param(entry.id, entry.user_name, entry.type_, entry.binder_info);
+                }
+            }
+        }
+        let mut dependencies = self.collect_mvars(&local.type_);
+        if let Some(value) = &local.value {
+            dependencies.extend(self.collect_mvars(value));
+        }
+        self.decls
+            .get_mut(id)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
+            .lctx = lctx;
+        for read in dependencies {
+            self.readers.entry(read).or_default().insert(id.clone());
+        }
+        Ok(true)
+    }
+
+    /// Change inference policy without replacing scope, dependencies, or assignments.
+    pub(crate) fn set_kind(&mut self, id: &MVarId, kind: MetavarKind) -> Result<(), MetavarError> {
+        debug_assert_eq!(self.undo.active, 0);
+        self.decls
+            .get_mut(id)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
+            .kind = kind;
+        Ok(())
+    }
+
+    pub(crate) fn set_scope_args(&mut self, id: &MVarId, count: usize) -> Result<(), MetavarError> {
+        debug_assert_eq!(self.undo.active, 0);
+        self.decls
+            .get_mut(id)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
+            .scope_args = Some(count);
+        Ok(())
     }
 
     pub fn is_declared(&self, id: &MVarId) -> bool {
@@ -184,6 +502,13 @@ impl MetavarStore {
         depth: u32,
         origin: Option<Name>,
     ) -> &MetavarDecl {
+        let added_to_scope = if !self.decls.contains_key(&id)
+            && let Some(fresh) = &mut self.assignment_scope
+        {
+            fresh.insert(id.clone())
+        } else {
+            false
+        };
         let mut read_mvars = self.collect_mvars(&type_);
         for local in lctx.decls() {
             read_mvars.extend(self.collect_mvars(&local.type_));
@@ -191,10 +516,18 @@ impl MetavarStore {
                 read_mvars.extend(self.collect_mvars(value));
             }
         }
+        let mut added_readers = Vec::new();
         for read in read_mvars {
-            self.readers.entry(read).or_default().insert(id.clone());
+            let inserted = self
+                .readers
+                .entry(read.clone())
+                .or_default()
+                .insert(id.clone());
+            if inserted && self.undo.active > 0 {
+                added_readers.push(read);
+            }
         }
-        self.decls.insert(
+        let prev_decl = self.decls.insert(
             id.clone(),
             MetavarDecl {
                 id: id.clone(),
@@ -205,8 +538,17 @@ impl MetavarStore {
                 depth,
                 origin,
                 delayed: None,
+                scope_args: None,
             },
         );
+        if self.undo.active > 0 {
+            self.undo.entries.push(MVarUndo::Declared {
+                id: id.clone(),
+                prev_decl,
+                added_to_scope,
+                added_readers,
+            });
+        }
         self.decls.get(&id).unwrap()
     }
 
@@ -229,6 +571,9 @@ impl MetavarStore {
             .decls
             .get(&id)
             .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?;
+        if !self.assignment_permitted(&id) {
+            return Err(MetavarError::ReadOnly { id });
+        }
         if decl.kind == MetavarKind::SyntheticOpaque
             && justification == AssignmentJustification::DirectDefEq
         {
@@ -242,24 +587,39 @@ impl MetavarStore {
             return Err(MetavarError::OccursCheckFailed { id });
         }
         let wake_ups = self.targeted_wake_up(&id);
+        let mut added_readers = Vec::new();
         for dependency in dependencies {
-            self.readers
-                .entry(dependency)
+            let inserted = self
+                .readers
+                .entry(dependency.clone())
                 .or_default()
                 .insert(id.clone());
+            if inserted && self.undo.active > 0 {
+                added_readers.push(dependency);
+            }
         }
+        let prev_revision = self.revision.0;
         self.assignments.insert(
-            id,
+            id.clone(),
             MetavarAssignment {
                 expr: val,
                 justification,
             },
         );
+        self.revision.0 = self.revision.0.saturating_add(1);
+        if self.undo.active > 0 {
+            self.undo.entries.push(MVarUndo::Assigned {
+                id,
+                prev_revision,
+                added_readers,
+            });
+        }
         Ok(wake_ups)
     }
 
     /// Register a dependency: `reader` reads / depends on `read`.
     pub fn register_reader(&mut self, read: MVarId, reader: MVarId) {
+        debug_assert_eq!(self.undo.active, 0);
         self.readers.entry(read).or_default().insert(reader);
     }
 
@@ -288,6 +648,12 @@ impl MetavarStore {
     /// Node addresses are local memo keys only, never ordering or persisted
     /// identity. Input roots and assignments stay borrowed for the whole walk,
     /// so an input allocation cannot disappear and have its address reused.
+    ///
+    /// An application whose head is an assigned metavariable is beta-reduced
+    /// against its instantiated arguments, as the pin's `instantiateMVars`
+    /// (`instantiate_direct_fn::visit_app`): after `apply Prod.Lex.right`, the
+    /// goal `?s y (y + 1)` with `?s := fun a b => a < b` is `y < y + 1`, not a
+    /// beta redex that `omega` and the goal display then see.
     #[allow(clippy::too_many_lines)]
     pub fn instantiate(&self, expr: &Expr) -> Expr {
         if self.assignments.is_empty() || !expr.has_expr_mvar() {
@@ -329,6 +695,20 @@ impl MetavarStore {
                 self.assignments
                     .get(id)
                     .map_or_else(|| current.clone(), |assignment| child(&assignment.expr))
+            } else if let Some((assignment, arguments)) =
+                assigned_head(&self.assignments, current)
+                // Any other head is the structural rebuild below, which keeps sharing.
+                && matches!(
+                    child(&assignment.expr).node(),
+                    ExprNode::Lam { .. } | ExprNode::LetE { .. } | ExprNode::MData { .. }
+                )
+            {
+                let head = child(&assignment.expr);
+                let arguments: Vec<Expr> = arguments.into_iter().map(child).collect();
+                // A bound-variable index past `u32` cannot be substituted; the
+                // application itself is definitionally the same term.
+                apply_beta(&head, &arguments)
+                    .unwrap_or_else(|_| arguments.into_iter().fold(head, Expr::app))
             } else if expression_children(current)
                 .into_iter()
                 .flatten()
@@ -445,6 +825,108 @@ mod tests {
     }
 
     #[test]
+    fn generalized_locals_rebase_only_anchored_scopes_and_preserve_state() {
+        let mut store = MetavarStore::new();
+        let outside = declare(&mut store, "outside");
+        store
+            .assign(
+                outside.clone(),
+                Expr::sort(Level::zero()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        let type_dep = declare(&mut store, "carrier_type");
+        let value_dep = declare(&mut store, "carrier_value");
+        let anchor = FVarId(Name::from_components(["auto"]));
+        let tail = FVarId(Name::from_components(["tail"]));
+        let mut scope = LocalContext::new();
+        scope.add_param(
+            anchor.clone(),
+            anchor.0.clone(),
+            Expr::sort(Level::one()),
+            BinderInfo::Implicit,
+        );
+        scope.add_let(
+            tail.clone(),
+            tail.0.clone(),
+            Expr::sort(Level::one()),
+            Expr::sort(Level::zero()),
+        );
+        let inside = MVarId(Name::from_components(["inside"]));
+        store.declare(
+            inside.clone(),
+            inside.0.clone(),
+            Expr::sort(Level::one()),
+            scope,
+            MetavarKind::SyntheticOpaque,
+            3,
+            Some(Name::from_components(["origin"])),
+        );
+        let declaration = store.decls.get_mut(&inside).unwrap();
+        declaration.delayed = Some(DelayedAssignment {
+            fvars: vec![anchor.clone()],
+            val: Expr::fvar(anchor.clone()),
+        });
+        declaration.scope_args = Some(2);
+        let original_inside = store.get_decl(&inside).unwrap().clone();
+        let original_outside = store.get_decl(&outside).unwrap().clone();
+        let assignments = store.assignments().clone();
+        let revision = store.assignment_revision();
+        let carrier = LocalDecl {
+            id: FVarId(Name::from_components(["carrier"])),
+            user_name: Name::from_components(["carrier"]),
+            type_: metadata(Expr::mvar(type_dep.clone())),
+            value: Some(metadata(Expr::mvar(value_dep.clone()))),
+            binder_info: BinderInfo::Default,
+            index: 99,
+        };
+        assert!(
+            !store
+                .insert_local_before(&outside, &anchor, &carrier)
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_local_before(&inside, &anchor, &carrier)
+                .unwrap()
+        );
+        assert_eq!(store.get_decl(&outside), Some(&original_outside));
+        let mut rebased = store.get_decl(&inside).unwrap().clone();
+        assert_eq!(
+            rebased
+                .lctx
+                .decls()
+                .iter()
+                .map(|local| (local.id.clone(), local.index))
+                .collect::<Vec<_>>(),
+            [(carrier.id.clone(), 0), (anchor, 1), (tail, 2)]
+        );
+        assert_eq!(
+            rebased.lctx.decls()[2].value,
+            original_inside.lctx.decls()[1].value
+        );
+        rebased.lctx = original_inside.lctx.clone();
+        assert_eq!(rebased, original_inside);
+        assert_eq!(store.assignments(), &assignments);
+        assert_eq!(store.assignment_revision(), revision);
+        assert_eq!(
+            store.targeted_wake_up(&type_dep),
+            HashSet::from([inside.clone()])
+        );
+        assert_eq!(
+            store.targeted_wake_up(&value_dep),
+            HashSet::from([inside.clone()])
+        );
+        let snapshot = store.clone();
+        assert!(
+            !store
+                .insert_local_before(&inside, &carrier.id, &carrier)
+                .unwrap()
+        );
+        assert_eq!(store, snapshot);
+    }
+
+    #[test]
     fn metadata_cannot_hide_a_direct_cycle_and_refusal_is_atomic() {
         let mut store = MetavarStore::new();
         let id = declare(&mut store, "m");
@@ -541,6 +1023,101 @@ mod tests {
             .assign(id, value.clone(), AssignmentJustification::DirectDefEq)
             .unwrap();
         assert_eq!(store.instantiate(&input), build(value));
+    }
+
+    /// The pin's `instantiateMVars` beta-reduces an assigned head (`apply_beta` with
+    /// `preserve_data = false`, `zeta = true`), and only that head.
+    #[test]
+    fn an_assigned_head_is_beta_reduced_against_its_arguments() {
+        let constant = |name: &str| Expr::const_(Name::from_components([name]), Vec::new());
+        let bvar = |index: u32| Expr::bvar(index).unwrap();
+        let lam = |body: Expr| {
+            Expr::lam(
+                Name::from_components(["x"]),
+                constant("T"),
+                body,
+                BinderInfo::Default,
+            )
+        };
+        let apps = |head: Expr, arguments: &[Expr]| {
+            arguments.iter().fold(head, |function, argument| {
+                Expr::app(function, argument.clone())
+            })
+        };
+        let (a, b, c) = (constant("a"), constant("b"), constant("c"));
+        let reduce = |value: Expr, arguments: &[Expr]| {
+            let mut store = MetavarStore::new();
+            let id = declare(&mut store, "f");
+            store
+                .assign(id.clone(), value, AssignmentJustification::DirectDefEq)
+                .unwrap();
+            store.instantiate(&apps(Expr::mvar(id), arguments))
+        };
+        // Each lambda consumes one argument, in order.
+        assert_eq!(
+            reduce(
+                lam(lam(apps(constant("g"), &[bvar(0), bvar(1)]))),
+                &[a.clone(), b.clone()]
+            ),
+            apps(constant("g"), &[b.clone(), a.clone()]),
+        );
+        // Arguments left over are applied to the result.
+        assert_eq!(
+            reduce(
+                lam(Expr::app(constant("g"), bvar(0))),
+                &[a.clone(), b.clone()]
+            ),
+            apps(constant("g"), &[a.clone(), b.clone()]),
+        );
+        // A `let` and metadata on the spine are removed while arguments remain.
+        let spine = metadata(Expr::let_e(
+            Name::from_components(["z"]),
+            constant("T"),
+            c.clone(),
+            lam(apps(constant("h"), &[bvar(1), bvar(0)])),
+            false,
+        ));
+        assert_eq!(
+            reduce(spine, std::slice::from_ref(&a)),
+            apps(constant("h"), &[c, a.clone()]),
+        );
+        // The result is not reduced further.
+        let inner = Expr::app(lam(bvar(0)), bvar(0));
+        assert_eq!(
+            reduce(lam(inner), std::slice::from_ref(&a)),
+            Expr::app(lam(bvar(0)), a.clone()),
+        );
+        // A non-lambda assignment is applied as it is.
+        assert_eq!(
+            reduce(constant("g"), std::slice::from_ref(&a)),
+            Expr::app(constant("g"), a.clone()),
+        );
+        // An assignment chain is followed before reducing; an unassigned head is kept.
+        let mut store = MetavarStore::new();
+        let f = declare(&mut store, "f");
+        let g = declare(&mut store, "g");
+        let open = declare(&mut store, "open");
+        store
+            .assign(
+                f.clone(),
+                Expr::mvar(g.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        store
+            .assign(g, lam(bvar(0)), AssignmentJustification::DirectDefEq)
+            .unwrap();
+        assert_eq!(
+            store.instantiate(&Expr::app(Expr::mvar(f.clone()), a.clone())),
+            a
+        );
+        assert_eq!(
+            store.instantiate(&Expr::app(
+                Expr::mvar(open.clone()),
+                Expr::app(Expr::mvar(f), b.clone())
+            )),
+            Expr::app(Expr::mvar(open), b),
+        );
     }
 
     #[test]
@@ -716,5 +1293,68 @@ mod tests {
         assert_eq!(child.targeted_wake_up(&b), HashSet::from([a.clone()]));
         assert!(parent.targeted_wake_up(&b).is_empty());
         assert!(!parent.is_assigned(&a));
+    }
+
+    #[test]
+    fn trial_rollback_and_commit_preserve_exact_store_state() {
+        let mut store = MetavarStore::new();
+        let a = declare(&mut store, "a");
+        let b = declare(&mut store, "b");
+        let baseline = store.clone();
+
+        // Outer trial with a nested rolled-back inner trial and a committed inner trial.
+        let outer = store.begin_trial();
+        let c = declare(&mut store, "c");
+        store
+            .assign(
+                a.clone(),
+                Expr::mvar(c.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        let inner = store.begin_trial();
+        let d = declare(&mut store, "d");
+        store
+            .assign(
+                b.clone(),
+                Expr::mvar(d.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        let undone_inner = store.rollback_trial(inner);
+        assert!(undone_inner >= 2);
+        assert!(!store.is_assigned(&b));
+        assert!(store.get_decl(&d).is_none());
+        assert!(store.targeted_wake_up(&d).is_empty());
+        assert!(store.is_assigned(&a));
+        assert_eq!(store.targeted_wake_up(&c), HashSet::from([a.clone()]));
+
+        // Rolling back outer restores the exact pre-trial baseline (decls, assignments, readers, revision).
+        let undone_outer = store.rollback_trial(outer);
+        assert!(undone_outer >= 2);
+        assert_eq!(store, baseline);
+        assert!(store.targeted_wake_up(&c).is_empty());
+        assert!(store.targeted_wake_up(&b).is_empty());
+
+        // Committing a trial retains its mutations identically to non-trial execution.
+        let mut direct = baseline.clone();
+        direct
+            .assign(
+                a.clone(),
+                Expr::mvar(b.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        let mark = store.begin_trial();
+        store
+            .assign(
+                a.clone(),
+                Expr::mvar(b.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        store.commit_trial(mark);
+        assert_eq!(store, direct);
+        assert_eq!(store.targeted_wake_up(&b), HashSet::from([a]));
     }
 }

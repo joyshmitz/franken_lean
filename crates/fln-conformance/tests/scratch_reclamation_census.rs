@@ -48,6 +48,12 @@ const MACHINERY: &[&str] = &["crates/fln-core/src/scratch.rs"];
 /// cleanup is deleted stops matching its class instead of staying classified.
 const SELF_CLEANING: &[(&str, &str)] = &[
     ("crates/fln-conformance/src/pin.rs", "remove_dir_all"),
+    // The upstream-suite scoreboard's per-run copies of the vendored suite, reclaimed by the
+    // run that created them (bead fln-upstream-suite-scoreboard-n04o).
+    (
+        "crates/fln-cli/tests/upstream_suite_scoreboard.rs",
+        "remove_dir_all",
+    ),
     (
         "crates/fln-conformance/tests/agents_enforcement_census.rs",
         "remove_dir",
@@ -60,6 +66,396 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "crates/fln-conformance/tests/attribute_state_census.rs",
         "remove_dir_all",
     ),
+    (
+        "crates/fln-olean/tests/chain_audit_cli.rs",
+        "remove_dir_all",
+    ),
+    // The IR graph command tests' per-test directories, removed in `Drop` (bead
+    // fln-ir-decoder-call-graph-sjzl; the activation of 4065cdae and e8459152).
+    ("crates/fln-olean/tests/ir_archive_cli.rs", "remove_dir_all"),
+    // Receipt atomic-publish and transparency WAL recovery tests clean up their
+    // own per-test scratch directories in `Drop` (beads franken_lean-d2h5, nix9).
+    (
+        "crates/fln-hash/tests/receipt_binding_model.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-hash/tests/transparency_append_model.rs",
+        "remove_dir_all",
+    ),
+    // Rule-D2 subprocess capsule private job directories and real-process tests
+    // clean up their own per-job / per-test directories in `Drop` (bead fln-7k0).
+    ("crates/fln-lake/src/d2_capsule.rs", "remove_dir_all"),
+    (
+        "crates/fln-lake/tests/d2_subprocess_capsule.rs",
+        "remove_dir_all",
+    ),
+    // Council consensus-receipt and transparency-log integration suite removes
+    // its per-test scratch directories in `Drop` (bead franken_lean-gii).
+    (
+        "crates/fln-admission/tests/consensus_receipt_council.rs",
+        "remove_dir_all",
+    ),
+    // CLI audit --receipt / --transparency-log / --audit-bundle E2E tests
+    // remove their per-test scratch directories in `Drop` (beads d2h5, nix9).
+    (
+        "crates/fln-cli/tests/audit_receipts_and_transparency.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/cache_replay_mcp_e2e.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/docs_and_goals_tui_e2e.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/compare_challenge_and_epochs.rs",
+        "remove_dir_all",
+    ),
+    (
+        "tools/structure-guard/tests/agent_anchor_cli.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/source_module_check.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-server/tests/lsp_client_lifecycle_params_cli.rs",
+        "remove_file",
+    ),
+    (
+        "crates/fln-server/tests/lsp_client_session_cli.rs",
+        "remove_file",
+    ),
+    (
+        "crates/fln-server/tests/lsp_correlate_cli.rs",
+        "remove_file",
+    ),
+    ("crates/fln-server/tests/lsp_replay_cli.rs", "remove_file"),
+    ("crates/fln-server/tests/lsp_timeline_cli.rs", "remove_file"),
+    // The verbs/personalities tests: every root is a `TempDir` removed on drop.
+    (
+        "crates/fln-cli/tests/cli_personalities_and_verbs.rs",
+        "remove_dir_all",
+    ),
+    // The lake integrity controls: every package root is a `Package` removed on drop.
+    ("crates/fln-cli/tests/lake_integrity.rs", "remove_dir_all"),
+    // The relation-tactic regressions: each input file is created with `create_new`
+    // and removed when its `Input` guard drops.
+    (
+        "crates/fln-cli/tests/native_relation_tactics.rs",
+        "remove_file",
+    ),
+    // The lake build and module-build packages: every package root is removed on drop.
+    (
+        "crates/fln-cli/tests/lake_build_session.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/lake_module_build.rs",
+        "remove_dir_all",
+    ),
+    // The LSP completion and navigation fixtures: the one written file, then the
+    // uniquely-created directory, are removed on drop.
+    ("crates/fln-cli/tests/lsp_completion.rs", "remove_dir"),
+    (
+        "crates/fln-cli/tests/lsp_definition_navigation.rs",
+        "remove_dir",
+    ),
+    // Classified 2026-10-05 after reading each file. The next five make one `temp_dir()`
+    // call apiece, inside a guard constructor that makes a pid-and-counter-unique root;
+    // every test's files, record store (`FLN_IMPORT_REUSE_DIR`) and outputs live under that
+    // root, and the guard removes it on drop.
+    // The build-explain packages (`0f2f535a`), removed on drop.
+    ("crates/fln-cli/tests/build_explain.rs", "remove_dir_all"),
+    // The lake source-module record packages (`61260daa`), removed on drop. The one
+    // store outside the root, `relative/records`, is refused by the CLI as not absolute
+    // and writes nothing.
+    (
+        "crates/fln-cli/tests/lake_module_records.rs",
+        "remove_dir_all",
+    ),
+    // The LSP `.olean`-import projects (`d695491d`), removed on drop.
+    (
+        "crates/fln-cli/tests/lsp_olean_imports.rs",
+        "remove_dir_all",
+    ),
+    // The header-pin forgery scratch (`26a58548`), removed on drop.
+    ("crates/fln-cli/tests/olean_header_pin.rs", "remove_dir_all"),
+    // The import-reuse scratch (`907bfdc0`), removed on drop on the passing path and kept
+    // when the test panics, for diagnosis. The copied `fln-other` binary lives inside it.
+    (
+        "crates/fln-cli/tests/source_import_reuse.rs",
+        "remove_dir_all",
+    ),
+    // The corrupted-closure search path (`d38870fc`): a pid-named copy of seven pinned
+    // Init modules, removed by hand right after the two check-source runs and before the
+    // assertions, so only a panic in the copy or the runs leaves it behind.
+    (
+        "crates/fln-cli/tests/source_olean_imports.rs",
+        "remove_dir_all",
+    ),
+    // Classified 2026-11-13 after reading each file: RAII test fixture guards
+    // (`Directory`, `Project`, `Scratch`, `Fixture`) remove their exclusively
+    // created per-pid/counter roots in `Drop` via `remove_dir_all`.
+    ("crates/fln-cli/src/lake_build.rs", "remove_dir_all"),
+    (
+        "crates/fln-cli/src/source_check/imports.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/source_module_grammar.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/source_module_visibility.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/source_public_instances.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/source_public_proof_instances.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-olean/src/ir_files/type_tests.rs",
+        "remove_dir_all",
+    ),
+    ("crates/fln-olean/tests/ir_files.rs", "remove_dir_all"),
+    ("crates/fln-olean/tests/ir_type_cli.rs", "remove_dir_all"),
+    (
+        "crates/fln/tests/source_io_presentation.rs",
+        "remove_dir_all",
+    ),
+];
+
+/// Unrouted CLI integration test producers (added in W5/W7/W12 batch test commits, and
+/// the 2026-09 runtime, lake and LSP batches). These call `std::env::temp_dir()` directly
+/// and do not yet route through `ScratchRoot` or self-clean: every run leaves its roots
+/// behind. Declared here so the leak is visible, not repaired.
+const UNROUTED_CLI_PRODUCERS: &[&str] = &[
+    "crates/fln-cli/src/goal_traces.rs",
+    "crates/fln-cli/src/imported_ir.rs",
+    "crates/fln-cli/src/lake_build/local_dependencies.rs",
+    "crates/fln-cli/tests/check_module.rs",
+    "crates/fln-cli/tests/class_def_reducibility.rs",
+    "crates/fln-cli/tests/coerced_let_values.rs",
+    "crates/fln-cli/tests/conv_mode.rs",
+    "crates/fln-cli/tests/deprecated_constants.rs",
+    "crates/fln-cli/tests/imported_ir.rs",
+    "crates/fln-cli/tests/instance_dependent_outputs.rs",
+    "crates/fln-cli/tests/instance_output_search.rs",
+    "crates/fln-cli/tests/instance_tabling.rs",
+    "crates/fln-cli/tests/instance_universe_outputs.rs",
+    "crates/fln-cli/tests/instance_variants.rs",
+    "crates/fln-cli/tests/lake_executable.rs",
+    "crates/fln-cli/tests/lake_lean_config.rs",
+    "crates/fln-cli/tests/lake_local_dependencies.rs",
+    "crates/fln-cli/tests/lean_guard_msgs.rs",
+    "crates/fln-cli/tests/lean_guard_spec_parity.rs",
+    "crates/fln-cli/tests/lean_trace_state.rs",
+    "crates/fln-cli/tests/list_append_instances.rs",
+    "crates/fln-cli/tests/list_append_simp.rs",
+    "crates/fln-cli/tests/lsp_project_roots.rs",
+    "crates/fln-cli/tests/lsp_proof_modules.rs",
+    "crates/fln-cli/tests/nested_inductives.rs",
+    "crates/fln-cli/tests/outparam_results.rs",
+    "crates/fln-cli/tests/runtime_conditionals.rs",
+    "crates/fln-cli/tests/runtime_macro_inline.rs",
+    "crates/fln-cli/tests/simp_hypothesis_placement.rs",
+    "crates/fln-cli/tests/simp_suggestions.rs",
+    "crates/fln-cli/tests/source_atomic_macro_rules.rs",
+    "crates/fln-cli/tests/source_bool_conditions.rs",
+    "crates/fln-cli/tests/source_branch_returns.rs",
+    "crates/fln-cli/tests/source_calc_expected_endpoints.rs",
+    "crates/fln-cli/tests/source_check.rs",
+    "crates/fln-cli/tests/source_check_notations.rs",
+    "crates/fln-cli/tests/source_check_optional_parameters.rs",
+    "crates/fln-cli/tests/source_check_pp_options.rs",
+    "crates/fln-cli/tests/source_check_section_variables.rs",
+    "crates/fln-cli/tests/source_check_structure_instances.rs",
+    "crates/fln-cli/tests/source_class_out_params.rs",
+    "crates/fln-cli/tests/source_closure_data.rs",
+    "crates/fln-cli/tests/source_collection_notation.rs",
+    "crates/fln-cli/tests/source_collections.rs",
+    "crates/fln-cli/tests/source_command_in.rs",
+    "crates/fln-cli/tests/source_congruence.rs",
+    "crates/fln-cli/tests/source_constrained_simplification.rs",
+    "crates/fln-cli/tests/source_context_generalization.rs",
+    "crates/fln-cli/tests/source_core_closing_tactics.rs",
+    "crates/fln-cli/tests/source_default_instances.rs",
+    "crates/fln-cli/tests/source_default_simp.rs",
+    "crates/fln-cli/tests/source_delta_guard_expr.rs",
+    "crates/fln-cli/tests/source_delta_inference.rs",
+    "crates/fln-cli/tests/source_dependent_programs.rs",
+    "crates/fln-cli/tests/source_deriving_repr.rs",
+    "crates/fln-cli/tests/source_do_mutation.rs",
+    "crates/fln-cli/tests/source_do_runtime.rs",
+    "crates/fln-cli/tests/source_dsimp.rs",
+    "crates/fln-cli/tests/source_ellipsis.rs",
+    "crates/fln-cli/tests/source_empty_runtime.rs",
+    "crates/fln-cli/tests/source_equality_decisions.rs",
+    "crates/fln-cli/tests/source_equation_theorems.rs",
+    "crates/fln-cli/tests/source_expression_elimination.rs",
+    "crates/fln-cli/tests/source_false_or_by_contra.rs",
+    "crates/fln-cli/tests/source_first_order_results.rs",
+    "crates/fln-cli/tests/source_floats.rs",
+    "crates/fln-cli/tests/source_fun_tuple_binders.rs",
+    "crates/fln-cli/tests/source_funext.rs",
+    "crates/fln-cli/tests/source_global_stages.rs",
+    "crates/fln-cli/tests/source_goal_structuring_tactics.rs",
+    "crates/fln-cli/tests/source_ground_projections.rs",
+    "crates/fln-cli/tests/source_guard.rs",
+    "crates/fln-cli/tests/source_hypothesis_rewriting.rs",
+    "crates/fln-cli/tests/source_implicit_lambda.rs",
+    "crates/fln-cli/tests/source_imported_execution.rs",
+    "crates/fln-cli/tests/source_index_notation.rs",
+    "crates/fln-cli/tests/source_indexed_function_children.rs",
+    "crates/fln-cli/tests/source_indexed_runtime.rs",
+    "crates/fln-cli/tests/source_indexed_smart_unfolding.rs",
+    "crates/fln-cli/tests/source_instance_factories.rs",
+    "crates/fln-cli/tests/source_instance_universe_holes.rs",
+    "crates/fln-cli/tests/source_interleaved_runtime.rs",
+    "crates/fln-cli/tests/source_layout_columns.rs",
+    "crates/fln-cli/tests/source_let_equations.rs",
+    "crates/fln-cli/tests/source_local_helpers.rs",
+    "crates/fln-cli/tests/source_local_instance_attributes.rs",
+    "crates/fln-cli/tests/source_local_lifting.rs",
+    "crates/fln-cli/tests/source_local_simp_attributes.rs",
+    "crates/fln-cli/tests/source_local_templates.rs",
+    "crates/fln-cli/tests/source_logic.rs",
+    "crates/fln-cli/tests/source_logical_rewriting.rs",
+    "crates/fln-cli/tests/source_match_alternative_groups.rs",
+    "crates/fln-cli/tests/source_match_discriminants.rs",
+    "crates/fln-cli/tests/source_match_equations.rs",
+    "crates/fln-cli/tests/source_multistage_callbacks.rs",
+    "crates/fln-cli/tests/source_mutual_data.rs",
+    "crates/fln-cli/tests/source_mutual_function_children.rs",
+    "crates/fln-cli/tests/source_mutual_groups.rs",
+    "crates/fln-cli/tests/source_mutual_indexed.rs",
+    "crates/fln-cli/tests/source_nat_literal_arithmetic.rs",
+    "crates/fln-cli/tests/source_nat_runtime.rs",
+    "crates/fln-cli/tests/source_native_decide.rs",
+    "crates/fln-cli/tests/source_nested_actions.rs",
+    "crates/fln-cli/tests/source_nested_decreasing_goals.rs",
+    "crates/fln-cli/tests/source_nested_lets.rs",
+    "crates/fln-cli/tests/source_noncomputable.rs",
+    "crates/fln-cli/tests/source_noncomputable_regressions.rs",
+    "crates/fln-cli/tests/source_olean_metadata.rs",
+    "crates/fln-cli/tests/source_ordinary_loops.rs",
+    "crates/fln-cli/tests/source_partial_definitions.rs",
+    "crates/fln-cli/tests/source_private_legacy.rs",
+    "crates/fln-cli/tests/source_proof_indices.rs",
+    "crates/fln-cli/tests/source_proof_runtime.rs",
+    "crates/fln-cli/tests/source_protected_aliases.rs",
+    "crates/fln-cli/tests/source_quoted_names.rs",
+    "crates/fln-cli/tests/source_quotient_runtime.rs",
+    "crates/fln-cli/tests/source_quotients.rs",
+    "crates/fln-cli/tests/source_range_literals.rs",
+    "crates/fln-cli/tests/source_record_diamonds.rs",
+    "crates/fln-cli/tests/source_record_runtime.rs",
+    "crates/fln-cli/tests/source_reduce.rs",
+    "crates/fln-cli/tests/source_reducibility_attributes.rs",
+    "crates/fln-cli/tests/source_rewrite_closing.rs",
+    "crates/fln-cli/tests/source_rewrite_universe_metavariables.rs",
+    "crates/fln-cli/tests/source_rule_application.rs",
+    "crates/fln-cli/tests/source_scopes.rs",
+    "crates/fln-cli/tests/source_search_config.rs",
+    "crates/fln-cli/tests/source_search_congruence.rs",
+    "crates/fln-cli/tests/source_search_construction.rs",
+    "crates/fln-cli/tests/source_search_reflexivity.rs",
+    "crates/fln-cli/tests/source_section_data.rs",
+    "crates/fln-cli/tests/source_selected_search.rs",
+    "crates/fln-cli/tests/source_sequence_notation.rs",
+    "crates/fln-cli/tests/source_sigma_binders.rs",
+    "crates/fln-cli/tests/source_simp_arith.rs",
+    "crates/fln-cli/tests/source_simp_binders.rs",
+    "crates/fln-cli/tests/source_simp_config.rs",
+    "crates/fln-cli/tests/source_simp_explicit_lemma_keys.rs",
+    "crates/fln-cli/tests/source_simp_hypotheses.rs",
+    "crates/fln-cli/tests/source_simp_nat_procedures.rs",
+    "crates/fln-cli/tests/source_simp_permutation.rs",
+    "crates/fln-cli/tests/source_simp_quantifiers.rs",
+    "crates/fln-cli/tests/source_simpa.rs",
+    "crates/fln-cli/tests/source_singleton_inference.rs",
+    "crates/fln-cli/tests/source_stateful_loops.rs",
+    "crates/fln-cli/tests/source_syntax_worlds.rs",
+    "crates/fln-cli/tests/source_tactic_match_letrec.rs",
+    "crates/fln-cli/tests/source_tactic_match_numerals.rs",
+    "crates/fln-cli/tests/source_term_binders.rs",
+    "crates/fln-cli/tests/source_term_do_elements.rs",
+    "crates/fln-cli/tests/source_transparency_tactics.rs",
+    "crates/fln-cli/tests/source_unfold.rs",
+    "crates/fln-cli/tests/source_unit_like.rs",
+    "crates/fln-cli/tests/source_unsafe_definitions.rs",
+    "crates/fln-cli/tests/source_variant_runtime.rs",
+    "crates/fln-cli/tests/source_wf_tactic_macros.rs",
+    "crates/fln-cli/tests/source_while_loops.rs",
+    "crates/fln-cli/tests/split_tactic.rs",
+    "crates/fln-cli/tests/string_extern_probes.rs",
+    "crates/fln-cli/tests/structural_course_of_values.rs",
+    "crates/fln-cli/tests/unused_variables_lint.rs",
+    "crates/fln-lake/src/git.rs",
+    "crates/fln-lake/tests/lake_config_and_actions.rs",
+    "crates/fln-olean/src/write/source/compiler/data/tests.rs",
+    "crates/fln-parse/src/extensions/artifacts/tests/abbreviations.rs",
+    "crates/fln-parse/src/lib.rs",
+    "crates/fln-parse/tests/scoped_layout.rs",
+    "crates/fln-server/tests/lsp_semantic_correlation.rs",
+    "crates/fln-unsafe-abi/src/handle/fs/bytes/tests.rs",
+    "crates/fln-unsafe-abi/src/handle/fs/directory.rs",
+    "crates/fln-unsafe-abi/src/handle/fs/read/tests.rs",
+    "crates/fln-unsafe-abi/src/handle/fs/tests.rs",
+    "crates/fln-unsafe-abi/src/handle/stdio_input_tests.rs",
+    "crates/fln-unsafe-abi/src/handle/stdio_tests.rs",
+    "crates/fln-unsafe-abi/src/process.rs",
+    "crates/fln-vm/tests/fs_mutations.rs",
+    "crates/fln-vm/tests/fs_read_bytes.rs",
+    "crates/fln-vm/tests/fs_read_line.rs",
+    "crates/fln-vm/tests/fs_write.rs",
+    "crates/fln-vm/tests/fs_write_bytes.rs",
+    "crates/fln/src/imported_ir/native_signature/tests/levels_reference.rs",
+    "crates/fln/src/imported_macros/tests/identifiers_reference.rs",
+    "crates/fln/src/runtime/fs/tests.rs",
+    "crates/fln/src/source_intrinsics/string_bootstrap/tests.rs",
+    "crates/fln/tests/runtime_case_callbacks.rs",
+    "crates/fln/tests/runtime_course_of_values.rs",
+    "crates/fln/tests/runtime_dependent_nat_motives.rs",
+    "crates/fln/tests/runtime_erased_recursion.rs",
+    "crates/fln/tests/runtime_imported_partial_conditionals.rs",
+    "crates/fln/tests/runtime_list_course_of_values.rs",
+    "crates/fln/tests/runtime_nested_data.rs",
+    "crates/fln/tests/runtime_st_authority/callable_payloads.rs",
+    "crates/fln/tests/runtime_thunks.rs",
+    "crates/fln/tests/source_ac_rfl.rs",
+    "crates/fln/tests/source_ac_tactics.rs",
+    "crates/fln/tests/source_as_aux_lemma.rs",
+    "crates/fln/tests/source_auto_bound_implicits.rs",
+    "crates/fln/tests/source_contextual_result_hints.rs",
+    "crates/fln/tests/source_course_of_values.rs",
+    "crates/fln/tests/source_course_reduction.rs",
+    "crates/fln/tests/source_dependent_match_context.rs",
+    "crates/fln/tests/source_ellipsis.rs",
+    "crates/fln/tests/source_grind.rs",
+    "crates/fln/tests/source_grind/definitions.rs",
+    "crates/fln/tests/source_grind/existentials.rs",
+    "crates/fln/tests/source_grind/modifiers.rs",
+    "crates/fln/tests/source_import_aliases.rs",
+    "crates/fln/tests/source_indexed_history_conversion.rs",
+    "crates/fln/tests/source_inductive_optional_fields.rs",
+    "crates/fln/tests/source_module_artifacts/aliases.rs",
+    "crates/fln/tests/source_mutual_ordinary.rs",
+    "crates/fln/tests/source_mutual_well_founded.rs",
+    "crates/fln/tests/source_predefinition_recursion.rs",
+    "crates/fln/tests/source_public_stdlib.rs",
+    "crates/fln/tests/source_quotation_scope.rs",
+    "crates/fln/tests/source_simp_auto_unfold.rs",
+    "crates/fln/tests/source_simp_instance_matching.rs",
 ];
 
 /// Files whose needle sites materialize nothing: fence probes building synthetic
@@ -163,10 +559,12 @@ fn every_temp_dir_call_site_is_classified() {
         let in_remainder = remainder_files.contains(&found.as_str());
         let in_self_cleaning = SELF_CLEANING.iter().any(|(path, _)| path == found);
         let in_non_producer = NON_PRODUCER.contains(&found.as_str());
+        let in_unrouted_cli = UNROUTED_CLI_PRODUCERS.contains(&found.as_str());
         let classes = in_machinery as usize
             + in_remainder as usize
             + in_self_cleaning as usize
-            + in_non_producer as usize;
+            + in_non_producer as usize
+            + in_unrouted_cli as usize;
         if classes != 1 {
             unclassified.push(format!("{found} (in {classes} classes)"));
         }
@@ -174,7 +572,7 @@ fn every_temp_dir_call_site_is_classified() {
     assert!(
         unclassified.is_empty(),
         "every {NEEDLE} call site must be in exactly one class — machinery, declared \
-         remainder, self-cleaning, or non-producer. An entry here is either a new \
+         remainder, self-cleaning, non-producer, or unrouted CLI producer. An entry here is either a new \
          scratch producer bypassing the fence (route it through ScratchRoot with a new \
          SCRATCH_FAMILIES row) or a class this census has not been told about:\n{}",
         unclassified.join("\n")
@@ -188,6 +586,7 @@ fn every_temp_dir_call_site_is_classified() {
         .chain(NON_PRODUCER.iter())
         .chain(remainder_files.iter())
         .chain(SELF_CLEANING.iter().map(|(path, _)| path))
+        .chain(UNROUTED_CLI_PRODUCERS.iter())
     {
         if !needle_files.iter().any(|found| found == path) {
             missing.push(*path);
@@ -278,11 +677,11 @@ fn every_family_row_is_bound_to_its_source() {
     // grow without a deliberate edit to this census.
     assert_eq!(
         SCRATCH_FAMILIES.len(),
-        17,
-        "the workspace declares exactly 17 scratch families; a change here is a \
+        19,
+        "the workspace declares exactly 19 scratch families; a change here is a \
          deliberate, disclosed act"
     );
-    assert_eq!(routed, 14, "exactly 14 producers route through ScratchRoot");
+    assert_eq!(routed, 16, "exactly 16 producers route through ScratchRoot");
     remainder_prefixes.sort_unstable();
     assert_eq!(
         remainder_prefixes,

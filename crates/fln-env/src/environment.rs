@@ -9,21 +9,24 @@
 //! separate **operational-metadata root** — two hosts producing the same trusted
 //! environment share a logical root even when their operational manifests differ.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use fln_core::diag::{ResourceReason, StructuralUnit};
 use fln_core::expr::Expr;
 use fln_core::name::Name;
 use fln_core::options::KVMap;
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome, ResourceUsage};
-use fln_hash::canon::{CanonWriter, Canonical};
+use fln_hash::canon::{CanonHasher, CanonWriter, Canonical, ExprMerkle};
 use fln_hash::domain::{Digest, Domain, hash};
-use fln_hash::root::{LogicalRoot, LogicalRootBuilder};
+use fln_hash::root::LogicalRoot;
 
 use crate::constants::{ConstantInfo, DefinitionSafety, QuotKind, ReducibilityHints};
 use crate::extensions::{
     CheckpointError, CheckpointLimits, CheckpointSemantics, ExtensionCheckpoint,
-    ExtensionDescriptor, ExtensionState, ProofBudget,
+    ExtensionDescriptor, ExtensionEntry, ExtensionState, ProofBudget,
 };
 #[cfg(test)]
 use crate::extensions::{MergeSemantics, PayloadProvenance};
@@ -177,6 +180,22 @@ pub enum DeclarationCommitted {
 /// the twin of `ModuleGraphAdmissionPlan`/`PreparedAdmission` in
 /// [`crate::modules`] on purpose rather than a second invention: one plan shape in the
 /// crate, so a reader who has understood one has understood both.
+/// A declaration with its environment-independent admission facts, from
+/// [`Environment::measure_declaration`]. Only a plan can publish it.
+#[derive(Debug)]
+pub struct MeasuredDeclaration {
+    info: ConstantInfo,
+    provisional_digest: Digest,
+    usage: DeclarationUsage,
+}
+
+impl MeasuredDeclaration {
+    /// The declaration that was measured.
+    pub fn declaration(&self) -> &ConstantInfo {
+        &self.info
+    }
+}
+
 #[derive(Debug)]
 pub struct PreparedDeclarationAdmission {
     schema: u16,
@@ -184,8 +203,10 @@ pub struct PreparedDeclarationAdmission {
     /// Never exposed. See [`DeclarationPublication::digest`].
     provisional_digest: Digest,
     usage: DeclarationUsage,
-    /// The base this plan was decided against, held as an O(1) persistent snapshot.
-    base: Environment,
+    /// The exact declaration trie this plan was decided against, held as an O(1)
+    /// persistent snapshot. Journals and metadata validators do not affect the
+    /// measured insertion weight and are taken from the commit environment.
+    base_constants: PMap<Name, Arc<ConstantInfo>>,
     /// The insertion weight to charge, **measured** rather than supplied.
     admission_weight: u64,
     collision_budget: CollisionBudget,
@@ -216,7 +237,7 @@ impl PreparedDeclarationAdmission {
     /// publish a measured insertion weight taken against a different trie shape.
     pub fn is_valid_for(&self, env: &Environment) -> bool {
         self.schema == DECLARATION_PLAN_SCHEMA
-            && self.base.constants.is_same_structure(&env.constants)
+            && self.base_constants.is_same_structure(&env.constants)
     }
 
     /// Revalidate against `env` and publish exactly once.
@@ -284,6 +305,9 @@ impl PreparedDeclarationAdmission {
         // `CollisionBudget::max_expanded_weight` is now a `u64` limit and the numbers fit by
         // construction (bead `franken_lean-pmap-refusal-outcome-taxonomy-i1z9`). Deleting it
         // is how that bead proves it closed the gap instead of papering it.
+        let digests = env
+            .digests
+            .insert(name.clone(), NamedDigest::new(self.provisional_digest));
         env.constants
             .try_insert_with_budget(
                 name,
@@ -295,7 +319,10 @@ impl PreparedDeclarationAdmission {
                 DeclarationCommitted::Published(DeclarationPublication {
                     environment: Environment {
                         constants,
+                        digests,
                         extensions: env.extensions.clone(),
+                        metadata_validation: env.metadata_validation.clone(),
+                        assumptions: env.assumptions.clone(),
                     },
                     digest: self.provisional_digest,
                     usage: self.usage,
@@ -479,14 +506,27 @@ impl Default for DeclarationBudget {
 /// rather than as authoritative facts, so there is no partial-work field for a caller
 /// to read while skipping the authority check (decision `fln-um4a`).
 ///
-/// Nothing is published, computed, or cached on refusal — in particular no provisional
-/// digest exists to leak, because this runs before any hashing.
+/// Nothing is published or cached on refusal, and no digest is returned on any path.
+/// The byte dimension is the length of the Merkle preimage (bead
+/// fln-merkle-decl-digest-80ni), so measuring it hashes each distinct expression
+/// node: this function no longer runs before hashing, and claims only that nothing
+/// it computed escapes a refusal.
 ///
 /// Cancellation is not sampled here and no checkpoint is claimed: there is no
 /// input-sized traversal to abandon. It arrives with the expression dimensions.
 pub fn preflight_declaration_rows(
     info: &ConstantInfo,
     budget: DeclarationBudget,
+) -> Outcome<DeclarationUsage> {
+    preflight_declaration_rows_measured(info, budget, Environment::decl_content_len(info))
+}
+
+/// [`preflight_declaration_rows`] with the canonical byte length already measured, so a
+/// caller that also needs the digest takes both from one Merkle walk.
+fn preflight_declaration_rows_measured(
+    info: &ConstantInfo,
+    budget: DeclarationBudget,
+    canonical_bytes: usize,
 ) -> Outcome<DeclarationUsage> {
     let base = info.constant_val();
     let usage = DeclarationUsage {
@@ -505,7 +545,7 @@ pub fn preflight_declaration_rows(
         // the fact cannot describe a different encoding. Running it costs one pass over a
         // declaration whose structure the row families have not yet bounded, which is why
         // the byte dimension is checked LAST in the frozen order — see `ORDER`.
-        canonical_bytes: usize_to_u64(Environment::decl_content_bytes(info).len()),
+        canonical_bytes: usize_to_u64(canonical_bytes),
         expressions: 0,
         expr_nodes: 0,
         expanded_weight: 0,
@@ -556,9 +596,10 @@ pub fn preflight_declaration_rows(
 /// the partial facts are deliberately not returned, because a partial usage total is a
 /// number that understates the work while looking like a measurement.
 ///
-/// Nothing is hashed, published, or cached here on any path. In particular no
-/// provisional digest exists to be returned, logged, or cached, because preflight
-/// completes before hashing begins.
+/// Nothing is published or cached here on any path, and no digest is returned,
+/// logged, or cached. Measuring the byte dimension hashes each distinct expression
+/// node (the Merkle preimage, bead fln-merkle-decl-digest-80ni), so preflight no
+/// longer completes before hashing begins; it only keeps what it hashed private.
 ///
 /// # Maximum logical depth is reported here as a fact, and is not a budget dimension
 ///
@@ -579,10 +620,26 @@ pub fn preflight_declaration(
     budget: DeclarationBudget,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<DeclarationUsage> {
-    let mut usage = match preflight_declaration_rows(info, budget).non_answer_for() {
-        Ok(non_answer) => return non_answer,
-        Err(usage) => usage,
-    };
+    preflight_declaration_measured(
+        info,
+        budget,
+        cancellation,
+        Environment::decl_content_len(info),
+    )
+}
+
+/// [`preflight_declaration`] with the canonical byte length already measured.
+fn preflight_declaration_measured(
+    info: &ConstantInfo,
+    budget: DeclarationBudget,
+    cancellation: Option<&dyn CancellationProbe>,
+    canonical_bytes: usize,
+) -> Outcome<DeclarationUsage> {
+    let mut usage =
+        match preflight_declaration_rows_measured(info, budget, canonical_bytes).non_answer_for() {
+            Ok(non_answer) => return non_answer,
+            Err(usage) => usage,
+        };
     if let Some(non_answer) =
         preflight_declaration_expressions(info, budget, cancellation, &mut usage)
     {
@@ -652,12 +709,20 @@ fn preflight_declaration_expressions(
         }
 
         // What is left, so the limit is over the declaration rather than over each
-        // expression independently.
+        // expression independently. Keep `DeclarationBudget::UNBOUNDED`
+        // (`max_expanded_weight == u64::MAX`) unbounded across expressions so shared
+        // Lean 4 DAG proofs whose denoted tree exceeds 2^64 remain admissible while
+        // any finite budget enforces exact declaration-wide limits.
+        let unbounded_weight = budget.max_expanded_weight == u64::MAX;
         let remaining_nodes = budget.max_expr_nodes.saturating_sub(usage.expr_nodes);
-        let remaining_weight = u64::try_from(
-            u128::from(budget.max_expanded_weight).saturating_sub(usage.expanded_weight),
-        )
-        .unwrap_or(u64::MAX);
+        let remaining_weight = if unbounded_weight {
+            u64::MAX
+        } else {
+            u64::try_from(
+                u128::from(budget.max_expanded_weight).saturating_sub(usage.expanded_weight),
+            )
+            .unwrap_or(u64::MAX)
+        };
         let measured = crate::terms::expanded_weight(
             expr,
             &WeightBudget::new(remaining_weight, remaining_nodes),
@@ -667,11 +732,47 @@ fn preflight_declaration_expressions(
             Err(report) => report,
         };
 
-        if let Err(fault) = add_expression_usage(usage, report) {
+        let fold = if unbounded_weight {
+            add_expression_usage_unbounded_weight(usage, report)
+        } else {
+            add_expression_usage(usage, report)
+        };
+        if let Err(fault) = fold {
             return Some(Outcome::InternalFault(fault));
         }
     }
     None
+}
+
+/// Fold one completed term measurement under an unbounded expanded-weight budget.
+///
+/// Expressions and distinct-node counts stay strictly checked; denoted expanded weight
+/// saturates conservatively at `u128::MAX` (so downstream collision accounting charges
+/// the maximum representable `u64::MAX` weight).
+fn add_expression_usage_unbounded_weight(
+    usage: &mut DeclarationUsage,
+    report: crate::terms::WeightReport,
+) -> Result<(), InternalFault> {
+    let expressions = usage.expressions.checked_add(1).ok_or_else(|| {
+        InternalFault::new(
+            "fln-env.declaration-usage.expression-total-overflow",
+            "declaration expression total overflowed u64",
+        )
+    })?;
+    let nodes = usage
+        .expr_nodes
+        .checked_add(report.distinct_nodes)
+        .ok_or_else(|| {
+            InternalFault::new(
+                "fln-env.declaration-usage.node-total-overflow",
+                "declaration expression node total overflowed u64",
+            )
+        })?;
+    usage.expressions = expressions;
+    usage.expr_nodes = nodes;
+    usage.expanded_weight = usage.expanded_weight.saturating_add(report.expanded_weight);
+    usage.max_logical_depth = usage.max_logical_depth.max(report.max_logical_depth);
+    Ok(())
 }
 
 /// Fold one completed term measurement into declaration-wide usage.
@@ -775,6 +876,8 @@ pub enum EnvError {
 pub enum DeclarationDeltaError {
     /// The candidate changed an extension before the module-apply replay phase.
     ExtensionStateChanged,
+    /// A declaration-only transition replaced its retained metadata validator.
+    MetadataValidationChanged,
     /// The requested addition list names a declaration the base already owns.
     AdditionConflictsWithBase { name: Name },
     /// The input list repeats a name, so it cannot describe a one-name-one-constant delta.
@@ -883,16 +986,157 @@ impl DeclAdmission {
     }
 }
 
+/// One constant as an environment holds it: the declaration with the content
+/// digest computed when it was inserted. Only an [`Environment`] produces one,
+/// so a digest can never be paired with a constant it was not computed from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentEntry {
+    info: Arc<ConstantInfo>,
+    digest: Digest,
+}
+
+impl EnvironmentEntry {
+    pub fn declaration(&self) -> &ConstantInfo {
+        &self.info
+    }
+
+    /// `decl_content_digest` of the declaration: equal digests are equal content.
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+}
+
+/// A constant's content digest, with a slot for its name's canonical bytes.
+/// [`Environment::logical_root`] sorts and streams those bytes; building a map of freshly
+/// encoded names on every call was most of its cost (d6534e44).
+///
+/// The bytes are encoded the first time `logical_root` asks, not at insertion. Insertion is
+/// on `fln_kernel::check`'s path, and the name encoder is identity hashing that
+/// `tcb_inventory` keeps out of the trust base: encoding at insertion put six functions inside
+/// it and pushed the reachable set over its declared budget. The slot is shared through an
+/// `Arc`, so the encoding happens once for every environment holding the entry, including
+/// the copies a persistent-map path copy makes.
+#[derive(Debug, Clone)]
+struct NamedDigest {
+    digest: Digest,
+    canonical: Arc<OnceLock<Arc<[u8]>>>,
+}
+
+impl NamedDigest {
+    fn new(digest: Digest) -> Self {
+        NamedDigest {
+            digest,
+            canonical: Arc::default(),
+        }
+    }
+
+    /// `name`'s canonical bytes; `name` is this entry's key.
+    fn canonical(&self, name: &Name) -> &[u8] {
+        self.canonical
+            .get_or_init(|| name.to_canonical_bytes().into())
+    }
+}
+
+/// Equal when the digests are: the canonical bytes are a function of the key, and whether
+/// they have been encoded yet is a cache state, not a property of the environment.
+impl PartialEq for NamedDigest {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
 /// The environment. `Clone` IS `snapshot`: O(1), fully isolated.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Environment {
     constants: PMap<Name, Arc<ConstantInfo>>,
+    /// `decl_content_digest` of every constant, computed once when it is inserted.
+    /// `logical_root` combines these instead of re-serializing every constant on
+    /// every call, which made admitting n declarations O(n^2) in hashing.
+    digests: PMap<Name, NamedDigest>,
     extensions: PMap<Name, Arc<ExtensionState>>,
+    /// Complete, independently checked declarations retained only to validate
+    /// an imported public journal's exact prefix. This snapshot never participates
+    /// in declaration lookup or kernel admission; its journals are the public
+    /// baseline, and it carries no further validation snapshot.
+    metadata_validation: Option<Arc<Environment>>,
+    /// Unchecked declarations inserted only through [`ProvisionalEnvironment`]
+    /// during `--provisional` frontier exploration (bead `fln-provisional-frontier-vf32`,
+    /// FL-INV-02). `None` for every ordinary admitted environment; once non-empty,
+    /// every successor preserves this poison so receipt, reuse-record, and `.olean`
+    /// writers refuse it unconditionally.
+    assumptions: Option<Arc<BTreeSet<Name>>>,
+}
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Summarize in O(1): formatting every ConstantInfo Expr tree in a
+        // loaded stdlib Environment produces hundreds of megabytes of output
+        // and can hang assertion panics for hours.
+        f.debug_struct("Environment")
+            .field("constants", &self.constants.len())
+            .field("digests", &self.digests.len())
+            .field("extensions", &self.extensions.len())
+            .field(
+                "has_metadata_validation",
+                &self.metadata_validation.is_some(),
+            )
+            .field("assumed", &self.assumed_count())
+            .finish()
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        if self.constants.len() >= 32_768 {
+            let _ = self.assumptions.take();
+            let _ = self.metadata_validation.take();
+            std::mem::take(&mut self.extensions).drop_parallel_if_unique(16);
+            std::mem::take(&mut self.digests).drop_parallel_if_unique(16);
+            std::mem::take(&mut self.constants).drop_parallel_if_unique(16);
+        }
+    }
 }
 
 impl Environment {
+    /// Drop a large uniquely-owned environment in parallel across up to
+    /// `max_threads` worker threads. No-op beyond normal drop when small or
+    /// structurally shared.
+    pub fn drop_parallel_if_unique(mut self, max_threads: usize) {
+        if max_threads <= 1 || self.constants.len() < 32_768 {
+            return;
+        }
+        let _ = self.assumptions.take();
+        let _ = self.metadata_validation.take();
+        std::mem::take(&mut self.extensions).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut self.digests).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut self.constants).drop_parallel_if_unique(max_threads);
+    }
     pub fn new() -> Environment {
         Environment::default()
+    }
+
+    /// Whether this snapshot carries any unchecked provisional assumption
+    /// (FL-INV-02). An environment with assumptions is never authoritative:
+    /// reuse-record, receipt, and `.olean` publishers must refuse it.
+    pub fn has_assumptions(&self) -> bool {
+        self.assumptions.as_ref().is_some_and(|set| !set.is_empty())
+    }
+
+    /// Number of unchecked provisional assumptions held in this snapshot.
+    pub fn assumed_count(&self) -> usize {
+        self.assumptions.as_ref().map_or(0, |set| set.len())
+    }
+
+    /// Whether `name` was inserted as an unchecked provisional assumption.
+    pub fn is_assumed(&self, name: &Name) -> bool {
+        self.assumptions
+            .as_ref()
+            .is_some_and(|set| set.contains(name))
+    }
+
+    /// Deterministic sorted iterator over unchecked provisional assumption names.
+    pub fn assumed_names(&self) -> impl Iterator<Item = &Name> {
+        self.assumptions.iter().flat_map(|set| set.iter())
     }
 
     pub fn len(&self) -> usize {
@@ -912,6 +1156,120 @@ impl Environment {
         self.constants.contains_key(name)
     }
 
+    /// Whether the immutable declaration maps share the same root. This is an
+    /// O(1), sufficient cache-reuse test, not content equality. Independently
+    /// rebuilt equal maps may return false; extension changes are irrelevant.
+    pub fn has_same_declarations(&self, other: &Self) -> bool {
+        self.constants.is_same_structure(&other.constants)
+    }
+
+    /// Whether both snapshots retain the same imported metadata validation
+    /// context by construction. This is a conservative O(1) cache test; it
+    /// never substitutes a declaration count or journal digest for identity.
+    pub fn has_same_metadata_validation(&self, other: &Self) -> bool {
+        match (&self.metadata_validation, &other.metadata_validation) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    /// Bind exact imported public metadata to its checked complete implementation.
+    ///
+    /// This is a low-level import-pipeline operation, not declaration admission.
+    /// The caller must already have checked both declaration worlds and activated
+    /// these exact exported journals against `checked_complete`. The Reference
+    /// exports some metadata for hidden constructors, classes, and aliases; those
+    /// rows remain valid without making their implementation declarations visible.
+    ///
+    /// Only the current journal prefixes receive this validation context. New or
+    /// changed rows must validate against the visible environment. Retaining the
+    /// exact persistent journal payloads also avoids treating a digest collision
+    /// as authority. The logical root still includes every actual journal byte;
+    /// the separately retained implementation cannot change logical lookup.
+    #[must_use]
+    pub fn with_imported_metadata_validation(&self, checked_complete: &Self) -> Self {
+        let validation = Environment {
+            constants: checked_complete.constants.clone(),
+            digests: checked_complete.digests.clone(),
+            extensions: self.extensions.clone(),
+            metadata_validation: None,
+            assumptions: checked_complete.assumptions.clone(),
+        };
+        Environment {
+            constants: self.constants.clone(),
+            digests: self.digests.clone(),
+            extensions: self.extensions.clone(),
+            metadata_validation: Some(Arc::new(validation)),
+            assumptions: self.assumptions.clone(),
+        }
+    }
+
+    /// Exact journal entries paired with the declarations that may validate them.
+    ///
+    /// An unchanged imported prefix uses its complete checked implementation.
+    /// The first changed descriptor or payload ends that prefix permanently;
+    /// appended rows, even byte-identical copies, use the logical environment.
+    /// Readers must still validate every row and must select candidates only
+    /// when their owners are visible through ordinary [`Self::contains`].
+    pub fn metadata_validation_entries(
+        &self,
+        name: &Name,
+    ) -> impl Iterator<Item = (&ExtensionEntry, &Environment)> {
+        let current = self.extension(name);
+        let validation = self.metadata_validation.as_deref();
+        let baseline = validation.and_then(|env| env.extension(name));
+        let mut prefix = matches!((current, baseline), (Some(current), Some(baseline))
+            if current.descriptor == baseline.descriptor);
+        let mut prior = baseline.into_iter().flat_map(ExtensionState::entries);
+        current
+            .into_iter()
+            .flat_map(ExtensionState::entries)
+            .map(move |entry| {
+                if prefix {
+                    prefix = prior
+                        .next()
+                        .is_some_and(|old| Arc::ptr_eq(&old.payload, &entry.payload));
+                }
+                let environment = if prefix {
+                    validation.unwrap_or(self)
+                } else {
+                    self
+                };
+                (entry, environment)
+            })
+    }
+
+    /// The constant named `name` with the digest this environment computed for
+    /// it, to carry into another environment without re-hashing.
+    pub fn entry(&self, name: &Name) -> Option<EnvironmentEntry> {
+        Some(EnvironmentEntry {
+            info: Arc::clone(self.constants.get(name)?),
+            digest: self.digests.get(name)?.digest,
+        })
+    }
+
+    /// [`Environment::add_decl`] for an entry taken from another environment:
+    /// the same duplicate law, but the stored digest is reused. Assembling an
+    /// import closure from environments that already hold each constant would
+    /// otherwise re-hash every proof once per importing module, and one Init
+    /// proof's canonical tree is 64 million nodes.
+    pub fn with_entry(&self, entry: EnvironmentEntry) -> Result<Environment, EnvError> {
+        let name = entry.info.name().clone();
+        if self.constants.contains_key(&name) {
+            return Err(EnvError::DuplicateDeclaration { name });
+        }
+        Ok(Environment {
+            digests: self
+                .digests
+                .insert(name.clone(), NamedDigest::new(entry.digest)),
+            constants: self.constants.insert(name, entry.info),
+            extensions: self.extensions.clone(),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
+        })
+    }
+
     /// Borrow every constant in deterministic persistent-map order.
     ///
     /// This is an observation surface only: callers receive neither owned
@@ -921,6 +1279,17 @@ impl Environment {
     pub fn constants(&self) -> impl Iterator<Item = (&Name, &ConstantInfo)> {
         self.constants
             .iter()
+            .map(|(name, info)| (name, info.as_ref()))
+    }
+
+    /// Borrow every constant present in `self` and absent from `base` in
+    /// deterministic persistent-map order, pruning unchanged shared subtrees.
+    pub fn constants_added_since<'a>(
+        &'a self,
+        base: &'a Environment,
+    ) -> impl Iterator<Item = (&'a Name, &'a ConstantInfo)> {
+        self.constants
+            .added_since(&base.constants)
             .map(|(name, info)| (name, info.as_ref()))
     }
 
@@ -948,6 +1317,9 @@ impl Environment {
     ) -> Result<(), DeclarationDeltaError> {
         if self.extensions != base.extensions {
             return Err(DeclarationDeltaError::ExtensionStateChanged);
+        }
+        if !self.has_same_metadata_validation(base) {
+            return Err(DeclarationDeltaError::MetadataValidationChanged);
         }
         let expected = base
             .len()
@@ -1028,9 +1400,13 @@ impl Environment {
         if self.constants.contains_key(&name) {
             return Err(EnvError::DuplicateDeclaration { name });
         }
+        let digest = Environment::decl_content_digest(&info);
         Ok(Environment {
+            digests: self.digests.insert(name.clone(), NamedDigest::new(digest)),
             constants: self.constants.insert(name, Arc::new(info)),
             extensions: self.extensions.clone(),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
         })
     }
 
@@ -1083,12 +1459,19 @@ impl Environment {
         // into local ones. There is no arm here that could launder a fault into "this
         // declaration is inadmissible" or report it as a budget stop, because there is no
         // longer anywhere local for either to go.
+        let digests = self.digests.insert(
+            name.clone(),
+            NamedDigest::new(Environment::decl_content_digest(&info)),
+        );
         self.constants
             .try_insert_with_budget(name, Arc::new(info), expanded_weight, budget)
             .map_complete(|constants| {
                 DeclAdmission::Admitted(Environment {
                     constants,
+                    digests,
                     extensions: self.extensions.clone(),
+                    metadata_validation: self.metadata_validation.clone(),
+                    assumptions: self.assumptions.clone(),
                 })
             })
     }
@@ -1128,7 +1511,10 @@ impl Environment {
     /// but it does not require that anything CHECKED the declaration — so under D6
     /// ("nothing but the kernel may admit a constant") the only legitimate production
     /// callers are in `fln-kernel`, and today there are exactly two:
-    /// `fln-kernel/src/admit.rs` and `fln-kernel/src/capability.rs`.
+    /// `fln-kernel/src/admit.rs` and `fln-kernel/src/capability.rs`. D6 has one named
+    /// carve-out beside them (bead `fln-uyuz`): `fln-admission/src/reuse.rs`
+    /// rebuilds an `.olean` closure the council admitted earlier and keeps it only if
+    /// it reaches every logical root that admission reached.
     ///
     /// That restriction cannot be expressed in this signature. `fln-env` is rank 4 and
     /// `fln-kernel` sits above it, so a kernel-bound capability type can never appear
@@ -1151,17 +1537,64 @@ impl Environment {
         if self.constants.contains_key(&name) {
             return Outcome::complete(DeclarationPlan::DuplicateName { name });
         }
-        let usage = match preflight_declaration(&info, budget, cancellation).non_answer_for() {
-            Ok(non_answer) => return non_answer,
-            Err(usage) => usage,
-        };
-        let provisional_digest = Environment::decl_content_digest(&info);
+        match Environment::measure_declaration(info, budget, cancellation) {
+            Outcome::Complete(content) => self.plan_measured_decl(content, collision_budget),
+            Outcome::Inconclusive(inconclusive) => Outcome::Inconclusive(inconclusive),
+            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+        }
+    }
+
+    /// The facts [`Environment::plan_add_decl`] decides a declaration on that do not
+    /// depend on any environment: its provisional content digest and its exact
+    /// preflight usage under `budget`, or the non-answer that preflight reaches.
+    ///
+    /// It reads only `info`, so callers may measure many declarations at once (on
+    /// several threads) and plan each against the environment of its turn with
+    /// [`Environment::plan_measured_decl`]; the plan is the one `plan_add_decl`
+    /// would have made from the same declaration and budget.
+    pub fn measure_declaration(
+        info: ConstantInfo,
+        budget: DeclarationBudget,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Outcome<MeasuredDeclaration> {
+        // One Merkle walk gives both the byte fact preflight budgets and the digest;
+        // they used to be two walks. A refusal drops the digest unpublished.
+        let (provisional_digest, canonical_bytes) = Environment::decl_content_digest_and_len(&info);
+        match preflight_declaration_measured(&info, budget, cancellation, canonical_bytes)
+            .non_answer_for()
+        {
+            Ok(non_answer) => non_answer,
+            Err(usage) => Outcome::complete(MeasuredDeclaration {
+                info,
+                provisional_digest,
+                usage,
+            }),
+        }
+    }
+
+    /// Plan a measured declaration against this environment: the duplicate-name
+    /// observation and the base binding of [`Environment::plan_add_decl`], with the
+    /// measurement taken from `content` instead of recomputed.
+    pub fn plan_measured_decl(
+        &self,
+        content: MeasuredDeclaration,
+        collision_budget: CollisionBudget,
+    ) -> Outcome<DeclarationPlan> {
+        let MeasuredDeclaration {
+            info,
+            provisional_digest,
+            usage,
+        } = content;
+        let name = info.name().clone();
+        if self.constants.contains_key(&name) {
+            return Outcome::complete(DeclarationPlan::DuplicateName { name });
+        }
         Outcome::complete(DeclarationPlan::Prepared(PreparedDeclarationAdmission {
             schema: DECLARATION_PLAN_SCHEMA,
             info: Arc::new(info),
             provisional_digest,
             usage,
-            base: self.clone(),
+            base_constants: self.constants.clone(),
             admission_weight: u64::try_from(usage.expanded_weight).unwrap_or(u64::MAX),
             collision_budget,
         }))
@@ -1178,9 +1611,12 @@ impl Environment {
         }
         Ok(Environment {
             constants: self.constants.clone(),
+            digests: self.digests.clone(),
             extensions: self
                 .extensions
                 .insert(name, Arc::new(ExtensionState::new(descriptor))),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
         })
     }
 
@@ -1198,12 +1634,47 @@ impl Environment {
         let next = state.push_entry(payload);
         Ok(Environment {
             constants: self.constants.clone(),
+            digests: self.digests.clone(),
             extensions: self.extensions.insert(extension.clone(), Arc::new(next)),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
         })
     }
 
     pub fn extension(&self, name: &Name) -> Option<&ExtensionState> {
         self.extensions.get(name).map(Arc::as_ref)
+    }
+
+    /// Replace one registered extension slot with the exact immutable state from
+    /// `base` (or an empty state with the same descriptor if `base` did not register
+    /// it), preserving `Arc` payload sharing for every inherited entry.
+    pub fn reset_extension_from(
+        &self,
+        base: &Environment,
+        name: &Name,
+    ) -> Result<Environment, EnvError> {
+        let Some(current) = self.extensions.get(name) else {
+            return Err(EnvError::UnknownExtension { name: name.clone() });
+        };
+        let replacement = match base.extensions.get(name) {
+            Some(prior) => {
+                if prior.descriptor != current.descriptor {
+                    return Err(EnvError::Checkpoint(CheckpointError::ContractMismatch {
+                        expected: current.descriptor.clone(),
+                        actual: prior.descriptor.clone(),
+                    }));
+                }
+                Arc::clone(prior)
+            }
+            None => Arc::new(ExtensionState::new(current.descriptor.clone())),
+        };
+        Ok(Environment {
+            constants: self.constants.clone(),
+            digests: self.digests.clone(),
+            extensions: self.extensions.insert(name.clone(), replacement),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
+        })
     }
 
     /// Capture one registered extension under its declared checkpoint contract.
@@ -1287,7 +1758,10 @@ impl Environment {
                 restored
                     .map(|state| Environment {
                         constants: self.constants.clone(),
+                        digests: self.digests.clone(),
                         extensions: self.extensions.insert(name.clone(), Arc::new(state)),
+                        metadata_validation: self.metadata_validation.clone(),
+                        assumptions: self.assumptions.clone(),
                     })
                     .map_err(EnvError::Checkpoint)
             },
@@ -1298,29 +1772,73 @@ impl Environment {
     /// deterministic projection the logical root aggregates. Byte-level olean parity
     /// is the codec's business; this digest is FrankenLean's own identity.
     #[forbid(clippy::as_conversions)]
+    /// Each expression enters as its Merkle root ([`ExprMerkle`]), so a heavily
+    /// shared term is hashed once per distinct node rather than once per occurrence:
+    /// its tree encoding ran to hundreds of megabytes (bead
+    /// fln-merkle-decl-digest-80ni), and materializing that encoding had made one
+    /// digest a multi-gigabyte allocation (bead fln-frontier-oom-abort-w9dx).
     pub fn decl_content_digest(info: &ConstantInfo) -> Digest {
-        hash(Domain::DeclContent, &Environment::decl_content_bytes(info))
+        let mut merkle = ExprMerkle::new_digest_only();
+        let mut w = CanonHasher::new(Domain::DeclContent);
+        Environment::write_decl_content(info, &mut w, &mut merkle);
+        w.finish()
     }
 
-    /// The canonical `Domain::DeclContent` byte stream for one constant.
+    /// [`Self::decl_content_digest`] and [`Self::decl_content_len`] from one Merkle
+    /// walk: the stream is hashed as it is written, and its length is counted as it
+    /// is hashed.
+    fn decl_content_digest_and_len(info: &ConstantInfo) -> (Digest, usize) {
+        let mut merkle = ExprMerkle::new();
+        let mut w = CanonHasher::new(Domain::DeclContent);
+        Environment::write_decl_content(info, &mut w, &mut merkle);
+        let stream = w.written();
+        let records = usize::try_from(merkle.record_bytes()).unwrap_or(usize::MAX);
+        (w.finish(), stream.saturating_add(records))
+    }
+
+    /// The bytes the digest is over: the declaration's own stream, plus each distinct
+    /// expression-node record once. A function of the declaration's content, not of
+    /// how its terms are shared in memory.
+    fn decl_content_len(info: &ConstantInfo) -> usize {
+        let mut merkle = ExprMerkle::new();
+        let mut w = CanonWriter::counting();
+        Environment::write_decl_content(info, &mut w, &mut merkle);
+        let records = usize::try_from(merkle.record_bytes()).unwrap_or(usize::MAX);
+        w.written().saturating_add(records)
+    }
+
+    /// The declaration's own `Domain::DeclContent` stream, with each expression as its
+    /// 32-byte Merkle root.
     ///
     /// One encoder, so the digest and the canonical-byte usage fact cannot diverge — a
     /// measured byte count taken from a second implementation would be a fact about the
     /// wrong bytes (bead `franken_lean-j8h`).
+    #[cfg(test)]
     fn decl_content_bytes(info: &ConstantInfo) -> Vec<u8> {
+        let mut merkle = ExprMerkle::new();
         let mut w = CanonWriter::new();
+        Environment::write_decl_content(info, &mut w, &mut merkle);
+        w.into_bytes()
+    }
+
+    /// The one encoder behind the digest, the length and the stored bytes.
+    fn write_decl_content<'info>(
+        info: &'info ConstantInfo,
+        w: &mut CanonWriter,
+        merkle: &mut ExprMerkle<'info>,
+    ) {
         w.str(info.kind_name());
-        info.name().write_body(&mut w);
+        info.name().write_body(w);
         let base = info.constant_val();
         w.u64(usize_to_u64(base.level_params.len()));
         for p in &base.level_params {
-            p.write_body(&mut w);
+            p.write_body(w);
         }
-        base.type_.write_body(&mut w);
+        w.digest(&merkle.root(&base.type_));
         match info {
             ConstantInfo::Axiom(v) => w.bool(v.is_unsafe),
             ConstantInfo::Defn(v) => {
-                v.value.write_body(&mut w);
+                w.digest(&merkle.root(&v.value));
                 match v.hints {
                     ReducibilityHints::Opaque => w.u8(0),
                     ReducibilityHints::Abbrev => w.u8(1),
@@ -1330,16 +1848,16 @@ impl Environment {
                     }
                 }
                 w.u8(definition_safety_tag(v.safety));
-                write_mutual_membership(&mut w, &v.all);
+                write_mutual_membership(w, &v.all);
             }
             ConstantInfo::Thm(v) => {
-                v.value.write_body(&mut w);
-                write_mutual_membership(&mut w, &v.all);
+                w.digest(&merkle.root(&v.value));
+                write_mutual_membership(w, &v.all);
             }
             ConstantInfo::Opaque(v) => {
-                v.value.write_body(&mut w);
+                w.digest(&merkle.root(&v.value));
                 w.bool(v.is_unsafe);
-                write_mutual_membership(&mut w, &v.all);
+                write_mutual_membership(w, &v.all);
             }
             ConstantInfo::Quot(v) => w.u8(quot_kind_tag(v.kind)),
             ConstantInfo::Induct(v) => {
@@ -1351,16 +1869,16 @@ impl Environment {
                 w.bool(v.is_reflexive);
                 w.u64(usize_to_u64(v.ctors.len()));
                 for n in &v.ctors {
-                    n.write_body(&mut w);
+                    n.write_body(w);
                 }
                 // The mutual-inductive block is part of the declaration's content
                 // (as it is for `Defn`/`Thm`): two inductives identical except for
                 // their block grouping are distinct declarations and must not share
                 // a content digest.
-                write_mutual_membership(&mut w, &v.all);
+                write_mutual_membership(w, &v.all);
             }
             ConstantInfo::Ctor(v) => {
-                v.induct.write_body(&mut w);
+                v.induct.write_body(w);
                 w.u32(v.cidx);
                 w.u32(v.num_params);
                 w.u32(v.num_fields);
@@ -1375,29 +1893,45 @@ impl Environment {
                 w.bool(v.is_unsafe);
                 w.u64(usize_to_u64(v.rules.len()));
                 for rule in &v.rules {
-                    rule.ctor.write_body(&mut w);
+                    rule.ctor.write_body(w);
                     w.u32(rule.nfields);
-                    rule.rhs.write_body(&mut w);
+                    w.digest(&merkle.root(&rule.rhs));
                 }
                 // The mutual block is content here too (mirrors `Defn`/`Thm`).
-                write_mutual_membership(&mut w, &v.all);
+                write_mutual_membership(w, &v.all);
             }
         }
-        w.into_bytes()
     }
 
     /// The logical root of this commit: declarations + extension deltas + options —
     /// and nothing else (wall-clock, paths, and schedule have no way in).
+    ///
+    /// The same root as a [`fln_hash::root::LogicalRootBuilder`] given every declaration and
+    /// extension: both streams sorted by canonical name bytes. A declaration's bytes are
+    /// encoded on the first call that needs them and kept with its digest, so later calls
+    /// encode no name and build no map.
     pub fn logical_root(&self, options: &KVMap) -> LogicalRoot {
-        let mut builder = LogicalRootBuilder::new();
-        for (name, info) in self.constants.iter() {
-            builder.add_decl(name, Environment::decl_content_digest(info));
-        }
-        for (name, state) in self.extensions.iter() {
-            builder.add_extension_delta(name, state.content_digest());
-        }
-        builder.set_options(options);
-        builder.finalize()
+        let mut decls: Vec<(&[u8], &Digest)> = self
+            .digests
+            .iter()
+            .map(|(name, named)| (named.canonical(name), &named.digest))
+            .collect();
+        decls.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let mut extensions: Vec<(Vec<u8>, Digest)> = self
+            .extensions
+            .iter()
+            .map(|(name, state)| (name.to_canonical_bytes(), state.content_digest()))
+            .collect();
+        extensions.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        fln_hash::root::sorted_logical_root(
+            decls.len(),
+            decls,
+            extensions.len(),
+            extensions
+                .iter()
+                .map(|(name, digest)| (name.as_slice(), digest)),
+            options,
+        )
     }
 
     /// The operational-metadata root: host facts, paths, timings — everything the
@@ -1405,6 +1939,149 @@ impl Environment {
     /// both without ever mixing them.
     pub fn operational_root(metadata: &KVMap) -> Digest {
         hash(Domain::OperationalMeta, &metadata.to_canonical_bytes())
+    }
+}
+
+/// Non-authoritative environment wrapper for `--provisional` frontier exploration
+/// (bead `fln-provisional-frontier-vf32`, FL-INV-02 / FL-INV-06 / FL-INV-07).
+///
+/// An assumption is **never** an admission: `ProvisionalEnvironment` is a distinct
+/// type that cannot be converted back into an authoritative [`Environment`] or
+/// `Admitted` engine. Its inner [`Environment`] is poisoned with the exact set of
+/// unchecked assumed constant names so that any successor produced by K1/checker
+/// review retains `has_assumptions() == true`, and every receipt, import-reuse,
+/// and `.olean` publisher refuses it unconditionally.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProvisionalEnvironment {
+    inner: Environment,
+}
+
+impl ProvisionalEnvironment {
+    /// Start a provisional workspace from an admitted base environment.
+    pub fn from_admitted(environment: Environment) -> Self {
+        Self { inner: environment }
+    }
+
+    /// Borrow the underlying environment strictly for read-only K1 / independent-checker
+    /// declaration checks. Any successor environment published from this borrow
+    /// automatically inherits `has_assumptions()`.
+    pub fn as_check_environment(&self) -> &Environment {
+        &self.inner
+    }
+
+    /// Wrap a successor [`Environment`] returned by checking a declaration against
+    /// [`Self::as_check_environment`], preserving all existing assumptions.
+    pub fn with_checked_successor(&self, mut checked: Environment) -> Result<Self, EnvError> {
+        if let Some(existing) = &self.inner.assumptions
+            && !existing.is_empty()
+        {
+            let merged = match &checked.assumptions {
+                Some(next) if existing.is_subset(next) => Arc::clone(next),
+                Some(next) => {
+                    let mut combined = (**existing).clone();
+                    combined.extend(next.iter().cloned());
+                    Arc::new(combined)
+                }
+                None => Arc::clone(existing),
+            };
+            checked.assumptions = Some(merged);
+        }
+        Ok(Self { inner: checked })
+    }
+
+    /// Insert an atomic unit of unchecked declarations (a single declaration, or an
+    /// entire mutual/inductive/quotient block — never a partial block) as provisional
+    /// assumptions. Records every newly inserted constant name in `assumptions`.
+    pub fn assume_constants(&self, constants: &[ConstantInfo]) -> Result<Self, EnvError> {
+        let mut next = self.inner.clone();
+        let mut assumed = next.assumptions.as_deref().cloned().unwrap_or_default();
+        for info in constants {
+            let name = info.name().clone();
+            if let Some(existing) = next.constants.get(&name) {
+                if existing.as_ref() == info {
+                    continue;
+                }
+                return Err(EnvError::DuplicateDeclaration { name });
+            }
+            let digest = Environment::decl_content_digest(info);
+            next.digests = next.digests.insert(name.clone(), NamedDigest::new(digest));
+            next.constants = next.constants.insert(name.clone(), Arc::new(info.clone()));
+            assumed.insert(name);
+        }
+        if !assumed.is_empty() {
+            next.assumptions = Some(Arc::new(assumed));
+        }
+        Ok(Self { inner: next })
+    }
+
+    /// Merge an entry produced by an earlier Phase-1 or Phase-2 module. If `assumed`
+    /// is true (or if `self` already holds assumptions), the poison flag is preserved.
+    pub fn merge_entry(&self, entry: EnvironmentEntry, assumed: bool) -> Result<Self, EnvError> {
+        let name = entry.info.name().clone();
+        if let Some(existing) = self.inner.constants.get(&name) {
+            if existing.as_ref() == entry.info.as_ref() {
+                if assumed && !self.inner.is_assumed(&name) {
+                    let mut next = self.inner.clone();
+                    let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
+                    set.insert(name);
+                    next.assumptions = Some(Arc::new(set));
+                    return Ok(Self { inner: next });
+                }
+                return Ok(self.clone());
+            }
+            return Err(EnvError::DuplicateDeclaration { name });
+        }
+        let mut next = self.inner.with_entry(entry)?;
+        if assumed {
+            let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
+            set.insert(name);
+            next.assumptions = Some(Arc::new(set));
+        }
+        Ok(Self { inner: next })
+    }
+
+    /// Mark a batch of already-present declaration names as provisional assumptions
+    /// in a single persistent update.
+    pub fn mark_assumed_batch(&self, names: impl IntoIterator<Item = Name>) -> Self {
+        let mut iter = names.into_iter().peekable();
+        if iter.peek().is_none() {
+            return self.clone();
+        }
+        let mut next = self.inner.clone();
+        let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
+        set.extend(iter);
+        if !set.is_empty() {
+            next.assumptions = Some(Arc::new(set));
+        }
+        Self { inner: next }
+    }
+
+    pub fn has_assumptions(&self) -> bool {
+        self.inner.has_assumptions()
+    }
+
+    pub fn assumed_count(&self) -> usize {
+        self.inner.assumed_count()
+    }
+
+    pub fn is_assumed(&self, name: &Name) -> bool {
+        self.inner.is_assumed(name)
+    }
+
+    pub fn assumed_names(&self) -> impl Iterator<Item = &Name> {
+        self.inner.assumed_names()
+    }
+
+    pub fn contains(&self, name: &Name) -> bool {
+        self.inner.contains(name)
+    }
+
+    pub fn find(&self, name: &Name) -> Option<&ConstantInfo> {
+        self.inner.find(name)
+    }
+
+    pub fn entry(&self, name: &Name) -> Option<EnvironmentEntry> {
+        self.inner.entry(name)
     }
 }
 
@@ -1416,10 +2093,11 @@ mod tests {
         RecursorRule, RecursorVal, TheoremVal,
     };
     use crate::pmap::CollisionResource;
-    use fln_core::expr::Expr;
+    use fln_core::expr::{BinderInfo, Expr, ExprNode, Literal};
     use fln_core::level::Level;
     use fln_core::options::DataValue;
     use fln_core::outcome::{Authority, CacheAdmission, InconclusiveCause};
+    use fln_hash::root::LogicalRootBuilder;
     use std::collections::HashSet;
 
     fn n(s: &str) -> Name {
@@ -1435,6 +2113,166 @@ mod tests {
             },
             is_unsafe: false,
         })
+    }
+
+    #[test]
+    fn an_entry_carries_its_digest_into_another_environment() {
+        let source = Environment::new()
+            .add_decl(axiom("alpha"))
+            .expect("unique")
+            .add_decl(axiom("beta"))
+            .expect("unique");
+        let alpha = source.entry(&n("alpha")).expect("present");
+        assert_eq!(alpha.declaration(), &axiom("alpha"));
+        assert_eq!(
+            alpha.digest(),
+            Environment::decl_content_digest(&axiom("alpha"))
+        );
+        assert!(source.entry(&n("gamma")).is_none());
+
+        // Carried entries build the same environment, root included, as
+        // re-adding the declarations would.
+        let carried = Environment::new()
+            .with_entry(alpha.clone())
+            .expect("unique")
+            .with_entry(source.entry(&n("beta")).expect("present"))
+            .expect("unique");
+        assert_eq!(carried, source);
+        assert_eq!(
+            carried.logical_root(&KVMap::new()),
+            source.logical_root(&KVMap::new())
+        );
+        assert!(matches!(
+            carried.with_entry(alpha),
+            Err(EnvError::DuplicateDeclaration { name }) if name == n("alpha")
+        ));
+    }
+
+    #[test]
+    fn imported_metadata_validation_never_publishes_private_declarations() {
+        let complete = Environment::new()
+            .add_decl(axiom("visible"))
+            .unwrap()
+            .add_decl(axiom("private"))
+            .unwrap();
+        let public = Environment::new()
+            .with_entry(complete.entry(&n("visible")).unwrap())
+            .unwrap()
+            .register_extension(descriptor("metadata"))
+            .unwrap()
+            .push_extension_entry(&n("metadata"), vec![11])
+            .unwrap()
+            .push_extension_entry(&n("metadata"), vec![22])
+            .unwrap();
+        let bound = public.with_imported_metadata_validation(&complete);
+        assert_eq!(bound.len(), public.len());
+        assert!(bound.find(&n("private")).is_none());
+        assert!(!bound.contains(&n("private")));
+        assert!(bound.has_same_declarations(&public));
+        assert_eq!(
+            bound.logical_root(&KVMap::new()),
+            public.logical_root(&KVMap::new())
+        );
+        assert_ne!(
+            bound, public,
+            "validated-reader caches must bind this context"
+        );
+        assert_eq!(
+            bound.verify_declaration_delta(&public, &[]),
+            Err(DeclarationDeltaError::MetadataValidationChanged)
+        );
+        assert_eq!(bound.verify_declaration_delta(&bound.clone(), &[]), Ok(()));
+        let rebound = bound.with_imported_metadata_validation(&complete);
+        assert_eq!(
+            rebound.verify_declaration_delta(&bound, &[]),
+            Err(DeclarationDeltaError::MetadataValidationChanged),
+            "declaration-only transitions must preserve the exact retained authority"
+        );
+        assert_eq!(
+            bound
+                .metadata_validation_entries(&n("metadata"))
+                .map(|(_, validation)| validation.contains(&n("private")))
+                .collect::<Vec<_>>(),
+            [true, true]
+        );
+        let local = bound
+            .add_decl(axiom("local"))
+            .unwrap()
+            .push_extension_entry(&n("metadata"), vec![22])
+            .unwrap();
+        assert_eq!(
+            local
+                .metadata_validation_entries(&n("metadata"))
+                .map(|(_, validation)| (
+                    validation.contains(&n("private")),
+                    validation.contains(&n("local")),
+                ))
+                .collect::<Vec<_>>(),
+            [(true, false), (true, false), (false, true)],
+            "an appended copy is a local row, and baseline validation is immutable"
+        );
+        assert_ne!(
+            local.logical_root(&KVMap::new()),
+            bound.logical_root(&KVMap::new())
+        );
+    }
+
+    #[test]
+    fn imported_metadata_validation_ends_at_the_first_changed_payload_or_contract() {
+        let complete = Environment::new().add_decl(axiom("private")).unwrap();
+        let public = Environment::new()
+            .register_extension(descriptor("metadata"))
+            .unwrap()
+            .push_extension_entry(&n("metadata"), vec![11])
+            .unwrap()
+            .push_extension_entry(&n("metadata"), vec![22])
+            .unwrap();
+        let bound = public.with_imported_metadata_validation(&complete);
+        let rebuilt = ExtensionState::new(descriptor("metadata"))
+            .push_entry(vec![11])
+            .push_entry(vec![22]);
+        let mut same = bound.clone();
+        same.extensions = bound.extensions.insert(n("metadata"), Arc::new(rebuilt));
+        assert!(
+            same.metadata_validation_entries(&n("metadata"))
+                .all(|(_, validation)| !validation.contains(&n("private"))),
+            "independently copied bytes require logical validation or a checked rebind"
+        );
+        assert!(
+            same.with_imported_metadata_validation(&complete)
+                .metadata_validation_entries(&n("metadata"))
+                .all(|(_, validation)| validation.contains(&n("private")))
+        );
+        let changed = ExtensionState::new(descriptor("metadata"))
+            .push_entry(vec![99])
+            .push_entry(vec![22]);
+        let mut changed_env = bound.clone();
+        changed_env.extensions = bound.extensions.insert(n("metadata"), Arc::new(changed));
+        let changed = changed_env;
+        assert!(
+            changed
+                .metadata_validation_entries(&n("metadata"))
+                .all(|(_, validation)| !validation.contains(&n("private")))
+        );
+        assert_ne!(
+            changed.logical_root(&KVMap::new()),
+            bound.logical_root(&KVMap::new())
+        );
+        let mut contract = descriptor("metadata");
+        contract.provenance = PayloadProvenance::Opaque;
+        let changed_contract = ExtensionState::new(contract)
+            .push_entry(vec![11])
+            .push_entry(vec![22]);
+        let mut changed_contract_env = bound;
+        changed_contract_env.extensions = changed_contract_env
+            .extensions
+            .insert(n("metadata"), Arc::new(changed_contract));
+        let changed_contract = changed_contract_env;
+        assert!(
+            changed_contract
+                .metadata_validation_entries(&n("metadata"))
+                .all(|(_, validation)| !validation.contains(&n("private")))
+        );
     }
 
     #[test]
@@ -1617,33 +2455,33 @@ mod tests {
         /// independent in-file model from silently redefining declaration identity.
         const fn golden_stream_bytes(self) -> usize {
             match self {
-                DeclarationTagCase::Definition(_) => 286,
-                DeclarationTagCase::Quotient(_) => 157,
+                DeclarationTagCase::Definition(_) => 207,
+                DeclarationTagCase::Quotient(_) => 116,
             }
         }
 
         const fn golden_stream_hash(self) -> &'static str {
             match self {
                 DeclarationTagCase::Definition(DefinitionSafety::Unsafe) => {
-                    "157d1d61733828db775de4ee898c84ab608f57ca609965b7d8aba3ef9e3a1a5e"
+                    "d8f66eaebe3bd757c3a9652473dc9fa0a176f80acdb66dd3becf01e272c01b61"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Safe) => {
-                    "e3a242872a3ffd8c515331f5821c1b42f81780060413feb33f2d63ca8aeb697d"
+                    "fd3c2b8314cc3b300d047f6cbdbf52bb78a2b17296818044499d9fc00e6d215c"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Partial) => {
-                    "00a37c5b26ce2df45b79a0e5ddc0b32fe7ba3fd16e2267a8b199a3a2a5421f52"
+                    "c7f605e2ecbec5e4e6a69ecbec079bae8f9049ed8a7b6cb7ef5751b39f290a5b"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Type) => {
-                    "d85f3e7116bf264784bad45e2d9a9acc9ad69ca15c2387f73d390b51c1a52674"
+                    "4af4ecc976ea4749b561074b54556e693941a868883abde3f472344c18d289ce"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ctor) => {
-                    "7a209bee80a459d0eddd0e82ced0b96345895dfdf11cb420729783eff42fe0a0"
+                    "74e8869f947fbf6e78a156484956373630c445c919e30b02eb2d960ebf5c3673"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Lift) => {
-                    "706326aa022cfa4b76f80ea32c04ad0aef70d796da8762b86771b3b4d42937ad"
+                    "e3202ab09a1f795c7e35b25538f91f02f5bda4027b1ef9305bfff01c796d659a"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ind) => {
-                    "32cecea0df45330f5ea249486eb8c0dd4ff236dc27ca90e79122de9f7e3d365a"
+                    "ccfeaea2498cd2bf2c1f50d46bf545c0b704fec82af39dc3c3a6c1251d9d21f2"
                 }
             }
         }
@@ -1651,25 +2489,25 @@ mod tests {
         const fn golden_digest(self) -> &'static str {
             match self {
                 DeclarationTagCase::Definition(DefinitionSafety::Unsafe) => {
-                    "e6e48d3267b42c87425ac704373120f0c4624c591f6c3218412cdfd5464443ab"
+                    "6b9c01d69ac98d8de525153a28bb2c3dace1bfe9eb8caa09ceae520dcdaf0b41"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Safe) => {
-                    "5995ca5cc9f678192cb1700abb6bc18a87af673a6f3285cc9d55caa9b20bb6b0"
+                    "c78070291d6aad45f3d5390df51e10a0d0d4e73505efdfda2b9449a4f01c23fe"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Partial) => {
-                    "5a313316b29da1dab36b88cd02d1d52b96b025a3cb6b9682d0ba10eb59ae76d1"
+                    "03efd291a665a8375ad9a0f3d7bc1a5ad39d093848c019b97f4585669654bab9"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Type) => {
-                    "64a010c5b799b51b464f4394db8f06a4d7f0c8f98a89bc634cddf3936f3a431f"
+                    "3d1d324b37f2bacc705787d214429add28f6a42352c5b8c7fda574c5e02115b1"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ctor) => {
-                    "d8fc3394629ba859ee37b56dd6d937d787aa86b607b02941091a8699983e0589"
+                    "cd43341a2e2aeef6ad17c9c70ace92e58c32e004843094b9f66a06881d76bf23"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Lift) => {
-                    "804e0ddc5baea6f095d63662b95d303a11c7f33cc92c8d5c77efeb96df021706"
+                    "1013d270748d2a98ff9b30b3c3ad13bad4fdda441de46a8dde82e9fd72a9c83c"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ind) => {
-                    "7e0d5346e053845bda23a4fb2f3edf80f7daa3f86898a129d66d0531e0e22066"
+                    "0e2a8e5c34cf117dba3f9d915087cff93b0f6c6e8c8da1363ae490e68d758ab0"
                 }
             }
         }
@@ -1677,25 +2515,25 @@ mod tests {
         const fn golden_root(self) -> &'static str {
             match self {
                 DeclarationTagCase::Definition(DefinitionSafety::Unsafe) => {
-                    "87d17589cf2a1222d19498e2c4b398107043556cf546281992f223cb9f5a94a9"
+                    "99507b7f9cb3e1a321a43a46ba60cc9a0eb2aedf19891e95c8f8d380ae7651e9"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Safe) => {
-                    "69a4eda482d75712ead5edea8d70692319ac48b9b532b9944bd681e5d94b19ac"
+                    "b92b714e41fc4b41a0ecff382f48b6857291261b23a41a6d27846c024965dcf2"
                 }
                 DeclarationTagCase::Definition(DefinitionSafety::Partial) => {
-                    "d234cc1f558ec38a8a8c6ba090236f2239dcd3694b38ea955262cb709016ec47"
+                    "7971023b6d09e3609f82bee0239b688b3298ba61ba03325c53ce8699f531bb7f"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Type) => {
-                    "4bf46c6cd5c5282272a303bed04d36d4a5c3d84684b3b588e821564368e10a54"
+                    "647c82d4da863383fccdc25777ec77a0dd8cd2a86c4fcd3ebe91265d8452b12e"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ctor) => {
-                    "05b8fe41a9783da42b03c43ec645d7fd239f924ac1996c2112819d7046aa26fe"
+                    "53f7eb479d59238029cfdd7e3bd9dbdcc7d7519e4284ed8bb29d760a2e4a475e"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Lift) => {
-                    "08dc046203aec4b81143baad0afcebd7655e77e9a4fc813d61fd67fb304edae5"
+                    "ba13ccf0f8446ab1a928c7681361566df7a605b39003caa25e8b5b1a8eb05b66"
                 }
                 DeclarationTagCase::Quotient(QuotKind::Ind) => {
-                    "4edbf7598d4cbc73861526c523b02b126a13eaaa29e5f16b6a4a5b55e39b6414"
+                    "75f1abec47787570ff269b71c83d2f34f4bed05b521e4d771fda3acece30ac1c"
                 }
             }
         }
@@ -1739,6 +2577,149 @@ mod tests {
             }),
             DeclarationTagCase::Quotient(kind) => ConstantInfo::Quot(QuotVal { base, kind }),
         }
+    }
+
+    /// An independent model of an expression's Merkle digest (bead
+    /// fln-merkle-decl-digest-80ni): plain recursion with no memo, with the record tags
+    /// written out here, sharing only the primitive codecs and the registered hash with
+    /// production. Fixture terms are small, so the tree recursion is cheap.
+    fn modeled_expr_digest(expr: &Expr) -> Digest {
+        modeled_expr_record(expr, &mut HashSet::new())
+    }
+
+    /// [`modeled_expr_digest`], also collecting every node record into `records`.
+    fn modeled_expr_record(expr: &Expr, records: &mut HashSet<Vec<u8>>) -> Digest {
+        let binder = |info: BinderInfo| u8::try_from(info.to_u64()).expect("binder tags fit u8");
+        let mut w = CanonWriter::new();
+        match expr.node() {
+            ExprNode::BVar { idx } => {
+                w.u8(0);
+                w.u32(*idx);
+            }
+            ExprNode::FVar { id } => {
+                w.u8(1);
+                id.0.write_body(&mut w);
+            }
+            ExprNode::MVar { id } => {
+                w.u8(2);
+                id.0.write_body(&mut w);
+            }
+            ExprNode::Sort { level } => {
+                w.u8(3);
+                level.write_body(&mut w);
+            }
+            ExprNode::Const { name, levels } => {
+                w.u8(4);
+                name.write_body(&mut w);
+                w.u64(usize_to_u64(levels.len()));
+                for level in levels {
+                    level.write_body(&mut w);
+                }
+            }
+            ExprNode::App { f, a } => {
+                w.u8(5);
+                w.digest(&modeled_expr_record(f, records));
+                w.digest(&modeled_expr_record(a, records));
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                w.u8(6);
+                binder_name.write_body(&mut w);
+                w.u8(binder(*binder_info));
+                w.digest(&modeled_expr_record(binder_type, records));
+                w.digest(&modeled_expr_record(body, records));
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                w.u8(7);
+                binder_name.write_body(&mut w);
+                w.u8(binder(*binder_info));
+                w.digest(&modeled_expr_record(binder_type, records));
+                w.digest(&modeled_expr_record(body, records));
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                w.u8(8);
+                decl_name.write_body(&mut w);
+                w.bool(*non_dep);
+                w.digest(&modeled_expr_record(type_, records));
+                w.digest(&modeled_expr_record(value, records));
+                w.digest(&modeled_expr_record(body, records));
+            }
+            ExprNode::Lit { literal } => match literal {
+                Literal::Nat(n) => {
+                    w.u8(9);
+                    w.u64(usize_to_u64(n.limbs_le().len()));
+                    for limb in n.limbs_le() {
+                        w.u64(*limb);
+                    }
+                }
+                Literal::Str(text) => {
+                    w.u8(10);
+                    w.str(text);
+                }
+            },
+            ExprNode::MData { data, expr } => {
+                w.u8(11);
+                data.write_body(&mut w);
+                w.digest(&modeled_expr_record(expr, records));
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                w.u8(12);
+                struct_name.write_body(&mut w);
+                w.u64(*idx);
+                w.digest(&modeled_expr_record(expr, records));
+            }
+        }
+        let record = w.into_bytes();
+        let digest = hash(Domain::ExprNode, &record);
+        records.insert(record);
+        digest
+    }
+
+    /// The bytes a declaration's digest is over, modelled: its own stream plus each
+    /// content-distinct expression-node record once.
+    fn modeled_canonical_bytes(info: &ConstantInfo) -> u64 {
+        let mut records = HashSet::new();
+        modeled_expr_record(&info.constant_val().type_, &mut records);
+        match info {
+            ConstantInfo::Defn(value) => {
+                modeled_expr_record(&value.value, &mut records);
+            }
+            ConstantInfo::Thm(value) => {
+                modeled_expr_record(&value.value, &mut records);
+            }
+            ConstantInfo::Opaque(value) => {
+                modeled_expr_record(&value.value, &mut records);
+            }
+            ConstantInfo::Rec(value) => {
+                for rule in &value.rules {
+                    modeled_expr_record(&rule.rhs, &mut records);
+                }
+            }
+            _ => {}
+        }
+        let stream = usize_to_u64(Environment::decl_content_bytes(info).len());
+        records
+            .iter()
+            .fold(stream, |total, record| total + usize_to_u64(record.len()))
     }
 
     fn write_modeled_declaration_tag(
@@ -1796,10 +2777,10 @@ mod tests {
         ) {
             write_modeled_declaration_tag(&mut w, case, model);
         }
-        base.type_.write_body(&mut w);
+        w.digest(&modeled_expr_digest(&base.type_));
         match (case, info) {
             (DeclarationTagCase::Definition(_), ConstantInfo::Defn(value)) => {
-                value.value.write_body(&mut w);
+                w.digest(&modeled_expr_digest(&value.value));
                 let move_tag_across_adjacent_field =
                     matches!(model, DeclarationTagDigestModel::MoveTagAcrossAdjacentField);
                 if move_tag_across_adjacent_field {
@@ -2026,10 +3007,10 @@ mod tests {
         for parameter in &base.level_params {
             parameter.write_body(&mut w);
         }
-        base.type_.write_body(&mut w);
+        w.digest(&modeled_expr_digest(&base.type_));
         match info {
             ConstantInfo::Defn(value) => {
-                value.value.write_body(&mut w);
+                w.digest(&modeled_expr_digest(&value.value));
                 match value.hints {
                     ReducibilityHints::Opaque => w.u8(0),
                     ReducibilityHints::Abbrev => w.u8(1),
@@ -2047,11 +3028,11 @@ mod tests {
                 write_membership_model(&mut w, &value.all, membership_model);
             }
             ConstantInfo::Thm(value) => {
-                value.value.write_body(&mut w);
+                w.digest(&modeled_expr_digest(&value.value));
                 write_membership_model(&mut w, &value.all, membership_model);
             }
             ConstantInfo::Opaque(value) => {
-                value.value.write_body(&mut w);
+                w.digest(&modeled_expr_digest(&value.value));
                 w.bool(value.is_unsafe);
                 write_membership_model(&mut w, &value.all, membership_model);
             }
@@ -2079,7 +3060,7 @@ mod tests {
                 for rule in &value.rules {
                     rule.ctor.write_body(&mut w);
                     w.u32(rule.nfields);
-                    rule.rhs.write_body(&mut w);
+                    w.digest(&modeled_expr_digest(&rule.rhs));
                 }
                 write_membership_model(&mut w, &value.all, membership_model);
             }
@@ -2162,6 +3143,83 @@ mod tests {
         let mut opts2 = KVMap::new();
         opts2.insert(n("maxHeartbeats"), DataValue::OfNat(400_000));
         assert_ne!(forward.logical_root(&opts), forward.logical_root(&opts2));
+    }
+
+    /// The digest cache must never disagree with the constants it summarizes, on every
+    /// path that builds an environment: plain insertion, budgeted insertion, a planned
+    /// commit, and extension-only successors.
+    #[test]
+    fn cached_declaration_digests_match_a_full_recomputation_on_every_path() {
+        fn recomputed(env: &Environment, options: &KVMap) -> LogicalRoot {
+            let mut builder = LogicalRootBuilder::new();
+            for (name, info) in env.constants() {
+                builder.add_decl(name, Environment::decl_content_digest(info));
+            }
+            for (name, state) in env.extensions() {
+                builder.add_extension_delta(name, state.content_digest());
+            }
+            builder.set_options(options);
+            builder.finalize()
+        }
+        let options = KVMap::new();
+        let plain = Environment::new().add_decl(axiom("a")).expect("adds");
+        let budgeted = match plain
+            .try_add_decl_with_budget(axiom("b"), 1, CollisionBudget::UNBOUNDED)
+            .into_complete()
+            .expect("completes")
+        {
+            DeclAdmission::Admitted(env) => Some(env),
+            DeclAdmission::Rejected(_) => None,
+        }
+        .expect("a fresh name is admitted");
+        let committed = match prepared(&budgeted, axiom("c"), DeclarationBudget::UNBOUNDED)
+            .commit(&budgeted, None)
+            .into_complete()
+            .expect("commits")
+        {
+            DeclarationCommitted::Published(publication) => Some(publication.environment),
+            _ => None,
+        }
+        .expect("a fresh planned declaration publishes");
+        let extended = committed
+            .register_extension(descriptor("simpExt"))
+            .expect("registers")
+            .push_extension_entry(&n("simpExt"), &b"e1"[..])
+            .expect("pushes");
+        for env in [&plain, &budgeted, &committed, &extended] {
+            assert_eq!(env.logical_root(&options), recomputed(env, &options));
+        }
+    }
+
+    /// The canonical-name slot is a cache. An environment whose slots `logical_root` has
+    /// filled equals one built the same way whose slots are still empty, a copy taken before
+    /// the fill gives the same root, and a successor of the filled environment equals one
+    /// built from scratch.
+    #[test]
+    fn filling_the_canonical_name_cache_changes_neither_equality_nor_the_root() {
+        let options = KVMap::new();
+        let build = |names: &[&str]| {
+            names.iter().fold(Environment::new(), |env, name| {
+                env.add_decl(axiom(name)).expect("a fresh name is admitted")
+            })
+        };
+        let filled = build(&["a", "b"]);
+        let copy_before_fill = filled.clone();
+        let never_filled = build(&["a", "b"]);
+        let root = filled.logical_root(&options);
+        assert_eq!(
+            filled, never_filled,
+            "a filled cache must not make environments unequal"
+        );
+        assert_eq!(copy_before_fill.logical_root(&options), root);
+        assert_eq!(never_filled.logical_root(&options), root);
+        let successor = filled.add_decl(axiom("c")).expect("adds");
+        let from_scratch = build(&["a", "b", "c"]);
+        assert_eq!(successor, from_scratch);
+        assert_eq!(
+            successor.logical_root(&options),
+            from_scratch.logical_root(&options)
+        );
     }
 
     #[test]
@@ -4206,6 +5264,80 @@ mod tests {
     /// asserts that directly against every all-bearing variant rather than trusting the
     /// refactor — a byte count taken from a second implementation would be a fact about
     /// the wrong bytes, which is the failure mode the shared encoder exists to remove.
+    /// A heavily shared value: as a tree it is 2^20 leaves, as in the Std BVDecide
+    /// circuit lemmas whose tree digests made 8-64 GiB allocations. As a DAG it is 21
+    /// nodes, and both the digest and the byte fact are taken over those (bead
+    /// fln-merkle-decl-digest-80ni).
+    #[test]
+    fn a_shared_value_is_digested_and_measured_per_distinct_node() {
+        let mut value = Expr::const_(n("leaf"), vec![]);
+        for _ in 0..20 {
+            value = Expr::app(value.clone(), value);
+        }
+        let info = ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n("shared"),
+                level_params: vec![],
+                type_: Expr::sort(Level::zero()),
+            },
+            value,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n("shared")],
+        });
+        let bytes = Environment::decl_content_bytes(&info);
+        let measured = usize_to_u64(Environment::decl_content_len(&info));
+        assert_eq!(measured, modeled_canonical_bytes(&info));
+        // 21 value nodes and one type node, each record well under a hundred bytes:
+        // the tree's 2^20 leaves are nowhere in it.
+        assert!(
+            measured < 4096,
+            "a 22-node preimage measured {measured} bytes"
+        );
+        assert_eq!(
+            Environment::decl_content_digest(&info),
+            hash(Domain::DeclContent, &bytes)
+        );
+    }
+
+    /// The planned admission takes the digest and the byte fact from one Merkle walk;
+    /// they must be exactly what the two separate walks give.
+    #[test]
+    fn one_walk_gives_the_digest_and_the_byte_fact_the_separate_walks_give() {
+        for kind in AllBearingKind::ALL {
+            let info = all_bearing_decl(kind, vec![n("a"), n("b")]);
+            assert_eq!(
+                Environment::decl_content_digest_and_len(&info),
+                (
+                    Environment::decl_content_digest(&info),
+                    Environment::decl_content_len(&info)
+                ),
+                "{}",
+                kind.label()
+            );
+        }
+        let plan = Environment::new()
+            .plan_add_decl(
+                all_bearing_decl(AllBearingKind::Definition, vec![n("a")]),
+                DeclarationBudget::UNBOUNDED,
+                CollisionBudget::default(),
+                None,
+            )
+            .into_complete()
+            .expect("an unbounded plan completes");
+        let DeclarationPlan::Prepared(prepared) = plan else {
+            unreachable!("a fresh name is always prepared; only an existing name is a duplicate");
+        };
+        assert_eq!(
+            prepared.provisional_digest,
+            Environment::decl_content_digest(&prepared.info)
+        );
+        assert_eq!(
+            prepared.usage.canonical_bytes,
+            usize_to_u64(Environment::decl_content_len(&prepared.info))
+        );
+    }
+
     #[test]
     fn the_canonical_byte_fact_measures_the_stream_the_digest_is_taken_over() {
         for kind in AllBearingKind::ALL {
@@ -4213,8 +5345,8 @@ mod tests {
             let bytes = Environment::decl_content_bytes(&info);
             assert_eq!(
                 row_usage(&info).canonical_bytes,
-                usize_to_u64(bytes.len()),
-                "the reported byte count must be the encoder's own length ({})",
+                modeled_canonical_bytes(&info),
+                "the reported byte count must be the stream plus each distinct node record ({})",
                 kind.label()
             );
             // And those bytes are the digest's preimage, not a parallel encoding.
@@ -6343,5 +7475,22 @@ mod tests {
             AdmissionLimit::ALL.len(),
             AdmissionLimit::ALL.len() - dimension_rows,
         );
+    }
+
+    #[test]
+    fn environment_debug_formatting_is_compact_o1_summary() {
+        let mut env = Environment::new();
+        for i in 0..500u64 {
+            env = env
+                .add_decl(axiom(&format!("DebugBench.ax_{i}")))
+                .expect("admit axiom");
+        }
+        let rendered = format!("{env:?}");
+        assert!(
+            rendered.len() < 256,
+            "Environment Debug must stay compact O(1), got {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(rendered.contains("constants: 500"), "{rendered}");
     }
 }

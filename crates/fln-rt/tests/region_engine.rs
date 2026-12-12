@@ -123,6 +123,10 @@ fn opaque_subgraph_capture_preserves_bytes_sharing_and_relocation() {
     let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let index = SubgraphCapture::new(&bytes, BASE_A).expect("index");
     let captured = index.capture(root, bytes.len()).expect("capture");
+    assert_eq!(
+        index.captured_size(root, bytes.len()).unwrap(),
+        captured.len()
+    );
     // Independent existing writer and materializer establish that all payload
     // categories and shared edges survived, rather than checking just a digest.
     assert_eq!(
@@ -136,6 +140,13 @@ fn opaque_subgraph_capture_preserves_bytes_sharing_and_relocation() {
         Err(RegionFault::CaptureBudgetExhausted { .. })
     ));
     assert_eq!(index.capture(root, captured.len()).unwrap(), captured);
+    for budget in 0..=captured.len() {
+        assert_eq!(
+            index.captured_size(root, budget),
+            index.capture(root, budget).map(|payload| payload.len()),
+            "sizing and copying have identical byte-boundary refusals at {budget}"
+        );
+    }
 
     let mut relocated = bytes.clone();
     relocate(&mut relocated, BASE_A, BASE_B).unwrap();
@@ -183,6 +194,10 @@ fn opaque_capture_across_three_regions_preserves_shared_graphs_in_load_order() {
     let expected = compact(&expected_value, 0).unwrap();
     let captured = index.capture(later_root, expected.len()).unwrap();
     assert_eq!(
+        index.captured_size(later_root, expected.len()).unwrap(),
+        expected.len()
+    );
+    assert_eq!(
         captured, expected,
         "independent writer pins all categories and sharing"
     );
@@ -194,9 +209,190 @@ fn opaque_capture_across_three_regions_preserves_shared_graphs_in_load_order() {
     ));
     assert_eq!(index.capture(later_root, expected.len()).unwrap(), expected);
     assert_eq!(
+        index.captured_size(later_root, expected.len() - 1),
+        index
+            .capture(later_root, expected.len() - 1)
+            .map(|payload| payload.len())
+    );
+    assert_eq!(
         index.capture(earlier_root, earlier.len()).unwrap(),
         compact(&sample_graph(), 0).unwrap()
     );
+}
+
+#[test]
+fn opaque_capture_keeps_canonical_bytes_across_fresh_address_indexes() {
+    use fln_rt::region::SubgraphCapture;
+    let _g = lock();
+    let shared = Obj::mk_string("shared λ🙂 leaf");
+    let graph = Obj::mk_array(
+        (0..257)
+            .map(|index| Obj::mk_ctor(3, vec![shared.clone_ref(), Obj::mk_nat(index)], &[0xAB; 8]))
+            .collect(),
+    );
+    let expected = compact(&graph, 0).unwrap();
+    for base in [BASE_A, BASE_B] {
+        let bytes = compact(&graph, base).unwrap();
+        let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        for _ in 0..4 {
+            // Each index has a fresh hash seed. Neither relocation nor that
+            // seed may change object order, sharing, padding or byte charges.
+            let capture = SubgraphCapture::new(&bytes, base).unwrap();
+            assert_eq!(capture.capture(root, expected.len()).unwrap(), expected);
+            assert_eq!(
+                capture.captured_size(root, expected.len()).unwrap(),
+                expected.len()
+            );
+            assert_eq!(
+                capture.capture(root, expected.len() - 1),
+                Err(RegionFault::CaptureBudgetExhausted {
+                    required: expected.len(),
+                    limit: expected.len() - 1,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_capture_keeps_interleaved_scalar_slots_and_shared_child_positions() {
+    use fln_rt::region::SubgraphCapture;
+    let _g = lock();
+    let shared = Obj::mk_string("shared λ🙂");
+    let nested = Obj::mk_ctor(
+        3,
+        vec![
+            Obj::mk_nat(13),
+            shared.clone_ref(),
+            Obj::mk_nat(0),
+            shared.clone_ref(),
+        ],
+        &[0xAB; 8],
+    );
+    let graph = Obj::mk_array(vec![
+        Obj::mk_nat(11),
+        shared.clone_ref(),
+        Obj::mk_nat(0),
+        nested,
+        Obj::mk_nat(2),
+        shared,
+        Obj::mk_nat(3),
+    ]);
+    let expected = compact(&graph, 0).unwrap();
+    for base in [BASE_A, BASE_B] {
+        let bytes = compact(&graph, base).unwrap();
+        let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let capture = SubgraphCapture::new(&bytes, base).unwrap();
+        assert_eq!(capture.capture(root, expected.len()).unwrap(), expected);
+        assert_eq!(
+            capture.captured_size(root, expected.len()).unwrap(),
+            expected.len()
+        );
+        assert_eq!(
+            capture.capture(root, expected.len() - 1),
+            Err(RegionFault::CaptureBudgetExhausted {
+                required: expected.len(),
+                limit: expected.len() - 1,
+            })
+        );
+        // A boxed scalar is a root value, never a cached object index.
+        let scalar = compact(&Obj::mk_nat(13), 0).unwrap();
+        let scalar_root = u64::from_le_bytes(scalar[..8].try_into().unwrap());
+        assert_eq!(capture.capture(scalar_root, scalar.len()).unwrap(), scalar);
+    }
+}
+
+#[test]
+fn raw_region_entry_points_refuse_misaligned_bases_before_rewriting() {
+    use fln_rt::region::{audit, audit_with_dependencies};
+    let _g = lock();
+    let graph = Obj::mk_string("heap λ🙂");
+    for base in [0, 8, BASE_A, BASE_A + size_of::<u64>() as u64, BASE_B] {
+        // Raw payloads need word alignment, not an envelope's larger mapping
+        // alignment. In particular an aligned offset must remain valid.
+        let bytes = compact(&graph, base).unwrap();
+        audit(&bytes, base).unwrap();
+        let rebuilt = materialize(&bytes, base).unwrap();
+        assert!(!rebuilt.is_scalar());
+        assert_eq!(compact(&rebuilt, base).unwrap(), bytes);
+    }
+    let bytes = compact(&graph, BASE_A).unwrap();
+    for base in 1..8 {
+        let expected = RegionFault::MisalignedBase { base };
+        assert_eq!(compact(&graph, base), Err(expected.clone()));
+        assert_eq!(audit(&bytes, base), Err(expected.clone()));
+        assert_eq!(
+            audit_with_dependencies(
+                &bytes,
+                base,
+                &[fln_rt::region::RegionDependency {
+                    base: BASE_B,
+                    len: 8,
+                }],
+            ),
+            Err(expected.clone())
+        );
+        assert_eq!(canonical_digest(&bytes, base), Err(expected.clone()));
+        assert!(matches!(
+            materialize(&bytes, base),
+            Err(RegionFault::MisalignedBase { base: observed }) if observed == base
+        ));
+        let mut moved = bytes.clone();
+        assert_eq!(relocate(&mut moved, BASE_A, base), Err(expected.clone()));
+        assert_eq!(
+            moved, bytes,
+            "invalid target {base} must not rewrite a pointer"
+        );
+        assert_eq!(relocate(&mut moved, base, BASE_B), Err(expected));
+        assert_eq!(
+            moved, bytes,
+            "invalid source {base} must not rewrite a pointer"
+        );
+    }
+    // Without the base check an odd relocated heap root is mistaken for a Nat
+    // before materialize even inspects the heap object that follows it.
+    let mut odd_image = bytes;
+    odd_image[..8].copy_from_slice(&9u64.to_le_bytes());
+    assert!(matches!(
+        materialize(&odd_image, 1),
+        Err(RegionFault::MisalignedBase { base: 1 })
+    ));
+}
+
+#[test]
+fn raw_region_entry_points_refuse_wrapping_address_ranges() {
+    use fln_rt::region::audit;
+    let _g = lock();
+    let graph = Obj::mk_string("heap λ🙂");
+    let bytes = compact(&graph, BASE_A).unwrap();
+    let expected = RegionFault::BuildShape {
+        reason: "region address range overflows",
+    };
+    for base in [u64::MAX - 7, u64::MAX - 15, u64::MAX - 31] {
+        assert_eq!(compact(&graph, base), Err(expected.clone()));
+        assert_eq!(audit(&bytes, base), Err(expected.clone()));
+        assert_eq!(canonical_digest(&bytes, base), Err(expected.clone()));
+        assert!(matches!(
+            materialize(&bytes, base),
+            Err(RegionFault::BuildShape {
+                reason: "region address range overflows"
+            })
+        ));
+        let mut moved = bytes.clone();
+        assert_eq!(relocate(&mut moved, BASE_A, base), Err(expected.clone()));
+        assert_eq!(moved, bytes);
+        assert_eq!(relocate(&mut moved, base, BASE_B), Err(expected.clone()));
+        assert_eq!(moved, bytes);
+    }
+    // Permit a representable range near the address-space end, including a
+    // scalar region that fits where the larger string region above cannot.
+    let base = u64::MAX - 7 - bytes.len() as u64;
+    let mut moved = bytes;
+    relocate(&mut moved, BASE_A, base).unwrap();
+    assert!(!materialize(&moved, base).unwrap().is_scalar());
+    assert_eq!(compact(&graph, base).unwrap(), moved);
+    let scalar = compact(&Obj::mk_nat(77), u64::MAX - 15).unwrap();
+    assert_eq!(materialize(&scalar, u64::MAX - 15).unwrap().unbox(), 77);
 }
 
 #[test]
@@ -245,6 +441,162 @@ fn opaque_capture_refuses_foreign_interior_forward_and_overlapping_regions() {
     ));
 }
 
+/// The full-surface audit for one part of a multi-region image (a module-system
+/// `.olean.server`/`.olean.private`): the pointer-range law widens to the named
+/// predecessors and NOTHING else does. Ported from FoggyForge's unlanded
+/// "feat(olean): mmap persistent part chains" (archived at tag
+/// `archive/foggyforge/kernel-corpus-fixes-20260730`), adapted to the existing
+/// fault vocabulary.
+#[test]
+fn audit_with_dependencies_widens_only_the_pointer_range_law() {
+    use fln_rt::region::{RegionDependency, audit, audit_with_dependencies};
+    let _g = lock();
+    let earlier = compact(&Obj::mk_string("shared earlier leaf"), BASE_B).unwrap();
+    let earlier_root = u64::from_le_bytes(earlier[..8].try_into().unwrap());
+    let earlier_dependency = RegionDependency {
+        base: BASE_B,
+        len: earlier.len(),
+    };
+    let plain = compact(&Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]), BASE_A).unwrap();
+    let mut later = plain.clone();
+    later[16..24].copy_from_slice(&earlier_root.to_le_bytes());
+
+    // The single-region audit must refuse the cross-region child — otherwise the
+    // dependency-aware entry would be widening nothing.
+    assert!(matches!(
+        audit(&later, BASE_A),
+        Err(RegionFault::PtrOutOfBounds { offset: 16, .. })
+    ));
+    let report = audit_with_dependencies(&later, BASE_A, &[earlier_dependency])
+        .expect("a child in the named predecessor is in bounds");
+    assert_eq!(report, audit(&plain, BASE_A).unwrap());
+
+    // No dependencies is exactly `audit`, on a graph exercising every category.
+    let every_category = compact(&sample_graph(), BASE_A).unwrap();
+    assert_eq!(
+        audit_with_dependencies(&every_category, BASE_A, &[]),
+        audit(&every_category, BASE_A)
+    );
+
+    // A dependency admits pointers into ITS payload only, still word-aligned.
+    for (pointer, misaligned) in [
+        (earlier_root + 2, true),
+        (BASE_B + earlier.len() as u64, false),
+        (BASE_B - 8, false),
+        (BASE_A + 0x10000, false),
+    ] {
+        let mut corrupt = later.clone();
+        corrupt[16..24].copy_from_slice(&pointer.to_le_bytes());
+        let outcome = audit_with_dependencies(&corrupt, BASE_A, &[earlier_dependency]);
+        if misaligned {
+            assert_eq!(
+                outcome,
+                Err(RegionFault::MisalignedPtr {
+                    offset: 16,
+                    ptr: pointer
+                })
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                Err(RegionFault::PtrOutOfBounds {
+                    offset: 16,
+                    ptr: pointer
+                }),
+                "child {pointer:#x} lies outside every named region"
+            );
+        }
+    }
+
+    // The dependency list is input: validated with the current region's own faults.
+    for (dependency, expected) in [
+        (
+            RegionDependency {
+                base: BASE_B + 4,
+                len: earlier.len(),
+            },
+            RegionFault::MisalignedBase { base: BASE_B + 4 },
+        ),
+        (
+            RegionDependency {
+                base: BASE_B,
+                len: earlier.len() - 1,
+            },
+            RegionFault::RaggedPayload {
+                len: earlier.len() - 1,
+            },
+        ),
+        (
+            RegionDependency {
+                base: BASE_B,
+                len: 0,
+            },
+            RegionFault::RaggedPayload { len: 0 },
+        ),
+        (
+            RegionDependency {
+                base: BASE_A,
+                len: 8,
+            },
+            RegionFault::BuildShape {
+                reason: "dependency region address ranges overlap",
+            },
+        ),
+        (
+            RegionDependency {
+                base: u64::MAX - 7,
+                len: 16,
+            },
+            RegionFault::BuildShape {
+                reason: "dependency region address range overflows",
+            },
+        ),
+    ] {
+        assert_eq!(
+            audit_with_dependencies(&later, BASE_A, &[dependency]),
+            Err(expected),
+            "{dependency:?}"
+        );
+    }
+    let overlapping = RegionDependency {
+        base: BASE_B + 8,
+        len: earlier.len(),
+    };
+    assert_eq!(
+        audit_with_dependencies(&later, BASE_A, &[earlier_dependency, overlapping]),
+        Err(RegionFault::BuildShape {
+            reason: "dependency region address ranges overlap"
+        })
+    );
+    // Supplied order is not an observable: two disjoint predecessors in either order.
+    let unrelated = compact(&Obj::mk_string("unrelated"), BASE_B + 0x10000).unwrap();
+    let unrelated_dependency = RegionDependency {
+        base: BASE_B + 0x10000,
+        len: unrelated.len(),
+    };
+    assert_eq!(
+        audit_with_dependencies(&later, BASE_A, &[earlier_dependency, unrelated_dependency]),
+        Ok(report)
+    );
+    assert_eq!(
+        audit_with_dependencies(&later, BASE_A, &[unrelated_dependency, earlier_dependency]),
+        Ok(report)
+    );
+
+    // Object-local laws do not widen: an mpz limb pointer aimed into a named
+    // predecessor is still refused.
+    let mut mpz = compact(&Obj::mk_mpz(&[3, 5], false), BASE_A).unwrap();
+    let mpz_root = u64::from_le_bytes(mpz[..8].try_into().unwrap());
+    let mpz_offset = usize::try_from(mpz_root - BASE_A).unwrap();
+    audit_with_dependencies(&mpz, BASE_A, &[earlier_dependency])
+        .expect("the uncorrupted mpz audits");
+    mpz[mpz_offset + 16..mpz_offset + 24].copy_from_slice(&earlier_root.to_le_bytes());
+    assert_eq!(
+        audit_with_dependencies(&mpz, BASE_A, &[earlier_dependency]),
+        Err(RegionFault::MpzIntegrity { offset: mpz_offset })
+    );
+}
+
 #[test]
 fn opaque_subgraph_capture_excludes_unreachable_objects_and_refuses_bad_roots() {
     use fln_rt::region::SubgraphCapture;
@@ -275,11 +627,22 @@ fn opaque_subgraph_capture_excludes_unreachable_objects_and_refuses_bad_roots() 
         compact(&wanted, 0).unwrap()
     );
     assert_eq!(index.capture(155, 8).unwrap(), 155u64.to_le_bytes());
+    assert_eq!(index.captured_size(155, 8).unwrap(), 8);
+    assert_eq!(
+        index.captured_size(155, 7),
+        index.capture(155, 7).map(|payload| payload.len())
+    );
     for invalid in [BASE_A, entry + 8, BASE_A + bytes.len() as u64] {
         assert!(matches!(
             index.capture(invalid, bytes.len()),
             Err(RegionFault::PtrOutOfBounds { .. })
         ));
+        assert_eq!(
+            index.captured_size(invalid, bytes.len()),
+            index
+                .capture(invalid, bytes.len())
+                .map(|payload| payload.len())
+        );
     }
     // An in-range pointer into an object's body must not pass as an object root.
     let mut corrupt = bytes.clone();

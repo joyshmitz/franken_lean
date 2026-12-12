@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fln_core::expr::{BinderInfo, Expr, FVarId, Literal, MVarId, NatLit};
+use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal, MVarId, NatLit};
 use fln_core::level::{LMVarId, Level};
 use fln_core::name::Name;
 use fln_core::options::{DataValue, KVMap, SyntaxHandle};
@@ -63,9 +63,17 @@ pub enum DeclError {
         offset: u64,
         what: &'static str,
     },
-    /// Decode budget exhausted (hostile or runaway graph).
+    /// Decode budget exhausted (hostile or runaway graph): `visited` objects were
+    /// charged against an allowance of `budget` (bead fln-s97y: a stop must report the
+    /// allowance it exceeded, or no one can tell it from a refusal).
     Budget {
         visited: u64,
+        budget: u64,
+    },
+    /// The host refused to reserve `requested` entries while decoding. A non-answer
+    /// about this host, not a budget the caller set and not a refusal of the input.
+    AllocationRefused {
+        requested: u64,
     },
     /// A module-system chain's `.olean.private` part does not contain a
     /// declaration the exported part does.
@@ -96,6 +104,18 @@ pub enum DeclError {
         name: Name,
         exported_kind: &'static str,
         private_kind: &'static str,
+    },
+    /// A visible declaration disagrees with the private declaration it represents.
+    CompanionDeclarationMismatch {
+        name: Name,
+    },
+    /// A declaration has multiple bindings within a single visibility level.
+    DuplicateChainDeclaration {
+        name: Name,
+    },
+    /// A companion changed the module flag or the ordered imports.
+    CompanionImportsMismatch {
+        part: OleanChainPart,
     },
     /// The three parts together exceed the caller's byte ceiling.
     ChainTooLarge {
@@ -128,11 +148,32 @@ impl std::fmt::Display for DeclError {
             DeclError::Unsupported { offset, what } => {
                 write!(f, "unsupported at {offset}: {what}")
             }
-            DeclError::Budget { visited } => write!(f, "decode budget exhausted at {visited}"),
+            DeclError::Budget { visited, budget } => {
+                write!(f, "decode budget exhausted at {visited} (budget {budget})")
+            }
+            DeclError::AllocationRefused { requested } => write!(
+                f,
+                "the host refused to reserve {requested} entries while decoding"
+            ),
             DeclError::ChainPartMismatch { part } => write!(
                 f,
                 "companion {} does not carry the exported part's identity stamp, so these \
                  regions are not one module's chain",
+                part.label()
+            ),
+            DeclError::CompanionDeclarationMismatch { name } => write!(
+                f,
+                "the visible declaration {} disagrees with its private counterpart",
+                name.to_display_string()
+            ),
+            DeclError::DuplicateChainDeclaration { name } => write!(
+                f,
+                "duplicate declaration {} within a module part",
+                name.to_display_string()
+            ),
+            DeclError::CompanionImportsMismatch { part } => write!(
+                f,
+                "{} changes the exported module flag or imports",
                 part.label()
             ),
             DeclError::ChainTooLarge { bytes, limit } => write!(
@@ -167,11 +208,41 @@ type DResult<T> = Result<T, DeclError>;
 
 /// Memoized decode context over one region. Sharing in the compacted graph is
 /// preserved as sharing of decoded values (`Arc` clones under the hood).
+#[derive(Default)]
+struct OleanOffsetHasher(u64);
+
+impl std::hash::Hasher for OleanOffsetHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        // `.olean` object addresses are 8-byte aligned; shift low zero bits out.
+        self.0 = (i >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = ((i as u64) >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type OffsetMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<OleanOffsetHasher>>;
+
 pub struct DeclDecoder<'a> {
     view: &'a OleanView<'a>,
-    names: HashMap<u64, Name>,
-    levels: HashMap<u64, Level>,
-    exprs: HashMap<u64, Expr>,
+    names: OffsetMap<Name>,
+    levels: OffsetMap<Level>,
+    exprs: OffsetMap<Expr>,
     visited: u64,
     budget: u64,
     /// When set (default), stored `Name.hash`/`Level.Data`/`Expr.Data` words
@@ -183,9 +254,9 @@ impl<'a> DeclDecoder<'a> {
     pub fn new(view: &'a OleanView<'a>, budget: WalkBudget) -> Self {
         Self {
             view,
-            names: HashMap::new(),
-            levels: HashMap::new(),
-            exprs: HashMap::new(),
+            names: OffsetMap::default(),
+            levels: OffsetMap::default(),
+            exprs: OffsetMap::default(),
             visited: 0,
             budget: budget.max_objects,
             cross_check: true,
@@ -197,6 +268,7 @@ impl<'a> DeclDecoder<'a> {
         if self.visited > self.budget {
             return Err(DeclError::Budget {
                 visited: self.visited,
+                budget: self.budget,
             });
         }
         Ok(())
@@ -1020,7 +1092,17 @@ impl<'a> DeclDecoder<'a> {
             });
         }
         let voff = self.view.deref(self.view.read_u64(off + 8)?)?;
-        let (_vtag, vother, vcs_sz) = self.view.obj_header(voff)?;
+        let (vtag, vother, vcs_sz) = self.view.obj_header(voff)?;
+        // The payload (`AxiomVal`, `DefinitionVal`, ...) is a one-constructor
+        // structure, so its tag is 0, as `ConstantVal`'s is checked to be. The tag
+        // used to be read and dropped, so a payload with any other tag decoded as
+        // if it were well formed (bead `fln-fur.1`).
+        if vtag != 0 {
+            return Err(DeclError::Shape {
+                offset: voff,
+                what: "ConstantInfo payload is a structure, so its constructor tag is 0",
+            });
+        }
 
         // The payload's stored object SIZE, checked against the layout this
         // decoder is about to read the object with.
@@ -1577,8 +1659,8 @@ pub fn chain_extra_const_names(
     let mut union = Vec::new();
     union
         .try_reserve_exact(exported_names.len())
-        .map_err(|_| DeclError::Budget {
-            visited: exported_names.len() as u64,
+        .map_err(|_| DeclError::AllocationRefused {
+            requested: exported_names.len() as u64,
         })?;
     for name in exported_names.into_iter().chain(private_names) {
         if seen.insert(name.clone()) {
@@ -1607,17 +1689,13 @@ pub fn chain_extra_const_names(
 /// CHAIN LAWS, kept aligned with the product door
 /// (`fln::decode_olean_module_artifacts`): the exported part is audited,
 /// walked, and required to be a module-system module; each companion must carry
-/// the exported part's identity stamp, and is walked and `ModuleData`-decoded.
-/// The private array is then decoded and proven a superset.
+/// the exported part's identity stamp, and is audited in its dependency address
+/// space, walked, and `ModuleData`-decoded. The private array is then decoded
+/// and proven a superset.
 ///
-/// ONE DELIBERATE DIVERGENCE. The product door also runs the full declaration
-/// decoder over the SERVER part and discards the result. This does not, because
-/// it would be re-decoding the exported array: across all 2,431 chained modules
-/// of the pin, the server part's `constNames` is never different from the
-/// exported part's, and the arrays it points at live in the exported region.
-/// The server region is still walked and `ModuleData`-decoded here, so its
-/// object graph and root contract are checked; only the redundant second pass
-/// over declarations the exported decode already validated is skipped.
+/// Server declarations sharing the exported region's original arrays reuse its
+/// validation. Separately stored server declarations are checked against the
+/// same authoritative private array as the public declarations.
 pub fn decode_chain_constants_from_parts(
     exported: &[u8],
     server: &[u8],
@@ -1647,7 +1725,8 @@ pub fn decode_chain_constants_from_parts(
     let exported_view = OleanView::parse(exported)?;
     exported_view.shared_audit()?;
     exported_view.walk(budget)?;
-    if !exported_view.module_data(budget)?.is_module {
+    let module = exported_view.module_data(budget)?;
+    if !module.is_module {
         return Err(DeclError::NotAModuleChain);
     }
 
@@ -1662,16 +1741,31 @@ pub fn decode_chain_constants_from_parts(
             part: OleanChainPart::Server,
         });
     }
-    for view in [&server_view, &private_view] {
+    for (view, part) in [
+        (&server_view, OleanChainPart::Server),
+        (&private_view, OleanChainPart::Private),
+    ] {
+        // The full-surface audit covers every object, including those no root
+        // reaches, against the earlier parts' address ranges; the walk below
+        // covers what is reachable and what it means.
+        view.shared_audit()?;
         view.walk(budget)?;
         // `walk` proves every pointer, string and bignum in the region is
         // sound, but it is generic over the object graph and knows nothing of
         // the `ModuleData` contract. The root constructor shape, the imports
         // array and the extension block table are only checked here.
-        view.module_data(budget)?;
+        let companion = view.module_data(budget)?;
+        if module.is_module != companion.is_module || module.imports != companion.imports {
+            return Err(DeclError::CompanionImportsMismatch { part });
+        }
     }
 
-    decode_chain_constants_with_origin(&exported_view, &private_view, budget)
+    let chain = decode_chain_constants_with_origin(&exported_view, &private_view, budget)?;
+    if !server_view.reuses_module_constant_arrays(&exported_view)? {
+        let server = DeclDecoder::new(&server_view, budget).decode_module_constants()?;
+        verify_private_superset_for_views(&server, &chain.constants, &server_view, &private_view)?;
+    }
+    Ok(chain)
 }
 
 /// Which companion of a module-system chain a fault is attributed to.
@@ -1719,15 +1813,15 @@ pub fn decode_chain_constants_with_origin(
 
     let exported_constants = DeclDecoder::new(exported, budget).decode_module_constants()?;
     let private_constants = DeclDecoder::new(private, budget).decode_module_constants()?;
-    verify_private_superset(&exported_constants, &private_constants)?;
+    verify_private_superset_for_views(&exported_constants, &private_constants, exported, private)?;
 
     let exported_names: HashSet<&Name> =
         exported_constants.iter().map(ConstantInfo::name).collect();
     let mut origins = Vec::new();
     origins
         .try_reserve_exact(private_constants.len())
-        .map_err(|_| DeclError::Budget {
-            visited: private_constants.len() as u64,
+        .map_err(|_| DeclError::AllocationRefused {
+            requested: private_constants.len() as u64,
         })?;
     for info in &private_constants {
         origins.push(if exported_names.contains(info.name()) {
@@ -1742,8 +1836,8 @@ pub fn decode_chain_constants_with_origin(
     let mut strengthened = Vec::new();
     strengthened
         .try_reserve_exact(private_constants.len())
-        .map_err(|_| DeclError::Budget {
-            visited: private_constants.len() as u64,
+        .map_err(|_| DeclError::AllocationRefused {
+            requested: private_constants.len() as u64,
         })?;
     for info in &private_constants {
         strengthened.push(
@@ -1772,42 +1866,363 @@ pub fn decode_chain_constants_with_origin(
     })
 }
 
-/// Prove that `private` names every declaration `exported` names.
-///
-/// Split out from [`decode_chain_constants`] so a caller that has already
-/// decoded both arrays — as the module-system decode path does, to validate the
-/// exported part — can bind the containment law without decoding anything a
-/// second time. See [`decode_chain_constants`] for why the law matters.
+/// Check the visible declarations against the private declarations used for admission.
+/// Verify that every exported declaration is present in the private array and
+/// agrees with it under the pinned (`v4.36.0`) `Lean/AddDecl.lean:131` erasure
+/// rules (`isUnsafe := defn.safety != .safe`).
 pub fn verify_private_superset(exported: &[ConstantInfo], private: &[ConstantInfo]) -> DResult<()> {
-    let present: HashMap<&Name, &ConstantInfo> =
-        private.iter().map(|info| (info.name(), info)).collect();
+    verify_private_superset_with_policy(exported, private, true, None)
+}
+
+/// Verify companion declaration agreement using the exact `Lean/AddDecl.lean`
+/// partial-definition erasure rule for `lean_version`.
+///
+/// Lean `v4.32.0` (`AddDecl.lean:119`) erased `partial` definitions to safe
+/// axioms (`defn.safety == .unsafe`); from `v4.33.1` through the `v4.36.0` pin
+/// (`AddDecl.lean:131`), both `partial` and `unsafe` definitions erase to
+/// unsafe axioms (`defn.safety != .safe`).
+pub fn verify_private_superset_for_version(
+    exported: &[ConstantInfo],
+    private: &[ConstantInfo],
+    lean_version: &str,
+) -> DResult<()> {
+    let normalized = lean_version.strip_prefix('v').unwrap_or(lean_version);
+    let partial_erases_as_unsafe = normalized != "4.32.0";
+    verify_private_superset_with_policy(exported, private, partial_erases_as_unsafe, None)
+}
+
+/// Verify companion declaration agreement between an earlier part view
+/// (`.olean` or `.olean.server`) and the private view that depends on it.
+///
+/// In addition to selecting the exact `AddDecl.lean` erasure policy from
+/// `earlier_view.header.lean_version`, this recognizes `OleanView::deref`'s
+/// representation of heap `DataValue::OfSyntax` handles pointing into
+/// `earlier_view`'s own payload: file-relative offsets in `earlier_view` vs.
+/// `base_addr + offset` absolute compacted addresses in `private_view` when
+/// `earlier_view`'s exact region is verified in `private_view`'s dependencies.
+pub fn verify_private_superset_for_views(
+    exported: &[ConstantInfo],
+    private: &[ConstantInfo],
+    earlier_view: &OleanView<'_>,
+    private_view: &OleanView<'_>,
+) -> DResult<()> {
+    let normalized = earlier_view
+        .header
+        .lean_version
+        .strip_prefix('v')
+        .unwrap_or(&earlier_view.header.lean_version);
+    let partial_erases_as_unsafe = normalized != "4.32.0";
+    let rebase = private_view.dependency_syntax_rebase(earlier_view).map(
+        |(base_addr, payload_start, payload_end)| SyntaxHandleRebase {
+            base_addr,
+            payload_start,
+            payload_end,
+        },
+    );
+    verify_private_superset_with_policy(exported, private, partial_erases_as_unsafe, rebase)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SyntaxHandleRebase {
+    base_addr: u64,
+    payload_start: u64,
+    payload_end: u64,
+}
+
+impl SyntaxHandleRebase {
+    fn accepts(self, exported: u64, private: u64) -> bool {
+        exported == private
+            || (exported >= self.payload_start
+                && exported < self.payload_end
+                && exported.is_multiple_of(8)
+                && exported.checked_add(self.base_addr) == Some(private))
+    }
+}
+
+fn kvmap_agrees(exported: &KVMap, private: &KVMap, rebase: Option<SyntaxHandleRebase>) -> bool {
+    if exported == private {
+        return true;
+    }
+    let Some(rebase) = rebase else {
+        return false;
+    };
+    let exported_entries = exported.entries();
+    let private_entries = private.entries();
+    if exported_entries.len() != private_entries.len() {
+        return false;
+    }
+    exported_entries
+        .iter()
+        .zip(private_entries)
+        .all(|((ek, ev), (pk, pv))| {
+            ek == pk
+                && match (ev, pv) {
+                    (
+                        DataValue::OfSyntax(SyntaxHandle(eh)),
+                        DataValue::OfSyntax(SyntaxHandle(ph)),
+                    ) => rebase.accepts(*eh, *ph),
+                    _ => ev == pv,
+                }
+        })
+}
+
+fn expr_agrees(exported: &Expr, private: &Expr, rebase: Option<SyntaxHandleRebase>) -> bool {
+    if exported == private {
+        return true;
+    }
+    if rebase.is_none() || exported.data() != private.data() {
+        return false;
+    }
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut stack = vec![(exported, private)];
+    while let Some((a, b)) = stack.pop() {
+        if a == b {
+            continue;
+        }
+        if a.data() != b.data() {
+            return false;
+        }
+        if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
+            continue;
+        }
+        match (a.node(), b.node()) {
+            (ExprNode::BVar { idx: x }, ExprNode::BVar { idx: y }) if x == y => {}
+            (ExprNode::FVar { id: x }, ExprNode::FVar { id: y }) if x == y => {}
+            (ExprNode::MVar { id: x }, ExprNode::MVar { id: y }) if x == y => {}
+            (ExprNode::Sort { level: x }, ExprNode::Sort { level: y }) if x == y => {}
+            (
+                ExprNode::Const {
+                    name: xn,
+                    levels: xl,
+                },
+                ExprNode::Const {
+                    name: yn,
+                    levels: yl,
+                },
+            ) if xn == yn && xl == yl => {}
+            (ExprNode::Lit { literal: x }, ExprNode::Lit { literal: y }) if x == y => {}
+            (ExprNode::App { f: xf, a: xa }, ExprNode::App { f: yf, a: ya }) => {
+                stack.push((xa, ya));
+                stack.push((xf, yf));
+            }
+            (
+                ExprNode::Lam {
+                    binder_name: xn,
+                    binder_type: xt,
+                    body: xb,
+                    binder_info: xi,
+                },
+                ExprNode::Lam {
+                    binder_name: yn,
+                    binder_type: yt,
+                    body: yb,
+                    binder_info: yi,
+                },
+            )
+            | (
+                ExprNode::ForallE {
+                    binder_name: xn,
+                    binder_type: xt,
+                    body: xb,
+                    binder_info: xi,
+                },
+                ExprNode::ForallE {
+                    binder_name: yn,
+                    binder_type: yt,
+                    body: yb,
+                    binder_info: yi,
+                },
+            ) if xn == yn && xi == yi => {
+                stack.push((xb, yb));
+                stack.push((xt, yt));
+            }
+            (
+                ExprNode::LetE {
+                    decl_name: xn,
+                    type_: xt,
+                    value: xv,
+                    body: xb,
+                    non_dep: xnd,
+                },
+                ExprNode::LetE {
+                    decl_name: yn,
+                    type_: yt,
+                    value: yv,
+                    body: yb,
+                    non_dep: ynd,
+                },
+            ) if xn == yn && xnd == ynd => {
+                stack.push((xb, yb));
+                stack.push((xv, yv));
+                stack.push((xt, yt));
+            }
+            (ExprNode::MData { data: xd, expr: xe }, ExprNode::MData { data: yd, expr: ye })
+                if kvmap_agrees(xd, yd, rebase) =>
+            {
+                stack.push((xe, ye));
+            }
+            (
+                ExprNode::Proj {
+                    struct_name: xn,
+                    idx: xi,
+                    expr: xe,
+                },
+                ExprNode::Proj {
+                    struct_name: yn,
+                    idx: yi,
+                    expr: ye,
+                },
+            ) if xn == yn && xi == yi => {
+                stack.push((xe, ye));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn constant_val_agrees(
+    exported: &ConstantVal,
+    private: &ConstantVal,
+    rebase: Option<SyntaxHandleRebase>,
+) -> bool {
+    exported.name == private.name
+        && exported.level_params == private.level_params
+        && expr_agrees(&exported.type_, &private.type_, rebase)
+}
+
+fn constant_info_agrees(
+    exported: &ConstantInfo,
+    private: &ConstantInfo,
+    rebase: Option<SyntaxHandleRebase>,
+) -> bool {
+    if exported == private {
+        return true;
+    }
+    if rebase.is_none() {
+        return false;
+    }
+    match (exported, private) {
+        (ConstantInfo::Axiom(e), ConstantInfo::Axiom(p)) => {
+            e.is_unsafe == p.is_unsafe && constant_val_agrees(&e.base, &p.base, rebase)
+        }
+        (ConstantInfo::Defn(e), ConstantInfo::Defn(p)) => {
+            e.hints == p.hints
+                && e.safety == p.safety
+                && e.all == p.all
+                && constant_val_agrees(&e.base, &p.base, rebase)
+                && expr_agrees(&e.value, &p.value, rebase)
+        }
+        (ConstantInfo::Thm(e), ConstantInfo::Thm(p)) => {
+            e.all == p.all
+                && constant_val_agrees(&e.base, &p.base, rebase)
+                && expr_agrees(&e.value, &p.value, rebase)
+        }
+        (ConstantInfo::Opaque(e), ConstantInfo::Opaque(p)) => {
+            e.is_unsafe == p.is_unsafe
+                && e.all == p.all
+                && constant_val_agrees(&e.base, &p.base, rebase)
+                && expr_agrees(&e.value, &p.value, rebase)
+        }
+        (ConstantInfo::Quot(e), ConstantInfo::Quot(p)) => {
+            e.kind == p.kind && constant_val_agrees(&e.base, &p.base, rebase)
+        }
+        (ConstantInfo::Induct(e), ConstantInfo::Induct(p)) => {
+            e.num_params == p.num_params
+                && e.num_indices == p.num_indices
+                && e.all == p.all
+                && e.ctors == p.ctors
+                && e.num_nested == p.num_nested
+                && e.is_rec == p.is_rec
+                && e.is_unsafe == p.is_unsafe
+                && e.is_reflexive == p.is_reflexive
+                && constant_val_agrees(&e.base, &p.base, rebase)
+        }
+        (ConstantInfo::Ctor(e), ConstantInfo::Ctor(p)) => {
+            e.induct == p.induct
+                && e.cidx == p.cidx
+                && e.num_params == p.num_params
+                && e.num_fields == p.num_fields
+                && e.is_unsafe == p.is_unsafe
+                && constant_val_agrees(&e.base, &p.base, rebase)
+        }
+        (ConstantInfo::Rec(e), ConstantInfo::Rec(p)) => {
+            e.all == p.all
+                && e.num_params == p.num_params
+                && e.num_indices == p.num_indices
+                && e.num_motives == p.num_motives
+                && e.num_minors == p.num_minors
+                && e.k == p.k
+                && e.is_unsafe == p.is_unsafe
+                && constant_val_agrees(&e.base, &p.base, rebase)
+                && e.rules.len() == p.rules.len()
+                && e.rules.iter().zip(&p.rules).all(|(er, pr)| {
+                    er.ctor == pr.ctor
+                        && er.nfields == pr.nfields
+                        && expr_agrees(&er.rhs, &pr.rhs, rebase)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn verify_private_superset_with_policy(
+    exported: &[ConstantInfo],
+    private: &[ConstantInfo],
+    partial_erases_as_unsafe: bool,
+    rebase: Option<SyntaxHandleRebase>,
+) -> DResult<()> {
+    let mut present = HashMap::with_capacity(private.len());
+    for info in private {
+        if present.insert(info.name(), info).is_some() {
+            return Err(DeclError::DuplicateChainDeclaration {
+                name: info.name().clone(),
+            });
+        }
+    }
+    let mut seen = HashSet::with_capacity(exported.len());
     for info in exported {
+        if !seen.insert(info.name()) {
+            return Err(DeclError::DuplicateChainDeclaration {
+                name: info.name().clone(),
+            });
+        }
         let Some(counterpart) = present.get(info.name()).copied() else {
             return Err(DeclError::PrivatePartIncomplete {
                 missing: info.name().clone(),
             });
         };
-        // Presence is not enough. The two parts routinely disagree about a
-        // shared declaration's KIND, and at the pin the disagreement runs one
-        // way: across 158,583 declarations named by both arrays, 84,590 are an
-        // `axiom` in the exported part and a real declaration in the private
-        // one — 60,640 theorems, 22,177 definitions, 1,773 opaques — and NOT
-        // ONE runs the other way. The exported part is the body-stripped view;
-        // the private part is where the bodies live.
-        //
-        // Taking the private array is therefore the strengthening direction,
-        // and this refuses the reverse. A private part that offered an axiom
-        // where the exported part had a body would hand the kernel a postulate
-        // in place of a definition, and the kernel would AGREE with it rather
-        // than check it — the difference between verification and agreement
-        // that `franken_lean-timy` turns on. Nothing else in this crate looks
-        // at kinds, so nothing else would notice.
-        if matches!(counterpart, ConstantInfo::Axiom(_)) && !matches!(info, ConstantInfo::Axiom(_))
-        {
-            return Err(DeclError::PrivatePartWeakensDeclaration {
+        // AddDecl.addDeclCore can erase a body from the exported view. Its
+        // replacement axiom copies the full ConstantVal and the safety flag
+        // (`defn.safety != .safe` from v4.33.1 / v4.36.0; `defn.safety == .unsafe`
+        // at legacy v4.32.0).
+        let agrees = match (info, counterpart) {
+            (ConstantInfo::Axiom(ax), ConstantInfo::Thm(thm)) => {
+                !ax.is_unsafe && constant_val_agrees(&ax.base, &thm.base, rebase)
+            }
+            (ConstantInfo::Axiom(ax), ConstantInfo::Defn(def)) => {
+                let expected_unsafe = if partial_erases_as_unsafe {
+                    def.safety != DefinitionSafety::Safe
+                } else {
+                    def.safety == DefinitionSafety::Unsafe
+                };
+                ax.is_unsafe == expected_unsafe && constant_val_agrees(&ax.base, &def.base, rebase)
+            }
+            (ConstantInfo::Axiom(ax), ConstantInfo::Opaque(op)) => {
+                ax.is_unsafe == op.is_unsafe && constant_val_agrees(&ax.base, &op.base, rebase)
+            }
+            (_, ConstantInfo::Axiom(_)) if !matches!(info, ConstantInfo::Axiom(_)) => {
+                return Err(DeclError::PrivatePartWeakensDeclaration {
+                    name: info.name().clone(),
+                    exported_kind: info.kind_name(),
+                    private_kind: counterpart.kind_name(),
+                });
+            }
+            _ => constant_info_agrees(info, counterpart, rebase),
+        };
+        if !agrees {
+            return Err(DeclError::CompanionDeclarationMismatch {
                 name: info.name().clone(),
-                exported_kind: info.kind_name(),
-                private_kind: counterpart.kind_name(),
             });
         }
     }
@@ -1895,16 +2310,35 @@ mod tests {
         );
     }
 
-    /// The pinned Reference stdlib, or `None`. `FLN_REFERENCE_LIB` overrides.
+    /// The pinned Reference stdlib, or `None`. `FLN_REFERENCE_LIB` overrides;
+    /// fails closed when `FLN_REQUIRE_REFERENCE` is set and the pin is absent.
     fn reference_lib() -> Option<std::path::PathBuf> {
-        if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
-            let path = std::path::PathBuf::from(dir);
-            return path.is_dir().then_some(path);
+        let tag = crate::format::PIN_TAG;
+        let is_valid = |p: &std::path::Path| p.join("Init/Prelude.olean").is_file();
+        if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from)
+            && is_valid(&dir)
+        {
+            return Some(dir);
         }
-        let home = std::env::var("HOME").ok()?;
-        let path = std::path::PathBuf::from(home)
-            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-        path.is_dir().then_some(path)
+        let elan_root = std::env::var_os("ELAN_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".elan"))
+            });
+        if let Some(root) = elan_root {
+            let path = root
+                .join("toolchains")
+                .join(format!("leanprover--lean4---{tag}"))
+                .join("lib/lean");
+            if is_valid(&path) {
+                return Some(path);
+            }
+        }
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set but pinned Reference stdlib {tag} is absent"
+        );
+        None
     }
 
     /// Every declaration at the pin that is `_private.`-prefixed, carries an
@@ -1996,19 +2430,19 @@ mod tests {
         // array is SMALLER, so neither part alone is the population.
         assert_eq!(
             exported_extra.len(),
-            94,
+            93,
             "exported extraConstNames at the pin"
         );
         assert_eq!(
             private_extra.len(),
-            93,
+            92,
             "private extraConstNames at the pin"
         );
         assert!(
             private_extra.len() < exported_extra.len(),
             "this module is the witness because its private array is the smaller one"
         );
-        assert_eq!(union.len(), 101, "the union at the pin");
+        assert_eq!(union.len(), 100, "the union at the pin");
         assert!(
             union.len() > exported_extra.len() && union.len() > private_extra.len(),
             "the union must exceed BOTH parts, or it is not recovering anything"
@@ -2113,7 +2547,7 @@ mod tests {
         let chained =
             decode_chain_constants_from_parts(&exported, &server, &private, ChainLimits::default())
                 .expect("Init.Prelude's chain decodes");
-        assert_eq!(chained.constants.len(), 2_314, "Init.Prelude at the pin");
+        assert_eq!(chained.constants.len(), 2_352, "Init.Prelude at the pin");
 
         for (expected_position, info) in chained.constants.iter().enumerate() {
             // The scan this replaced: first occurrence wins.
@@ -2211,6 +2645,121 @@ mod tests {
             .expect("an axiom on both sides is unchanged, not weakened");
     }
 
+    #[test]
+    fn private_declaration_agreement_checks_the_full_visible_contract() {
+        let exported = demo_axiom("Demo.f");
+        let ConstantInfo::Axiom(ax) = &exported else {
+            unreachable!()
+        };
+        let mut def = DefinitionVal {
+            base: ax.base.clone(),
+            value: Expr::sort(Level::zero()),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Partial,
+            all: vec![ax.base.name.clone()],
+        };
+        let agrees = |public: &ConstantInfo, private: &ConstantInfo| {
+            verify_private_superset(std::slice::from_ref(public), std::slice::from_ref(private))
+                .is_ok()
+        };
+        let unsafe_export = ConstantInfo::Axiom(AxiomVal {
+            is_unsafe: true,
+            ..ax.clone()
+        });
+        // At the v4.36.0 pin (`AddDecl.lean:131`), partial definitions erase to
+        // unsafe axioms (`defn.safety != .safe`); legacy v4.32.0 erased them to
+        // safe axioms.
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        assert!(agrees(&unsafe_export, &ConstantInfo::Defn(def.clone())));
+        assert!(
+            verify_private_superset_for_version(
+                std::slice::from_ref(&exported),
+                std::slice::from_ref(&ConstantInfo::Defn(def.clone())),
+                "4.32.0",
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_private_superset_for_version(
+                std::slice::from_ref(&unsafe_export),
+                std::slice::from_ref(&ConstantInfo::Defn(def.clone())),
+                "4.32.0",
+            )
+            .is_err()
+        );
+        def.safety = DefinitionSafety::Unsafe;
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        assert!(agrees(&unsafe_export, &ConstantInfo::Defn(def.clone())));
+        def.safety = DefinitionSafety::Safe;
+        let original = ConstantInfo::Defn(def.clone());
+        def.value = Expr::sort(Level::one());
+        assert!(!agrees(&original, &ConstantInfo::Defn(def.clone())));
+        assert!(agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        def.base.type_ = Expr::sort(Level::one());
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        def.base.type_ = ax.base.type_.clone();
+        def.base.level_params.push(Name::from_components(["u"]));
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def)));
+        assert!(!agrees(
+            &exported,
+            &ConstantInfo::Quot(QuotVal {
+                base: ax.base.clone(),
+                kind: QuotKind::Lift,
+            })
+        ));
+        let duplicate = [exported.clone(), exported.clone()];
+        assert!(matches!(
+            verify_private_superset(&duplicate, &duplicate[..1]),
+            Err(DeclError::DuplicateChainDeclaration { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset(&duplicate[..1], &duplicate),
+            Err(DeclError::DuplicateChainDeclaration { .. })
+        ));
+    }
+
+    #[test]
+    fn separately_encoded_server_declarations_are_checked_before_returning_a_chain() {
+        let part = |region, row: ConstantInfo| {
+            encode_module(
+                ModuleWriteInput {
+                    is_module: true,
+                    imports: &[],
+                    constants: &[row],
+                    extra_const_names: &[],
+                },
+                OleanWriteHeader {
+                    version: 2,
+                    flags: 1,
+                    lean_version: "4.32.0",
+                    githash: "0123456789abcdef0123456789abcdef01234567",
+                    base_addr: region,
+                },
+                WriteBudget::default(),
+            )
+            .unwrap()
+            .bytes
+        };
+        let name = "Demo.statement";
+        let theorem = demo_theorem(name);
+        let public = part(0x20000, demo_axiom(name));
+        let private = part(0x60000, theorem.clone());
+        let server = part(0x40000, theorem.clone());
+        assert!(
+            decode_chain_constants_from_parts(&public, &server, &private, ChainLimits::default())
+                .is_ok()
+        );
+        let ConstantInfo::Thm(mut different) = theorem else {
+            unreachable!()
+        };
+        different.value = Expr::sort(Level::one());
+        let server = part(0x40000, ConstantInfo::Thm(different));
+        assert!(matches!(
+            decode_chain_constants_from_parts(&public, &server, &private, ChainLimits::default()),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+    }
+
     /// The law is inert on the pin, and the reason is the direction of the
     /// disagreement — asserted, so "it passes" is not mistaken for "there is
     /// nothing here to see".
@@ -2267,6 +2816,177 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verify_private_superset_for_views_accepts_rebased_syntax_handles_and_rejects_mismatches() {
+        let part = |base_addr: u64, row: ConstantInfo| {
+            encode_module(
+                ModuleWriteInput {
+                    is_module: true,
+                    imports: &[],
+                    constants: &[row],
+                    extra_const_names: &[],
+                },
+                OleanWriteHeader {
+                    version: 2,
+                    flags: 1,
+                    lean_version: "4.36.0",
+                    githash: "0123456789abcdef0123456789abcdef01234567",
+                    base_addr,
+                },
+                WriteBudget::default(),
+            )
+            .unwrap()
+            .bytes
+        };
+        let pub_base = 0x20_000_u64;
+        let prv_base = 0x60_000_u64;
+        let pub_bytes = part(pub_base, demo_axiom("Demo.anchor"));
+        let prv_bytes = part(prv_base, demo_theorem("Demo.anchor"));
+        let exported_view = OleanView::parse(&pub_bytes).expect("exported view");
+        let private_view =
+            OleanView::parse_with_dependencies(&prv_bytes, &[&pub_bytes]).expect("private view");
+        let unrelated_private_view = OleanView::parse(&prv_bytes).expect("unrelated private view");
+
+        let offset = 96_u64; // valid word-aligned offset inside pub_bytes payload (>= 88, < len)
+        assert!(offset < pub_bytes.len() as u64);
+        let mdata_expr = |handle: u64, nat: u64| {
+            Expr::mdata(
+                KVMap::from_entries(vec![
+                    (
+                        Name::from_components(["_patWithRef"]),
+                        DataValue::OfSyntax(SyntaxHandle(handle)),
+                    ),
+                    (Name::from_components(["_idx"]), DataValue::OfNat(nat)),
+                ]),
+                Expr::sort(Level::zero()),
+            )
+        };
+        let defn = |handle: u64, nat: u64| {
+            ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: Name::from_components(["Demo", "match_3"]),
+                    level_params: Vec::new(),
+                    type_: mdata_expr(handle, nat),
+                },
+                value: mdata_expr(handle, nat),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![Name::from_components(["Demo", "match_3"])],
+            })
+        };
+
+        let exported_row = [defn(offset, 7)];
+        let private_rebased = [defn(pub_base + offset, 7)];
+
+        // Exact verified dependency rebase passes.
+        verify_private_superset_for_views(
+            &exported_row,
+            &private_rebased,
+            &exported_view,
+            &private_view,
+        )
+        .expect("verified dependency syntax handle rebase must agree");
+
+        // Wrong offset, unaligned offset, below-payload offset (e.g. scalar), out-of-range
+        // offset, non-syntax value difference, unrelated private view, or tampered base_addr
+        // must all be rejected.
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &exported_row,
+                &[defn(pub_base + offset + 8, 7)],
+                &exported_view,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &[defn(offset + 1, 7)],
+                &[defn(pub_base + offset + 1, 7)],
+                &exported_view,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &[defn(0, 7)],
+                &[defn(pub_base, 7)],
+                &exported_view,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &[defn(pub_bytes.len() as u64, 7)],
+                &[defn(pub_base + pub_bytes.len() as u64, 7)],
+                &exported_view,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &exported_row,
+                &[defn(pub_base + offset, 8)],
+                &exported_view,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &exported_row,
+                &private_rebased,
+                &exported_view,
+                &unrelated_private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+        let mut tampered = OleanView::parse(&pub_bytes).expect("exported view");
+        tampered.header.base_addr += 8;
+        assert!(matches!(
+            verify_private_superset_for_views(
+                &exported_row,
+                &private_rebased,
+                &tampered,
+                &private_view,
+            ),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn pinned_server_rpc_basic_chain_decodes_with_rebased_syntax_handle() {
+        let Some(lib) = reference_lib() else {
+            eprintln!(
+                "SKIP pinned_server_rpc_basic_chain_decodes_with_rebased_syntax_handle: \
+                 pinned Reference stdlib absent (set FLN_REFERENCE_LIB)"
+            );
+            return;
+        };
+        let read = |suffix: &str| {
+            std::fs::read(lib.join(format!("Lean/Server/Rpc/Basic.olean{suffix}")))
+                .unwrap_or_else(|error| panic!("read Lean/Server/Rpc/Basic{suffix}: {error}"))
+        };
+        let exported = read("");
+        let server = read(".server");
+        let private = read(".private");
+        let chain =
+            decode_chain_constants_from_parts(&exported, &server, &private, ChainLimits::default())
+                .expect("Lean.Server.Rpc.Basic chain decodes across rebased OfSyntax handles");
+        assert!(
+            chain.index.contains_key(&Name::from_components([
+                "Lean",
+                "Server",
+                "instRpcEncodableProd",
+                "match_3",
+            ])),
+            "Lean.Server.instRpcEncodableProd.match_3 must be present in decoded chain"
+        );
+    }
+
     /// `Array.zipWithMAux._unary` is an AXIOM in the exported part and a
     /// DEFINITION in the chain, and both readings are correct.
     ///
@@ -2292,7 +3012,7 @@ mod tests {
         let exported = read("");
         let server = read(".server");
         let private = read(".private");
-        const WITNESS: &str = "Array.zipWithMAux._unary";
+        const WITNESS: &str = "Array.takeWhile";
 
         // The exported part, read on its own, really does hold an axiom.
         let exported_view = OleanView::parse(&exported).expect("exported parses");
@@ -4355,6 +5075,101 @@ mod tests {
         );
     }
 
+    /// A `Name.num` component wider than `u64` decodes to `Unsupported`, the
+    /// construct named, and never to a shape refusal: Lean allows the name and
+    /// FrankenLean's `Name` cannot carry it yet. Nothing in the pinned stdlib has one
+    /// (the mpz census above), so the plant points a real `Name.num` slot at the
+    /// two-limb `mpz` the same module already holds for a literal.
+    #[test]
+    fn a_name_num_component_wider_than_u64_is_unsupported_not_malformed() {
+        let wide = NatLit::from_limbs_le(vec![5, 1]);
+        let mut bytes = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[],
+                constants: &[ConstantInfo::Defn(DefinitionVal {
+                    base: ConstantVal {
+                        name: Name::num(Name::from_components(["Demo"]), 7),
+                        level_params: Vec::new(),
+                        type_: Expr::sort(Level::zero()),
+                    },
+                    value: Expr::lit(Literal::Nat(wide)),
+                    hints: ReducibilityHints::Regular(5),
+                    safety: DefinitionSafety::Safe,
+                    all: Vec::new(),
+                })],
+                extra_const_names: &[],
+            },
+            OleanWriteHeader {
+                version: 2,
+                flags: 1,
+                lean_version: "4.32.0",
+                githash: "0123456789abcdef0123456789abcdef01234567",
+                base_addr: 0x20_000,
+            },
+            WriteBudget::default(),
+        )
+        .expect("module encodes")
+        .bytes;
+        let view = OleanView::parse(&bytes).expect("header");
+        DeclDecoder::new(&view, WalkBudget::default())
+            .decode_module_constants()
+            .expect("the unmodified fixture decodes");
+
+        let arrays = view.module_arrays().expect("constant array");
+        let info_off = view
+            .deref(
+                view.read_u64(arrays.constants.0 + 24)
+                    .expect("ConstantInfo"),
+            )
+            .expect("ConstantInfo object");
+        let val_off = view
+            .deref(view.read_u64(info_off + 8).expect("DefinitionVal pointer"))
+            .expect("DefinitionVal object");
+        let cv_off = view
+            .deref(view.read_u64(val_off + 8).expect("ConstantVal pointer"))
+            .expect("ConstantVal object");
+        let name_off = view
+            .deref(view.read_u64(cv_off + 8).expect("name pointer"))
+            .expect("Name object");
+        assert_eq!(
+            view.obj_header(name_off).expect("name header").0,
+            2,
+            "Name.num"
+        );
+        let slot = name_off as usize + 16;
+        assert_eq!(
+            view.read_u64(name_off + 16).expect("component"),
+            (7 << 1) | 1,
+            "a boxed scalar component"
+        );
+        // The value is `Expr.lit (Literal.natVal wide)`: two hops to the mpz pointer.
+        let lit_off = view
+            .deref(view.read_u64(val_off + 16).expect("value pointer"))
+            .expect("Expr.lit object");
+        let literal_off = view
+            .deref(view.read_u64(lit_off + 8).expect("literal pointer"))
+            .expect("Literal object");
+        let mpz = view.read_u64(literal_off + 8).expect("mpz pointer");
+        assert_eq!(mpz & 1, 0, "a two-limb natural is a heap mpz");
+        bytes[slot..slot + 8].copy_from_slice(&mpz.to_le_bytes());
+
+        let view = OleanView::parse(&bytes).expect("planted region");
+        let error = DeclDecoder::new(&view, WalkBudget::default())
+            .decode_module_constants()
+            .expect_err("a component wider than u64 cannot become a Name");
+        assert!(
+            matches!(
+                error,
+                DeclError::Unsupported {
+                    what: "Name.num mpz",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
     /// A scalar `ReducibilityHints` outside `{0, 1}` is refused rather than
     /// read as opaque or abbrev.
     ///
@@ -4433,6 +5248,53 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// A `DefinitionVal` payload whose constructor tag is not 0 is refused (bead
+    /// `fln-fur.1`). The payload is a one-constructor structure; its tag used to be
+    /// read and dropped, so every tag decoded as the same definition. A single-bit
+    /// flip of a lake-built `.olean` hit exactly this byte and was admitted.
+    ///
+    /// Nothing shadows it: only the tag byte changes, so the arity, size and padding
+    /// rules all see the original object.
+    #[test]
+    fn a_constant_payload_with_a_nonzero_constructor_tag_is_refused() {
+        let bytes = definition_module();
+        let view = OleanView::parse(&bytes).expect("header");
+        DeclDecoder::new(&view, WalkBudget::default())
+            .decode_module_constants()
+            .expect("the unmodified definition fixture decodes");
+        let arrays = view.module_arrays().expect("constant array");
+        let info_off = view
+            .deref(
+                view.read_u64(arrays.constants.0 + 24)
+                    .expect("ConstantInfo"),
+            )
+            .expect("ConstantInfo object");
+        let val_off = view
+            .deref(view.read_u64(info_off + 8).expect("DefinitionVal pointer"))
+            .expect("DefinitionVal object");
+        assert_eq!(view.obj_header(val_off).expect("header"), (0, 4, 48));
+
+        for tag in [1u8, 7] {
+            let mut planted = bytes.clone();
+            planted[val_off as usize + 7] = tag;
+            let view = OleanView::parse(&planted).expect("planted region");
+            assert_eq!(view.obj_header(val_off).expect("header"), (tag, 4, 48));
+            let error = DeclDecoder::new(&view, WalkBudget::default())
+                .decode_module_constants()
+                .expect_err("a payload tag other than 0 must be refused");
+            assert!(
+                matches!(
+                    error,
+                    DeclError::Shape {
+                        what: "ConstantInfo payload is a structure, so its constructor tag is 0",
+                        ..
+                    }
+                ),
+                "tag {tag}: {error:?}"
+            );
+        }
     }
 
     /// A `safety` byte outside `0..=2` is refused rather than read as one of

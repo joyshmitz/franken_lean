@@ -59,8 +59,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Weak};
 
-const REFERENCE_TAG: &str = "v4.32.0";
-const REFERENCE_COMMIT: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+const REFERENCE_TAG: &str = "v4.36.0";
+const REFERENCE_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 const SUITE_LOCK: &str = include_str!("../../../SUITE.lock");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ const CASES: &[ReferenceCase] = &[
 ];
 
 const DOC_COMMAND_SOURCE: &str = "/-- frozen doc -/ def x := 1";
-const DOC_COMMAND_REFERENCE_TREE: &str = r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" "frozen doc -/")] [] [] [] [] [] []) (Command.definition "def" (Command.declId `x._@._stdin.3158774818._hygCtx._hyg.8 []) (Command.optDeclSig [] []) (Command.declValSimple ":=" (num "1") (Termination.suffix [] []) []) []))"#;
+const DOC_COMMAND_REFERENCE_TREE: &str = r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "frozen doc" "-/"))] [] [] [] [] [] []) (Command.definition "def" (Command.declId `x._@._stdin.3158774818._hygCtx._hyg.8 []) (Command.optDeclSig [] []) (Command.declValSimple ":=" (num "1") (Termination.suffix [] []) []) []))"#;
 
 struct IndexedProduction {
     token_index: usize,
@@ -884,7 +884,7 @@ fn null_node(args: Vec<Syntax>) -> Syntax {
 fn hygiene_ident() -> Syntax {
     Syntax::Ident {
         info: SourceInfo::None,
-        raw_val: ByteSpan::empty_at(BytePos(0)),
+        raw_val: ByteSpan::empty_at(BytePos(0)).into(),
         val: Name::anonymous(),
         preresolved: Vec::new(),
     }
@@ -971,8 +971,8 @@ fn parse_doc_definition(source: &str) -> Result<Syntax, String> {
         })
         .collect::<Vec<_>>()
         .join("|");
-    let expected =
-        "symbol:/--|ident:frozen|ident:doc|symbol:-/|symbol:def|ident:x|symbol::=|literal:Nat";
+    // The whole doc comment is one token, as `commentBody` reads it raw at the pin.
+    let expected = "symbol:/--|symbol:def|ident:x|symbol::=|literal:Nat";
     if signature != expected {
         return Err(format!(
             "doc command token sequence diverged: expected {expected:?}, got {signature:?}"
@@ -985,14 +985,33 @@ fn parse_doc_definition(source: &str) -> Result<Syntax, String> {
             .leaf(index)
             .map_err(|error| format!("doc command leaf {index} missing: {error:?}"))
     };
+    // The body atom starts after the opener's trailing whitespace, where `commentBody` starts.
+    let body_start = fln_syntax::trivia::scan_trivia(
+        &text,
+        fln_syntax::source::BytePos(tokens[0].extent.start().0 + 3),
+    )
+    .map_err(|error| format!("doc comment opener trivia refused: {error:?}"))?;
     let body = text
         .as_str()
-        .get(tokens[1].extent.start().0..tokens[3].extent.end().0)
+        .get(body_start.0..tokens[0].extent.end().0)
         .ok_or_else(|| "doc comment body span was not a UTF-8 boundary".to_string())?;
 
+    let body_text = body
+        .strip_suffix("-/")
+        .ok_or_else(|| "doc comment body did not end with -/".to_string())?
+        .trim_end_matches([' ', '\n']);
     let doc_comment = Syntax::node(
         parser_kind(&["Command", "docComment"]),
-        vec![leaf(0)?, Syntax::atom(SourceInfo::None, body)],
+        vec![
+            leaf(0)?,
+            Syntax::node(
+                parser_kind(&["Command", "commentBody"]),
+                vec![
+                    Syntax::atom(SourceInfo::None, body_text),
+                    Syntax::atom(SourceInfo::None, "-/"),
+                ],
+            ),
+        ],
     );
     let modifiers = Syntax::node(
         parser_kind(&["Command", "declModifiers"]),
@@ -1008,25 +1027,25 @@ fn parse_doc_definition(source: &str) -> Result<Syntax, String> {
     );
     let decl_id = Syntax::node(
         parser_kind(&["Command", "declId"]),
-        vec![leaf(5)?, null_node(Vec::new())],
+        vec![leaf(2)?, null_node(Vec::new())],
     );
     let opt_decl_sig = Syntax::node(
         parser_kind(&["Command", "optDeclSig"]),
         vec![null_node(Vec::new()), null_node(Vec::new())],
     );
-    let numeral = Syntax::node(name("num"), vec![leaf(7)?]);
+    let numeral = Syntax::node(name("num"), vec![leaf(4)?]);
     let termination = Syntax::node(
         parser_kind(&["Termination", "suffix"]),
         vec![null_node(Vec::new()), null_node(Vec::new())],
     );
     let decl_value = Syntax::node(
         parser_kind(&["Command", "declValSimple"]),
-        vec![leaf(6)?, numeral, termination, null_node(Vec::new())],
+        vec![leaf(3)?, numeral, termination, null_node(Vec::new())],
     );
     let definition = Syntax::node(
         parser_kind(&["Command", "definition"]),
         vec![
-            leaf(4)?,
+            leaf(1)?,
             decl_id,
             opt_decl_sig,
             decl_value,
@@ -1162,6 +1181,7 @@ fn render_reference_shape(syntax: &Syntax) -> Result<String, String> {
                 "Lean.Parser.Command.declaration",
                 "Lean.Parser.Command.declModifiers",
                 "Lean.Parser.Command.docComment",
+                "Lean.Parser.Command.commentBody",
                 "Lean.Parser.Command.definition",
                 "Lean.Parser.Command.declId",
                 "Lean.Parser.Command.optDeclSig",
@@ -1298,7 +1318,7 @@ fn doc_comment_command_matches_the_frozen_reference_tree() {
 #[test]
 fn frozen_rows_are_unique_and_bound_to_the_suite_pin() {
     let expected_pin =
-        "reference leanprover/lean4 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+        "reference leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
     assert!(
         SUITE_LOCK.contains(expected_pin),
         "the frozen parse trees belong to {REFERENCE_TAG} at {REFERENCE_COMMIT}; a pin move \
@@ -1386,9 +1406,45 @@ fn hygiene_normalization_is_narrow_and_preserves_structure() {
     );
 }
 
+fn pinned_reference_tag() -> &'static str {
+    include_str!("../../../SUITE.lock")
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("reference ") {
+                return None;
+            }
+            trimmed
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("tag="))
+        })
+        .expect("SUITE.lock carries a reference tag")
+}
+
 fn pinned_reference_binary() -> Result<PathBuf, &'static str> {
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let binary = Path::new(&home).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin/lean");
+    if let Some(binary) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && binary.is_file()
+    {
+        return Ok(binary);
+    }
+    if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && let Some(binary) = lib
+            .parent()
+            .and_then(Path::parent)
+            .map(|r| r.join("bin/lean"))
+        && binary.is_file()
+    {
+        return Ok(binary);
+    }
+    let tag = pinned_reference_tag();
+    let elan_root = std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))
+        .ok_or("HOME and ELAN_HOME are not set")?;
+    let binary = elan_root
+        .join("toolchains")
+        .join(format!("leanprover--lean4---{tag}"))
+        .join("bin/lean");
     binary
         .is_file()
         .then_some(binary)
@@ -1400,6 +1456,10 @@ fn installed_reference_identity_matches_the_frozen_provenance_or_skips_typed() {
     let binary = match pinned_reference_binary() {
         Ok(binary) => binary,
         Err(reason) => {
+            assert!(
+                std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+                "FLN_REQUIRE_REFERENCE is set but reference_parse_tree pin probe failed: {reason}"
+            );
             println!("SKIP reference_parse_tree: {reason}; frozen fixtures still run");
             return;
         }

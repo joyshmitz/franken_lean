@@ -90,9 +90,15 @@ use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_m
 /// recursor application vs projections vs constructor eta — without dumping
 /// full proof terms. Fuel-bounded recursion, safe on real Reference terms.
 fn shape(e: &Expr, fuel: usize) -> String {
-    if fuel == 0 {
+    let mut nodes = 256_usize;
+    shape_bounded(e, fuel, &mut nodes)
+}
+
+fn shape_bounded(e: &Expr, fuel: usize, nodes: &mut usize) -> String {
+    if fuel == 0 || *nodes == 0 {
         return "…".to_string();
     }
+    *nodes -= 1;
     match e.node() {
         ExprNode::BVar { idx } => format!("#{idx}"),
         ExprNode::FVar { .. } => "fvar".to_string(),
@@ -108,10 +114,14 @@ fn shape(e: &Expr, fuel: usize) -> String {
                 head = next;
             }
             args.reverse();
-            let mut out = format!("({}", shape(&head, fuel - 1));
+            let mut out = format!("({}", shape_bounded(&head, fuel - 1, nodes));
             for arg in &args {
+                if *nodes == 0 {
+                    out.push_str(" …");
+                    break;
+                }
                 out.push(' ');
-                out.push_str(&shape(arg, fuel - 1));
+                out.push_str(&shape_bounded(arg, fuel - 1, nodes));
             }
             out.push(')');
             out
@@ -120,18 +130,20 @@ fn shape(e: &Expr, fuel: usize) -> String {
             binder_type, body, ..
         } => format!(
             "(fun (_ : {}) => {})",
-            shape(binder_type, fuel - 1),
-            shape(body, fuel - 1)
+            shape_bounded(binder_type, fuel - 1, nodes),
+            shape_bounded(body, fuel - 1, nodes)
         ),
         ExprNode::ForallE {
             binder_type, body, ..
         } => format!(
             "(forall (_ : {}), {})",
-            shape(binder_type, fuel - 1),
-            shape(body, fuel - 1)
+            shape_bounded(binder_type, fuel - 1, nodes),
+            shape_bounded(body, fuel - 1, nodes)
         ),
-        ExprNode::LetE { body, .. } => format!("(let _ := ..; {})", shape(body, fuel - 1)),
-        ExprNode::MData { expr, .. } => shape(expr, fuel),
+        ExprNode::LetE { body, .. } => {
+            format!("(let _ := ..; {})", shape_bounded(body, fuel - 1, nodes))
+        }
+        ExprNode::MData { expr, .. } => shape_bounded(expr, fuel, nodes),
         ExprNode::Proj {
             struct_name,
             idx,
@@ -140,24 +152,29 @@ fn shape(e: &Expr, fuel: usize) -> String {
             "({}.{} {})",
             struct_name.to_display_string(),
             idx,
-            shape(expr, fuel - 1)
+            shape_bounded(expr, fuel - 1, nodes)
         ),
         ExprNode::Lit { .. } => "lit".to_string(),
     }
 }
 
-/// Collect every `Const` name reachable in a term. Iterative: real Reference
-/// proofs are deep enough to overflow a recursive walk.
+/// Collect every `Const` name reachable in a term. Iterative and DAG-memoized:
+/// real Reference proofs are deep enough to overflow a recursive walk and share
+/// subterms exponentially (`colimitLimitToLimitColimit_surjective`).
 fn const_refs(expr: &Expr, out: &mut HashSet<Name>) {
-    let mut stack = vec![expr.clone()];
+    let mut stack = vec![expr];
+    let mut seen = HashSet::<*const ExprNode>::new();
     while let Some(e) = stack.pop() {
+        if !seen.insert(std::ptr::from_ref(e.node())) {
+            continue;
+        }
         match e.node() {
             ExprNode::Const { name, .. } => {
                 out.insert(name.clone());
             }
             ExprNode::App { f, a } => {
-                stack.push(f.clone());
-                stack.push(a.clone());
+                stack.push(f);
+                stack.push(a);
             }
             ExprNode::Lam {
                 binder_type, body, ..
@@ -165,21 +182,35 @@ fn const_refs(expr: &Expr, out: &mut HashSet<Name>) {
             | ExprNode::ForallE {
                 binder_type, body, ..
             } => {
-                stack.push(binder_type.clone());
-                stack.push(body.clone());
+                stack.push(binder_type);
+                stack.push(body);
             }
             ExprNode::LetE {
                 type_, value, body, ..
             } => {
-                stack.push(type_.clone());
-                stack.push(value.clone());
-                stack.push(body.clone());
+                stack.push(type_);
+                stack.push(value);
+                stack.push(body);
             }
-            ExprNode::MData { expr, .. } => stack.push(expr.clone()),
-            ExprNode::Proj { expr, .. } => stack.push(expr.clone()),
+            ExprNode::MData { expr, .. } => stack.push(expr),
+            ExprNode::Proj { expr, .. } => stack.push(expr),
             _ => {}
         }
     }
+}
+
+#[test]
+fn const_refs_visits_shared_dag_nodes_once() {
+    let leaf = Expr::const_(Name::from_components(["DagLeaf"]), vec![]);
+    let mut dag = leaf;
+    for _ in 0..64 {
+        dag = Expr::app(dag.clone(), dag);
+    }
+    let mut names = HashSet::new();
+    const_refs(&dag, &mut names);
+    assert_eq!(names.len(), 1);
+    assert!(names.contains(&Name::from_components(["DagLeaf"])));
+    assert!(shape(&dag, 12).len() < 8192);
 }
 
 /// The constants a declaration depends on: every `Const` in its type and
@@ -484,14 +515,19 @@ fn reduction_gap_family(name: &Name) -> &'static str {
 }
 
 /// The kernel `Declaration` for a singleton-unit constant. Definitions of
-/// EVERY safety level check (bead franken_lean-ap6: unsafe definitions take
-/// the pin's two-phase path, partial definitions the safe path). Inductive and
-/// quotient members are assembled into their block envelopes by
-/// `prepare_replay_from`; every remaining singleton kind has a kernel envelope.
+/// EVERY safety level check (bead franken_lean-ap6): an unsafe definition
+/// takes the pin's two-phase `add_definition` path, and a partial one arrives
+/// as the one-member `mutualDefnDecl` Lean adds it as (fln-tio5) — the pin
+/// refuses a self-recursive partial `defnDecl`. Inductive and quotient members
+/// are assembled into their block envelopes by `prepare_replay_from`; every
+/// remaining singleton kind has a kernel envelope.
 fn as_declaration(info: &ConstantInfo) -> Option<Declaration> {
     match info {
         ConstantInfo::Axiom(v) => Some(Declaration::Axiom(v.clone())),
         ConstantInfo::Thm(v) => Some(Declaration::Thm(v.clone())),
+        ConstantInfo::Defn(v) if v.safety == DefinitionSafety::Partial => {
+            Some(Declaration::Mutual(vec![v.clone()]))
+        }
         ConstantInfo::Defn(v) => Some(Declaration::Defn(v.clone())),
         ConstantInfo::Opaque(v) => Some(Declaration::Opaque(v.clone())),
         _ => None,
@@ -519,17 +555,51 @@ fn singleton_opaque_reaches_the_existing_kernel_admission_envelope() {
     );
 }
 
-/// Locate the pinned Reference stdlib. Override with FLN_REFERENCE_LIB; the
-/// elan-installed pin is the default. Absent toolchain = typed skip (the
-/// checked-in C3 fixtures cover decode; this rig needs the full Prelude).
+/// Locate the pinned Reference stdlib. Override with `FLN_REFERENCE_LIB` or
+/// `FLN_REFERENCE_LEAN`; the elan-installed SUITE.lock pin is the default.
+/// Under `FLN_REQUIRE_REFERENCE`, absence fails closed; otherwise callers
+/// record a typed skip.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB") {
         let p = PathBuf::from(dir);
-        return p.is_dir().then_some(p);
+        if p.is_dir() {
+            return Some(p);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    p.is_dir().then_some(p)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let p = PathBuf::from(bin);
+        if let Some(root) = p.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let p = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,7 +1229,7 @@ impl EmitCtx {
              \"determinism_invariant\":\"FL-INV-01\",\"gate_id\":\"G1\",\
              \"gate_relation\":\"partial-component-evidence\",\
              \"parity_ledger_row\":\"not_applicable_kernel_admission_replay\",\
-             \"data_grade\":\"verified\",\"epoch\":\"lean-v4.32.0\",\"mode\":\"sound\",\
+             \"data_grade\":\"verified\",\"epoch\":\"lean-v4.36.0\",\"mode\":\"sound\",\
              \"profile\":\"e2e\",\"platform\":{},\"seed\":\"module-order-kahn-v1\",\
              \"cache_state\":{},\"canonical_input_root\":{},\"scenario\":{},\
              \"cwd\":{},\"argv\":[{}],\"stdout_artifact\":{},\"stderr_artifact\":{}",
@@ -1365,6 +1435,455 @@ fn decode_prelude() -> Option<(Vec<u8>, Vec<ConstantInfo>)> {
 const PINNED_PRESENT_OLEAN_FLOOR: u64 = 2_433;
 const PINNED_DECODED_DECL_FLOOR: u64 = 215_136;
 const PINNED_ORACLE_APPLICABLE_FLOOR: u64 = 211_524;
+/// The rows of the pinned present-olean corpus that the inventory counts
+/// oracle-applicable but the differential cannot compare, as
+/// `(module, declaration, reason)`. Every one is an auto-generated theorem
+/// (`eq_N`, `eq_def`, `congr_simp`, `induct_unfolding`) that a second module
+/// declares again; the Reference's replay keeps it once, so the repeat gets no
+/// verdict (`reference_replay_duplicate_theorem`, the typing that closed
+/// `franken_lean-sxsk`). Measured at `c43130c9`: 211,462 compared + these 62 =
+/// the inventory's 211,524 (bead `fln-hvrk`, comment 3229).
+///
+/// The differential checks this set EXACTLY and checks that conservation (see
+/// [`check_context_skip_census`]), so its compared floor is not a lowered
+/// number: a new non-comparable row, a row that stops being one, and a row
+/// silently dropped from comparison each fail.
+const PINNED_REPLAY_DUPLICATE_THEOREM_ROWS: &[(&str, &str, &str)] = &[
+    (
+        "Init.Data.Array.Int",
+        "List.max.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Array.Int",
+        "List.min.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Array.Nat",
+        "List.max.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Array.Nat",
+        "List.min.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Array.OfFn",
+        "_private.Init.Data.Array.Basic.0.Array.ofFn.go.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Iterators.Lemmas.Combinators.FlatMap",
+        "Std.Iter.step.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Erase",
+        "List.eraseIdx.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Erase",
+        "List.eraseIdx.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Erase",
+        "List.eraseIdx.eq_3",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Erase",
+        "List.eraseIdx.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Erase",
+        "Option.guard.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.take.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.take.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.take.eq_3",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.take.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.takeWhile.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.takeWhile.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Impl",
+        "List.takeWhile.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Nat.InsertIdx",
+        "List.insertIdx.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Nat.Modify",
+        "List.modify.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Perm",
+        "List.insertIdx.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Sort.Lemmas",
+        "List.zipIdx.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Sort.Lemmas",
+        "List.zipIdx.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.Sort.Lemmas",
+        "List.zipIdx.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.TakeDrop",
+        "List.drop.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.TakeDrop",
+        "List.drop.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.TakeDrop",
+        "List.drop.eq_3",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.TakeDrop",
+        "List.drop.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.ToArray",
+        "List.find?.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.ToArray",
+        "List.find?.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.List.ToArray",
+        "List.find?.eq_def",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Nat.Sqrt.Basic",
+        "dite.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Option.Attach",
+        "Option.toList.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Option.Attach",
+        "Option.toList.eq_2",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.Range.Polymorphic.UInt",
+        "BitVec.ofNatLT.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Basic",
+        "False.elim.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Char",
+        "String.Slice.Pos.revSkipWhile._unary.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Char",
+        "String.Slice.Pos.revSkipWhile.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Char",
+        "String.Slice.Pos.skipWhile._unary.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Char",
+        "String.Slice.Pos.skipWhile.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Split.Char",
+        "String.Slice.Pattern.Model.split._unary.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.Split.Char",
+        "String.Slice.Pattern.Model.split.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.String.ForwardPattern",
+        "String.Slice.Pos.revSkipWhile._unary.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.String.ForwardPattern",
+        "String.Slice.Pos.revSkipWhile.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.String.ForwardPattern",
+        "String.Slice.Pos.skipWhile._unary.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Lemmas.Pattern.String.ForwardPattern",
+        "String.Slice.Pos.skipWhile.induct_unfolding",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Modify",
+        "String.Pos.byte.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Search",
+        "String.pos.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Data.String.Substring",
+        "String.pos.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.GetElem",
+        "dite.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Internal.Order.Lemmas",
+        "Array.anyM.loop.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Internal.Order.Lemmas",
+        "Array.foldlM.loop.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Init.Internal.Order.Lemmas",
+        "_private.Init.Data.Array.Basic.0.Array.findSomeRevM?.find.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Lake.Util.Version",
+        "String.Slice.mk.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Lean.Compiler.NameMangling",
+        "Eq.ndrec_symm.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Lean.Elab.Tactic.Omega.MinNatAbs",
+        "Ne.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.DTreeMap.Internal.Balancing",
+        "False.elim.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.DTreeMap.Internal.Operations",
+        "cast.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.DTreeMap.Internal.Zipper",
+        "Std.IterM.step.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.Internal.List.Associative",
+        "cast.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.Iterators.Lemmas.Combinators.Monadic.TakeWhile",
+        "Std.IterM.step.eq_1",
+        "reference_replay_duplicate_theorem",
+    ),
+    (
+        "Std.Data.Iterators.Lemmas.Equivalence.StepCongr",
+        "Quot.lift.congr_simp",
+        "reference_replay_duplicate_theorem",
+    ),
+];
+
+/// The rows a lane could not compare although its inventory counts them
+/// oracle-applicable, against the lane's declared set: the two sets must be
+/// equal, and `compared` plus the declared rows must equal `applicable`. A row
+/// dropped from comparison for any other reason breaks the second law, so it
+/// cannot hide behind the first. The error names every row on either side.
+fn check_context_skip_census(
+    expected: &[(&str, &str, &str)],
+    observed: &[(String, String, &'static str)],
+    compared: u64,
+    applicable: u64,
+) -> Result<(), String> {
+    let expected = expected
+        .iter()
+        .map(|(module, declaration, reason)| {
+            (
+                (*module).to_string(),
+                (*declaration).to_string(),
+                (*reason).to_string(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    let observed_set = observed
+        .iter()
+        .map(|(module, declaration, reason)| {
+            (module.clone(), declaration.clone(), (*reason).to_string())
+        })
+        .collect::<BTreeSet<_>>();
+    let mut findings = Vec::new();
+    if observed_set.len() != observed.len() {
+        findings.push(format!(
+            "{} observed rows are repeats of another observed row",
+            observed.len() - observed_set.len()
+        ));
+    }
+    let unexpected = observed_set.difference(&expected).collect::<Vec<_>>();
+    if !unexpected.is_empty() {
+        findings.push(format!(
+            "{} rows the run could not compare are not declared: {unexpected:?}",
+            unexpected.len()
+        ));
+    }
+    let missing = expected.difference(&observed_set).collect::<Vec<_>>();
+    if !missing.is_empty() {
+        findings.push(format!(
+            "{} declared rows were not among those the run could not compare: {missing:?}",
+            missing.len()
+        ));
+    }
+    let declared = expected.len() as u64;
+    if compared.checked_add(declared) != Some(applicable) {
+        findings.push(format!(
+            "compared {compared} + declared non-comparable {declared} != applicable \
+             {applicable}: rows left comparison for an undeclared reason"
+        ));
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(findings.join("; "))
+    }
+}
+
+#[test]
+fn the_context_skip_census_accepts_exactly_its_declared_rows() {
+    let declared: &[(&str, &str, &str)] = &[
+        ("M", "a.eq_1", "reference_replay_duplicate_theorem"),
+        ("N", "b.congr_simp", "reference_replay_duplicate_theorem"),
+    ];
+    let observed = |rows: &[(&str, &str)]| {
+        rows.iter()
+            .map(|(module, declaration)| {
+                (
+                    (*module).to_string(),
+                    (*declaration).to_string(),
+                    "reference_replay_duplicate_theorem",
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let both = observed(&[("M", "a.eq_1"), ("N", "b.congr_simp")]);
+    assert_eq!(check_context_skip_census(declared, &both, 98, 100), Ok(()));
+    // A row dropped from comparison for an undeclared reason.
+    let finding = check_context_skip_census(declared, &both, 97, 100)
+        .expect_err("a compared row lost elsewhere must fail");
+    assert!(
+        finding.contains("97 + declared non-comparable 2 != applicable 100"),
+        "{finding}"
+    );
+    // A new non-comparable row the lane has not declared.
+    let extra = observed(&[("M", "a.eq_1"), ("N", "b.congr_simp"), ("O", "c.eq_def")]);
+    let finding = check_context_skip_census(declared, &extra, 97, 100)
+        .expect_err("an undeclared non-comparable row must fail");
+    assert!(
+        finding.contains("c.eq_def") && finding.contains("not declared"),
+        "{finding}"
+    );
+    // A declared row the run compared after all (the set shrank).
+    let fewer = observed(&[("M", "a.eq_1")]);
+    let finding = check_context_skip_census(declared, &fewer, 99, 100)
+        .expect_err("a declared row that stopped being non-comparable must fail");
+    assert!(
+        finding.contains("b.congr_simp") && finding.contains("were not among"),
+        "{finding}"
+    );
+    // The same name in another module is another row.
+    let moved = observed(&[("M", "a.eq_1"), ("O", "b.congr_simp")]);
+    assert!(check_context_skip_census(declared, &moved, 98, 100).is_err());
+}
+
+/// The declared rows are the measured ones: 62, all typed as replay
+/// duplicates, none listed twice, and their count closes the gap between the
+/// inventory's applicable floor and the differential's compared floor.
+#[test]
+fn the_declared_replay_duplicate_rows_are_well_formed() {
+    let rows = PINNED_REPLAY_DUPLICATE_THEOREM_ROWS;
+    assert_eq!(rows.len(), 62, "the measured set at c43130c9 has 62 rows");
+    assert!(
+        rows.iter()
+            .all(|(_, _, reason)| *reason == "reference_replay_duplicate_theorem")
+    );
+    let distinct = rows.iter().collect::<BTreeSet<_>>();
+    assert_eq!(distinct.len(), rows.len(), "a row is declared twice");
+}
 /// Anti-vacuity floor for the retained v1 matrix observation. That observation
 /// predates module-part decoding and therefore measured the 158,608 declarations
 /// visible in public `.olean` regions. It remains historical bounded-model evidence,
@@ -1759,6 +2278,16 @@ fn corpus_module_parts_hash(name: &str, parts: &[(&str, &[u8])]) -> String {
 /// bodies. Reading only the public file silently postulated exported
 /// definitions as axioms and omitted the equation compiler's private family.
 fn decode_corpus_module(path: &Path, name: &str) -> Result<DecodedCorpusModule, String> {
+    decode_corpus_module_with(path, name, |_| Ok(())).map(|(decoded, ())| decoded)
+}
+
+/// Share the exact bounded byte buffers with an independent reader when a
+/// differential requires two interpretations of the same artifact.
+fn decode_corpus_module_with<T>(
+    path: &Path,
+    name: &str,
+    read: impl FnOnce(&[&[u8]]) -> Result<T, String>,
+) -> Result<(DecodedCorpusModule, T), String> {
     let public = read_corpus_module_part(path)?;
     let public_view =
         OleanView::parse(&public).map_err(|error| format!("parse {}: {error}", path.display()))?;
@@ -1776,11 +2305,14 @@ fn decode_corpus_module(path: &Path, name: &str) -> Result<DecodedCorpusModule, 
             .decode_module_constants()
             .map_err(|error| format!("decode {}: {error}", path.display()))?;
         let olean_hash = corpus_module_parts_hash(name, &[("exported", &public)]);
-        return Ok(DecodedCorpusModule {
-            infos,
-            imports,
-            olean_hash,
-        });
+        return Ok((
+            DecodedCorpusModule {
+                infos,
+                imports,
+                olean_hash,
+            },
+            read(&[&public])?,
+        ));
     }
 
     let server_path = path.with_extension("olean.server");
@@ -1816,11 +2348,14 @@ fn decode_corpus_module(path: &Path, name: &str) -> Result<DecodedCorpusModule, 
             ("private", &private),
         ],
     );
-    Ok(DecodedCorpusModule {
-        infos,
-        imports,
-        olean_hash,
-    })
+    Ok((
+        DecodedCorpusModule {
+            infos,
+            imports,
+            olean_hash,
+        },
+        read(&[&public, &server, &private])?,
+    ))
 }
 
 fn corpus_module_from_decode(
@@ -3715,7 +4250,7 @@ fn score_accepted_reference_module(
     shadowed: &HashSet<usize>,
     prep: &PreparedReplay,
     run: &MatrixRun,
-) -> CorpusCounts {
+) -> (CorpusCounts, Vec<(String, String, &'static str)>) {
     assert_eq!(
         prep.items.len(),
         run.outcomes.len(),
@@ -3857,6 +4392,10 @@ fn score_accepted_reference_module(
             oracle_omitted.iter().take(5).collect::<Vec<_>>()
         );
     }
+    let oracle_context_skips = oracle_omitted
+        .iter()
+        .map(|(declaration, reason)| (module.name.clone(), declaration.clone(), *reason))
+        .collect();
     if !subject_omitted.is_empty() {
         counts.unscorable += subject_omitted.len() as u64;
         counts.subject_no_answer += subject_omitted.len() as u64;
@@ -3878,7 +4417,7 @@ fn score_accepted_reference_module(
         );
     }
     counts.assert_conservation(&module.name);
-    counts
+    (counts, oracle_context_skips)
 }
 
 #[test]
@@ -4129,6 +4668,12 @@ fn reference_import_adapter_preserves_one_name_authority_and_rejects_conflicts()
 #[test]
 fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
     let Some(reference_lib) = reference_lib() else {
+        eprintln!(
+            "SKIP module_system_private_part_restores_bodies_and_private_auxiliaries: \
+             pinned Reference stdlib ({}) absent (set FLN_REFERENCE_LIB or install leanprover/lean4:{})",
+            fln_olean::format::PIN_TAG,
+            fln_olean::format::PIN_TAG
+        );
         return;
     };
     let module = reference_lib.join("Init/Data/List/ToArrayImpl.olean");
@@ -4166,6 +4711,9 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
             limit
         }) if bytes == total_bytes && limit == total_bytes - 1
     ));
+    // Byte 40 is the first `githash` byte. Since the header pin (26a58548, bead
+    // fln-fur.1) the server part is refused there, before the identity comparison
+    // that used to answer CompanionHeaderMismatch: by its own name, naming the field.
     let mut wrong_server = server.clone();
     wrong_server[40] ^= 1;
     assert!(matches!(
@@ -4175,9 +4723,10 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
             &private,
             fln::OleanDecodeLimits::new(total_bytes),
         ),
-        Err(fln::OleanDecodeError::CompanionHeaderMismatch {
-            part: fln::OleanCompanionPart::Server,
-        })
+        Err(fln::OleanDecodeError::HeaderNotPinned {
+            part: Some(fln::OleanCompanionPart::Server),
+            mismatch,
+        }) if mismatch.field == "githash"
     ));
     assert!(
         private_infos.len() > public_infos.len(),
@@ -4223,36 +4772,38 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
         directory.into_os_string(),
     ]);
     assert_eq!(directory_cli.exit_code, 1, "{}", directory_cli.stderr);
-    // THE DIRECTORY CASE NOW STOPS EARLIER THAN IT USED TO, and the expectation
-    // follows the product rather than the product following the expectation.
-    // `check-olean` gained a set-wide declaration scan (`fln/src/lib.rs`,
-    // `ConflictingModuleDeclaration`) that runs BEFORE closed-set import
-    // planning. Two modules in this directory decode to different declarations
-    // sharing a name, so the run is refused there and never reaches the
-    // unresolved-imports refusal this line used to observe. Both classes exit 1,
-    // which is why the exit-code assertion above kept passing while this one
-    // failed.
-    //
-    // THE DETAIL IS ASSERTED, NOT ONLY THE CLASS, and that is the whole care
-    // taken here. `declaration-closure` is a BUCKET: `MissingConstants` and
-    // `DuplicateDeclaration` share it, and both are exactly the companion-
-    // association failures this test exists to catch. Widening the expectation to
-    // the class alone would have made this line accept the defect it guards.
-    // Matching the conflict's own rendering keeps the two apart.
+    // THE DIRECTORY CASE REACHES CLOSED-SET IMPORT PLANNING AGAIN (e120d98d).
+    // Two modules in this directory declare the same re-generated equation
+    // lemmas (for example `List.take.eq_def` in both TakeDrop and Impl) with
+    // identical statements and different proofs. `134defc3`'s set-wide scan
+    // refused that as `ConflictingModuleDeclaration`; the Reference's import
+    // accepts it (`subsumesInfo`), and so does `check-olean` now, rechecking each
+    // repeat's own proof. The directory is still not a closed import set, so the
+    // run is refused at the unresolved-imports stage -- the refusal this line
+    // observed before the conflict scan existed.
     assert!(
         directory_cli
             .stderr
+            .contains("\"class\":\"unresolved-imports\""),
+        "directory collection must reach closed-set import planning: {}",
+        directory_cli.stderr
+    );
+    // The companion-association failures this test exists to catch --
+    // `MissingConstants` and `DuplicateDeclaration` -- share the
+    // `declaration-closure` class, and a Reference-accepted repeat reported as a
+    // name conflict would mean `subsumesInfo` stopped applying. Neither may appear.
+    assert!(
+        !directory_cli
+            .stderr
             .contains("\"class\":\"declaration-closure\""),
-        "directory collection must be refused by the set-wide declaration scan: {}",
+        "a companion part was lost or doubled, or a subsuming repeat was refused: {}",
         directory_cli.stderr
     );
     assert!(
-        directory_cli
+        !directory_cli
             .stderr
             .contains("decode to different declarations both named"),
-        "the refusal must be the set-wide NAME CONFLICT specifically. `MissingConstants` and \
-         `DuplicateDeclaration` carry the same class and would mean a companion part was lost or \
-         doubled, which is the regression this test is here to catch: {}",
+        "a Reference-accepted repeat was refused as a name conflict: {}",
         directory_cli.stderr
     );
     // Unchanged, and it is this line -- not the class -- that actually witnesses
@@ -4307,7 +4858,7 @@ fn present_olean_corpus_inventory_is_closed_and_honest() {
          {PINNED_ORACLE_APPLICABLE_FLOOR}"
     );
     assert_eq!(
-        inventory.oracle_skipped, 3_612,
+        inventory.oracle_skipped, 4_380,
         "Lean.Replay applicability census moved; never count skipped rows as accepted"
     );
     let skip_row_total = inventory
@@ -5269,6 +5820,433 @@ fn mathlib_corpus_root() -> PathBuf {
 /// independently or the check is a mirror.
 const DEFAULT_MATHLIB_CORPUS_ROOT: &str = "/data/tmp/mathlib4-corpus";
 const MATHLIB_CORPUS_ROOT_ENV: &str = "FLN_MATHLIB_CORPUS";
+
+/// Where the corpus's materialization receipt is retained, per Reference pin
+/// (`scripts/tribunal/materialize_mathlib_corpus.sh`, bead franken_lean-z8j.1.15).
+/// The script leaves the same receipt in the corpus root as
+/// [`MATHLIB_CORPUS_RECEIPT_IN_ROOT`].
+fn mathlib_corpus_receipt_path(pin: &str) -> PathBuf {
+    fln_conformance::checked_manifest_dir!()
+        .join("evidence/mathlib_corpus")
+        .join(format!("{pin}.json"))
+}
+
+const MATHLIB_CORPUS_RECEIPT_IN_ROOT: &str = ".fln-corpus-receipt.json";
+
+/// The identity and counts a corpus materialization receipt states (schema
+/// `fln-mathlib-corpus/1`).
+#[derive(Debug, Clone, PartialEq)]
+struct MathlibCorpusReceipt {
+    corpus_repository: String,
+    corpus_tag: String,
+    corpus_commit: String,
+    reference_tag: String,
+    library_subpath: String,
+    source_modules: u64,
+    oleans: u64,
+    olean_bytes: u64,
+    dependency_oleans: Option<u64>,
+    dependency_olean_bytes: Option<u64>,
+    toolchain_oleans: Option<u64>,
+    toolchain_olean_bytes: Option<u64>,
+    corpus_inventory_sha256: Option<String>,
+}
+
+impl MathlibCorpusReceipt {
+    fn from_row(row: &str) -> Result<MathlibCorpusReceipt, String> {
+        fn text(row: &str, key: &str) -> Result<String, String> {
+            let needle = format!("\"{key}\":\"");
+            assert_field_once(row, key, &needle)?;
+            let start = row
+                .find(&needle)
+                .ok_or_else(|| format!("missing string field `{key}`"))?
+                + needle.len();
+            let rest = &row[start..];
+            let end = rest
+                .find('"')
+                .ok_or_else(|| format!("unterminated string field `{key}`"))?;
+            let value = &rest[..end];
+            assert_no_escape(key, value)?;
+            assert_string_terminator(key, rest, end)?;
+            Ok(value.to_string())
+        }
+        fn optional_text(row: &str, key: &str) -> Result<Option<String>, String> {
+            let needle = format!("\"{key}\":\"");
+            if !row.contains(&needle) {
+                return Ok(None);
+            }
+            text(row, key).map(Some)
+        }
+        fn number(row: &str, key: &str) -> Result<u64, String> {
+            let needle = format!("\"{key}\":");
+            assert_field_once(row, key, &needle)?;
+            let start = row
+                .find(&needle)
+                .ok_or_else(|| format!("missing numeric field `{key}`"))?
+                + needle.len();
+            let rest = &row[start..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            assert_number_terminator(key, rest, end)?;
+            rest[..end]
+                .parse()
+                .map_err(|_| format!("field `{key}` is not a u64"))
+        }
+        fn optional_number(row: &str, key: &str) -> Result<Option<u64>, String> {
+            let needle = format!("\"{key}\":");
+            if !row.contains(&needle) {
+                return Ok(None);
+            }
+            number(row, key).map(Some)
+        }
+        let row = row.trim();
+        let schema = text(row, "schema")?;
+        if schema != "fln-mathlib-corpus/1" {
+            return Err(format!("schema `{schema}` is not `fln-mathlib-corpus/1`"));
+        }
+        Ok(MathlibCorpusReceipt {
+            corpus_repository: text(row, "corpus_repository")?,
+            corpus_tag: text(row, "corpus_tag")?,
+            corpus_commit: text(row, "corpus_commit")?,
+            reference_tag: text(row, "reference_tag")?,
+            library_subpath: text(row, "library_subpath")?,
+            source_modules: number(row, "source_modules")?,
+            oleans: number(row, "oleans")?,
+            olean_bytes: number(row, "olean_bytes")?,
+            dependency_oleans: optional_number(row, "dependency_oleans")?,
+            dependency_olean_bytes: optional_number(row, "dependency_olean_bytes")?,
+            toolchain_oleans: optional_number(row, "toolchain_oleans")?,
+            toolchain_olean_bytes: optional_number(row, "toolchain_olean_bytes")?,
+            corpus_inventory_sha256: optional_text(row, "corpus_inventory_sha256")?,
+        })
+    }
+
+    /// The receipt names SUITE.lock's corpus row and Reference pin, and a complete corpus: an
+    /// olean for every source module, at least the whole-Mathlib floor of them, holding bytes.
+    fn validate(&self, corpus_row: &str, pin: &str) -> Result<(), String> {
+        let mut fields = corpus_row.split_whitespace();
+        let (Some("corpus"), Some(repository)) = (fields.next(), fields.next()) else {
+            return Err(format!("`{corpus_row}` is not a corpus row"));
+        };
+        let field = |name: &str| {
+            corpus_row
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix(name))
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (name, stated, pinned) in [
+            (
+                "corpus_repository",
+                &self.corpus_repository,
+                repository.to_string(),
+            ),
+            ("corpus_tag", &self.corpus_tag, field("tag=")),
+            ("corpus_commit", &self.corpus_commit, field("commit=")),
+            ("reference_tag", &self.reference_tag, pin.to_string()),
+        ] {
+            if *stated != pinned {
+                return Err(format!("{name} `{stated}` is not the pinned `{pinned}`"));
+            }
+        }
+        if self.library_subpath != ".lake/build/lib/lean/Mathlib" {
+            return Err(format!(
+                "library_subpath `{}` is not the lanes' `.lake/build/lib/lean/Mathlib`",
+                self.library_subpath
+            ));
+        }
+        if self.oleans != self.source_modules {
+            return Err(format!(
+                "{} oleans for {} source modules: the corpus is not complete",
+                self.oleans, self.source_modules
+            ));
+        }
+        if self.source_modules < WHOLE_MATHLIB_SEED_FLOOR {
+            return Err(format!(
+                "{} modules is below the whole-Mathlib floor of {WHOLE_MATHLIB_SEED_FLOOR}",
+                self.source_modules
+            ));
+        }
+        if self.olean_bytes < self.oleans {
+            return Err(format!(
+                "{} olean bytes for {} oleans: the oleans are empty",
+                self.olean_bytes, self.oleans
+            ));
+        }
+        if let Some(dep_oleans) = self.dependency_oleans
+            && dep_oleans == 0
+        {
+            return Err("dependency_oleans must be nonzero for the Mathlib closure".to_string());
+        }
+        if let (Some(dep_oleans), Some(dep_bytes)) =
+            (self.dependency_oleans, self.dependency_olean_bytes)
+            && dep_bytes < dep_oleans
+        {
+            return Err("dependency_olean_bytes is smaller than dependency_oleans".to_string());
+        }
+        if let Some(tc_oleans) = self.toolchain_oleans
+            && tc_oleans == 0
+        {
+            return Err("toolchain_oleans must be nonzero for the Reference pin".to_string());
+        }
+        if let (Some(tc_oleans), Some(tc_bytes)) =
+            (self.toolchain_oleans, self.toolchain_olean_bytes)
+            && tc_bytes < tc_oleans
+        {
+            return Err("toolchain_olean_bytes is smaller than toolchain_oleans".to_string());
+        }
+        if let Some(digest) = &self.corpus_inventory_sha256
+            && (digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(format!(
+                "corpus_inventory_sha256 `{digest}` is not 64 lowercase hex digits"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A materialized root agrees with this receipt: the copy the script left in it states the
+    /// same corpus, and its built tree holds exactly the oleans the receipt counted.
+    fn check_root(&self, root: &Path) -> Result<(), String> {
+        let copy = fs::read_to_string(root.join(MATHLIB_CORPUS_RECEIPT_IN_ROOT))
+            .map_err(|error| format!("the root holds no readable receipt: {error}"))?;
+        let copy = MathlibCorpusReceipt::from_row(&copy)
+            .map_err(|reason| format!("the root's receipt does not read: {reason}"))?;
+        if copy != *self {
+            return Err(format!(
+                "the root's receipt {copy:?} is not the retained {self:?}"
+            ));
+        }
+        let OleanInventory { oleans, .. } =
+            walk_olean_inventory(&root.join(&self.library_subpath), Some("Mathlib"))?;
+        if oleans.len() as u64 != self.oleans {
+            return Err(format!(
+                "the built tree holds {} oleans where the receipt counted {}",
+                oleans.len(),
+                self.oleans
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn suite_lock_corpus_row() -> &'static str {
+    const SUITE_LOCK: &str = include_str!("../../../SUITE.lock");
+    SUITE_LOCK
+        .lines()
+        .find(|line| line.starts_with("corpus "))
+        .expect("SUITE.lock must have a corpus row")
+}
+
+#[test]
+fn the_mathlib_corpus_receipt_is_retained_and_bound_to_the_current_pin() {
+    let pin = suite_lock_reference_pin();
+    let path = mathlib_corpus_receipt_path(&pin);
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "no materialization receipt for pin {pin} at {}: {error}. Run \
+             scripts/tribunal/materialize_mathlib_corpus.sh on a measurement host and commit the \
+             receipt it writes",
+            path.display()
+        )
+    });
+    let receipt = MathlibCorpusReceipt::from_row(&text)
+        .unwrap_or_else(|reason| panic!("{}: {reason}", path.display()));
+    receipt
+        .validate(suite_lock_corpus_row(), &pin)
+        .unwrap_or_else(|reason| panic!("{}: {reason}", path.display()));
+    assert!(
+        receipt.dependency_oleans.is_some()
+            && receipt.dependency_olean_bytes.is_some()
+            && receipt.toolchain_oleans.is_some()
+            && receipt.toolchain_olean_bytes.is_some()
+            && receipt.corpus_inventory_sha256.is_some(),
+        "retained receipt must bind dependency, toolchain, and inventory digest fields: {receipt:?}"
+    );
+}
+
+#[test]
+fn a_tampered_mathlib_corpus_receipt_is_refused() {
+    let pin = suite_lock_reference_pin();
+    let retained = fs::read_to_string(mathlib_corpus_receipt_path(&pin))
+        .expect("the retained receipt (see the_mathlib_corpus_receipt_is_retained_and_bound_to_the_current_pin)");
+    let receipt = MathlibCorpusReceipt::from_row(&retained).expect("the retained receipt reads");
+    let commit = format!("\"corpus_commit\":\"{}\"", receipt.corpus_commit);
+    let oleans = format!("\"oleans\":{}", receipt.oleans);
+    let modules = format!("\"source_modules\":{}", receipt.source_modules);
+    let cases = [
+        (
+            retained.replace(
+                &commit,
+                "\"corpus_commit\":\"0000000000000000000000000000000000000000\"",
+            ),
+            "corpus_commit",
+        ),
+        (
+            retained.replace(
+                &format!("\"reference_tag\":\"{pin}\""),
+                "\"reference_tag\":\"v0.0.0\"",
+            ),
+            "reference_tag",
+        ),
+        (
+            retained.replace(&oleans, &format!("\"oleans\":{}", receipt.oleans - 1)),
+            "not complete",
+        ),
+        (
+            retained
+                .replace(&oleans, "\"oleans\":12")
+                .replace(&modules, "\"source_modules\":12"),
+            "floor",
+        ),
+        (
+            retained.replace("\"fln-mathlib-corpus/1\"", "\"fln-mathlib-corpus/0\""),
+            "schema",
+        ),
+        (
+            retained.replacen(&commit, &format!("{commit},{commit}"), 1),
+            "more than once",
+        ),
+        (
+            retained.replace(
+                &format!(
+                    "\"dependency_oleans\":{}",
+                    receipt.dependency_oleans.expect("dependency_oleans")
+                ),
+                "\"dependency_oleans\":0",
+            ),
+            "dependency_oleans",
+        ),
+        (
+            retained.replace(
+                &format!(
+                    "\"corpus_inventory_sha256\":\"{}\"",
+                    receipt
+                        .corpus_inventory_sha256
+                        .as_deref()
+                        .expect("corpus_inventory_sha256")
+                ),
+                "\"corpus_inventory_sha256\":\"bad\"",
+            ),
+            "corpus_inventory_sha256",
+        ),
+    ];
+    for (tampered, expected) in cases {
+        assert_ne!(
+            tampered, retained,
+            "the tamper for `{expected}` changed nothing"
+        );
+        let refusal = MathlibCorpusReceipt::from_row(&tampered)
+            .and_then(|receipt| receipt.validate(suite_lock_corpus_row(), &pin))
+            .expect_err(expected);
+        assert!(
+            refusal.contains(expected),
+            "`{expected}` refused for another reason: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn a_materialized_root_that_disagrees_with_its_receipt_is_refused() {
+    let root = write_inventory_fixture(
+        "z8j115-corpus-root-v1",
+        &[
+            MATHLIB_CORPUS_RECEIPT_IN_ROOT,
+            "Mathlib/A.olean",
+            "Mathlib/B/C.olean",
+            "Mathlib/B/D.olean",
+        ],
+    );
+    let receipt = MathlibCorpusReceipt {
+        corpus_repository: "leanprover-community/mathlib4".to_string(),
+        corpus_tag: "v0.0.0".to_string(),
+        corpus_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        reference_tag: "v0.0.0".to_string(),
+        library_subpath: "Mathlib".to_string(),
+        source_modules: 3,
+        oleans: 3,
+        olean_bytes: 3,
+        dependency_oleans: None,
+        dependency_olean_bytes: None,
+        toolchain_oleans: None,
+        toolchain_olean_bytes: None,
+        corpus_inventory_sha256: None,
+    };
+    let row = |receipt: &MathlibCorpusReceipt| {
+        format!(
+            "{{\"schema\":\"fln-mathlib-corpus/1\",\"corpus_repository\":\"{}\",\"corpus_tag\":\"{}\",\
+             \"corpus_commit\":\"{}\",\"reference_tag\":\"{}\",\"library_subpath\":\"{}\",\
+             \"source_modules\":{},\"oleans\":{},\"olean_bytes\":{}}}\n",
+            receipt.corpus_repository,
+            receipt.corpus_tag,
+            receipt.corpus_commit,
+            receipt.reference_tag,
+            receipt.library_subpath,
+            receipt.source_modules,
+            receipt.oleans,
+            receipt.olean_bytes
+        )
+    };
+    fs::write(root.join(MATHLIB_CORPUS_RECEIPT_IN_ROOT), row(&receipt))
+        .expect("the root's receipt");
+    receipt
+        .check_root(&root)
+        .unwrap_or_else(|reason| panic!("an agreeing root must be accepted: {reason}"));
+
+    // The retained receipt counts an olean the root's own copy does not.
+    let short = MathlibCorpusReceipt {
+        oleans: 4,
+        source_modules: 4,
+        ..receipt.clone()
+    };
+    let refusal = short
+        .check_root(&root)
+        .expect_err("a receipt the root's copy does not state");
+    assert!(refusal.contains("is not the retained"), "{refusal}");
+    // A copy tampered to match it, over a tree that holds fewer oleans than both count.
+    fs::write(root.join(MATHLIB_CORPUS_RECEIPT_IN_ROOT), row(&short)).expect("a tampered copy");
+    let refusal = short
+        .check_root(&root)
+        .expect_err("a tree with fewer oleans than counted");
+    assert!(
+        refusal.contains("holds 3 oleans where the receipt counted 4"),
+        "{refusal}"
+    );
+}
+
+/// When the corpus is on this host, it is the one the retained receipt describes.
+#[test]
+fn the_materialized_mathlib_corpus_matches_its_retained_receipt() {
+    match classify_mathlib_corpus_input() {
+        MathlibCorpusInput::Absent { root, .. } => {
+            println!(
+                "{{\"schema\":\"fln-z8j115-corpus-receipt/1\",\"status\":\"skipped_absent_host_input\",\"root\":{}}}",
+                json_string(&root.display().to_string())
+            );
+        }
+        MathlibCorpusInput::Misprovisioned { root, reason } => {
+            panic!(
+                "the corpus root {} is misprovisioned: {reason}",
+                root.display()
+            )
+        }
+        MathlibCorpusInput::Present { root, .. } => {
+            let pin = suite_lock_reference_pin();
+            let path = mathlib_corpus_receipt_path(&pin);
+            let receipt = fs::read_to_string(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|text| MathlibCorpusReceipt::from_row(&text))
+                .unwrap_or_else(|reason| panic!("{}: {reason}", path.display()));
+            receipt
+                .check_root(&root)
+                .unwrap_or_else(|reason| panic!("{}: {reason}", root.display()));
+        }
+    }
+}
 
 /// Refuse before an expensive whole-corpus run when its external input cannot
 /// identify itself. This is intentionally stronger than `is_dir()`: a different
@@ -10570,9 +11548,11 @@ fn an_empty_library_walks_to_nothing_and_a_missing_one_does_not_walk() {
 /// paths must diverge -- and the divergence is a property of SET SIZE, not of the
 /// module.
 ///
-/// **What is actually new here.** After `134defc3` the directory case expects
-/// `declaration-closure` with the set-wide conflict, and the single-module case
-/// twenty lines up expects `unresolved-imports`. Both are asserted positively and
+/// **What is actually new here.** After `134defc3` the directory case expected
+/// `declaration-closure` with the set-wide conflict; since `e120d98d` applies the
+/// Reference's `subsumesInfo` to cross-module repeats, it reaches
+/// `unresolved-imports` for a different module, and the single-module case
+/// twenty lines up expects `unresolved-imports` for its own. Both are asserted positively and
 /// separately, and nothing states the thing that makes them consistent: the
 /// conflict scan compares declarations across DISTINCT modules, so a set of one
 /// has nothing to conflict with. That is not a style preference, it is the only
@@ -10606,7 +11586,7 @@ fn a_one_module_set_reports_unresolved_imports_and_never_a_conflict() {
              \"claims\":\"NOTHING. The pinned Reference library is not on this host, so neither \
              check-olean path was exercised.\"}}",
             json_string(
-                "~/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean (or $FLN_REFERENCE_LIB)"
+                "~/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean (or $FLN_REFERENCE_LIB)"
             ),
         );
         return;
@@ -15288,6 +16268,7 @@ fn whole_mathlib_kernel_differential() {
                 seed_modules,
                 receipt_path_var: "FLN_WHOLE_MATHLIB_RECEIPT",
             }),
+            expected_context_skips: None,
         },
     );
 }
@@ -15295,14 +16276,20 @@ fn whole_mathlib_kernel_differential() {
 /// The executable corpus obligation. Oracle-skipped unsafe/partial rows are a
 /// 7odd-classified bound on the Reference replay filter, not a harness
 /// failure; they are named per declaration and excluded from the compared
-/// denominator. The remaining `subject_no_answer` rows are owned by
-/// `fln-4hol`. Enabling this gate while those remain would make every
-/// ordinary `cargo test` unusable. Run explicitly:
+/// denominator. The rows the run cannot compare beyond those are declared
+/// exactly in [`PINNED_REPLAY_DUPLICATE_THEOREM_ROWS`].
 ///
-/// `cargo test -p fln-conformance --test kernel_replay \
+/// At `c43130c9` K1 answered every compared row (`subject_no_answer=0`, 0
+/// disagreements; bead `fln-hvrk`, comment 3229), so it is no longer ignored for
+/// `fln-4hol`'s non-answers. It stays ignored for its cost: about 23 minutes in
+/// a release build on a 64-way host, the pinned Reference library is required,
+/// and the leanchecker oracle alone takes about 260 s of its 300 s budget. Run
+/// explicitly:
+///
+/// `cargo test --release -p fln-conformance --test kernel_replay \
 ///  pinned_present_olean_kernel_differential -- --ignored --exact --nocapture`
 #[test]
-#[ignore = "remaining subject_no_answer rows are owned by fln-4hol; 7odd-classified oracle skips are reported per declaration and are not a gate failure"]
+#[ignore = "costs about 23 minutes (release) and needs the pinned Reference library; 7odd-classified oracle skips are reported per declaration and are not a gate failure"]
 fn pinned_present_olean_kernel_differential() {
     let reference_lib =
         reference_lib().expect("pinned Reference stdlib required for the live corpus differential");
@@ -15318,12 +16305,14 @@ fn pinned_present_olean_kernel_differential() {
         CorpusDifferentialScope {
             module_floor: PINNED_PRESENT_OLEAN_FLOOR,
             decoded_floor: PINNED_DECODED_DECL_FLOOR,
-            compared_floor: PINNED_ORACLE_APPLICABLE_FLOOR,
+            compared_floor: PINNED_ORACLE_APPLICABLE_FLOOR
+                - PINNED_REPLAY_DUPLICATE_THEOREM_ROWS.len() as u64,
             oracle_total_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
             oracle_process_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
             oracle_modules_per_process: usize::MAX,
             label: "pinned-reference-library",
             receipt: None,
+            expected_context_skips: Some(PINNED_REPLAY_DUPLICATE_THEOREM_ROWS),
         },
     );
 }
@@ -15341,6 +16330,10 @@ struct CorpusDifferentialScope {
     /// `SUITE.lock`'s corpus commit would name a revision it never read, and a
     /// receipt whose provenance field is about another input is worse than none.
     receipt: Option<CorpusReceiptSpec>,
+    /// `Some` for a lane that declares, by module and declaration, every row its
+    /// inventory counts oracle-applicable but the run cannot compare; see
+    /// [`check_context_skip_census`].
+    expected_context_skips: Option<&'static [(&'static str, &'static str, &'static str)]>,
 }
 
 /// What a receipt-retaining lane must name about itself before it may file a row.
@@ -15374,6 +16367,7 @@ fn run_accepted_corpus_kernel_differential(
         oracle_modules_per_process,
         label: corpus_label,
         receipt: receipt_spec,
+        expected_context_skips,
     } = scope;
     let started = Instant::now();
     assert!(
@@ -15467,6 +16461,7 @@ fn run_accepted_corpus_kernel_differential(
         .collect::<HashMap<_, _>>();
     let mut states = BTreeMap::<String, CorpusFixtureState>::new();
     let mut total = CorpusCounts::default();
+    let mut oracle_context_skips = Vec::new();
     for (index, module_name) in order.iter().enumerate() {
         let module = &inventory.modules[module_name];
         let decoded_module = decode_corpus_module(&module.path, &module.name)
@@ -15539,18 +16534,17 @@ fn run_accepted_corpus_kernel_differential(
             // CLAIM-CLASS row below and in the matrix test's own census.
             let threads = CORPUS_CENSUS_WIDTH;
             let run = check_matrix_run(&prep, threads, Budget::DEFAULT);
-            (
-                score_accepted_reference_module(
-                    module,
-                    &infos,
-                    &active_infos,
-                    &active_to_decoded,
-                    &shadowed,
-                    &prep,
-                    &run,
-                ),
-                run.stream_digest,
-            )
+            let (counts, context_skips) = score_accepted_reference_module(
+                module,
+                &infos,
+                &active_infos,
+                &active_to_decoded,
+                &shadowed,
+                &prep,
+                &run,
+            );
+            oracle_context_skips.extend(context_skips);
+            (counts, run.stream_digest)
         } else {
             let dynamic_oracle_skips = shadowed
                 .iter()
@@ -15726,6 +16720,14 @@ fn run_accepted_corpus_kernel_differential(
         }
     }
 
+    if let Some(expected) = expected_context_skips {
+        let applicable = inventory.decoded - inventory.oracle_skipped;
+        if let Err(finding) =
+            check_context_skip_census(expected, &oracle_context_skips, total.compared, applicable)
+        {
+            panic!("{corpus_label}: {finding}");
+        }
+    }
     assert!(
         total.compared >= compared_floor,
         "kernel differential coverage silently stopped: {} < {} scoreable declarations",
@@ -15762,8 +16764,8 @@ fn run_accepted_corpus_kernel_differential(
 ///
 /// **No oracle is involved, deliberately.** Comparing our own stream digests across widths
 /// needs no Reference verdict at all, so this lane is reachable while
-/// `pinned_present_olean_kernel_differential` stays ignored for `fln-4hol`'s
-/// remaining subject non-answers. Removing that attribute to get a
+/// `pinned_present_olean_kernel_differential` stays ignored for its cost. Removing that
+/// attribute to get a
 /// matrix running would have coupled the matrix half to the oracle half for no reason.
 ///
 /// **What a green run earns, stated because the whole bead is about not overclaiming.**
@@ -16133,7 +17135,7 @@ fn prelude_replays_through_the_kernel() {
         );
         return;
     };
-    assert_eq!(infos.len(), 2204, "Prelude constant census at the pin");
+    assert_eq!(infos.len(), 2239, "Prelude constant census at the pin");
 
     let module_by_name: HashMap<Name, ConstantInfo> = infos
         .iter()
@@ -16529,7 +17531,7 @@ fn prelude_replays_through_the_kernel() {
     // private-refs-sgt: no typed limitation may disappear into a success
     // total).
     let unchecked_total: u64 = unchecked.values().sum();
-    assert_eq!(checked + unchecked_total + artifact_incomplete, 2204);
+    assert_eq!(checked + unchecked_total + artifact_incomplete, 2239);
     assert_eq!(
         unchecked_total, 0,
         "a declaration kind bypassed the kernel: {unchecked:?}"
@@ -16933,7 +17935,8 @@ fn resource_exhaustion(v: &Outcome<Verdict>) -> Option<&ResourceUsage> {
             InconclusiveCause::ResourceExhausted { usage } => Some(usage),
             InconclusiveCause::Cancelled { .. }
             | InconclusiveCause::DependencyUnavailable { .. }
-            | InconclusiveCause::AuthorityIncomplete { .. } => None,
+            | InconclusiveCause::AuthorityIncomplete { .. }
+            | InconclusiveCause::Unsupported { .. } => None,
         },
         Outcome::Complete(_) | Outcome::InternalFault(_) => None,
     }
@@ -16982,6 +17985,13 @@ fn verdict_facts(v: &Outcome<Verdict>) -> (String, Option<String>, String, u64, 
                 "inconclusive:AuthorityIncomplete".into(),
                 None,
                 what.text().to_string(),
+                0,
+                0,
+            ),
+            InconclusiveCause::Unsupported { construct } => (
+                "inconclusive:Unsupported".into(),
+                None,
+                construct.text().to_string(),
                 0,
                 0,
             ),
@@ -18669,11 +19679,12 @@ fn the_thread_matrix_claim_is_scoped_wherever_it_appears() {
 /// (bead `franken_lean-p6x1`).
 ///
 /// **The decision this encodes, priced.** PG-5 asks for {1, 8, 32} per commit. The corpus
-/// lane costs 1,926,656 ms — 32.1 minutes — measured, on a 64-way host, and CI installs no
-/// Reference toolchain at all (`.github/workflows/ci.yml` says Reference-drift detection
-/// "belongs in a scheduled job that actually installs the toolchain"; no such job exists).
-/// So per-commit is not available, and the honest instrument is a waiver rather than a
-/// cadence nobody dispatches.
+/// lane costs 1,926,656 ms — 32.1 minutes — measured, on a 64-way host. The per-push
+/// `.github/workflows/ci.yml` installs no Reference toolchain; the only workflow that does is
+/// the weekly `.github/workflows/contract-drift.yml`, and a weekly window is not per-commit
+/// coverage. So per-commit is not available, and the honest instrument is a waiver rather
+/// than a cadence nobody dispatches. (Corrected 2026-10-05: this said no job installs the
+/// toolchain at all, which `contract-drift.yml` disproves.)
 ///
 /// **Why the expiry is a correspondence and not a date.** A waiver whose expiry nothing
 /// checks is the recurring defect in a compliance costume. Three candidate triggers were
@@ -19865,6 +20876,19 @@ fn chosen_set_roots(reference_lib: &Path) -> Vec<(String, PathBuf)> {
     ]
 }
 
+/// The reject-side mutant root (bead `fln-kernel-reject-side-at-scale-bemc`):
+/// when `FLN_BEMC_ROOT` names a directory, synthetic `Bemc.*` modules written
+/// by `scripts/tribunal/bemc_mutant_generator.lean` become routable through
+/// the same inventory machinery as every provisioned root. Host provisioning,
+/// never a repository input, exactly like `FLN_MATHLIB_CORPUS` above.
+fn chosen_set_roots_with_bemc(reference_lib: &Path) -> Vec<(String, PathBuf)> {
+    let mut roots = chosen_set_roots(reference_lib);
+    if let Ok(root) = std::env::var("FLN_BEMC_ROOT") {
+        roots.push(("Bemc".to_string(), PathBuf::from(root)));
+    }
+    roots
+}
+
 #[test]
 fn chosen_set_routes_every_reference_top_level() {
     let reference_lib = PathBuf::from("/pinned-reference/lib/lean");
@@ -20018,14 +21042,33 @@ fn prepare_chosen_module(
     inventory: &CorpusInventory,
     chosen: &str,
 ) -> Result<PreparedChosenModule, String> {
+    if !inventory.modules.contains_key(chosen) {
+        return Err(format!(
+            "chosen module {chosen} absent from its own closure"
+        ));
+    }
+    let mut closure = BTreeSet::new();
+    let mut queue = vec![chosen];
+    while let Some(name) = queue.pop() {
+        let Some(module) = inventory.modules.get(name) else {
+            continue;
+        };
+        for import in &module.imports {
+            if import.as_str() != name
+                && inventory.modules.contains_key(import)
+                && closure.insert(import.clone())
+            {
+                queue.push(import.as_str());
+            }
+        }
+    }
     let order = corpus_module_order(inventory)?;
-    let order_index = order
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect::<HashMap<_, _>>();
-    let mut states = BTreeMap::<String, CorpusFixtureState>::new();
+    let mut imported_context = ReferenceFixtureContext::new();
+    let mut collisions = Vec::new();
     for module_name in &order {
+        if module_name != chosen && !closure.contains(module_name) {
+            continue;
+        }
         let module = &inventory.modules[module_name];
         let decoded_module = decode_corpus_module(&module.path, &module.name)?;
         let current_hash = decoded_module.olean_hash;
@@ -20037,14 +21080,8 @@ fn prepare_chosen_module(
             ));
         }
         let (active_infos, _, _) = reference_active_rows(&infos);
-        let ReconstructedImportContext {
-            imported: imported_context,
-            closure,
-            faithful: context_faithful,
-            collisions,
-        } = reconstruct_import_context(module, inventory, &order_index, &states);
         if module_name == chosen {
-            if !context_faithful {
+            if !collisions.is_empty() {
                 return Err(format!(
                     "{chosen}: import context not faithfully representable ({} collisions)",
                     collisions.len()
@@ -20058,20 +21095,15 @@ fn prepare_chosen_module(
             );
             return Ok(PreparedChosenModule {
                 prep,
-                collision_count: collisions.len() as u64,
+                collision_count: 0,
             });
         }
-        let (context, _) =
+        let (next, merge) =
             extend_reference_fixture_environment(imported_context, &active_infos, &module.name)?;
-        states.insert(
-            module.name.clone(),
-            CorpusFixtureState {
-                closure,
-                context,
-                active_infos,
-                faithful: context_faithful,
-            },
-        );
+        imported_context = next;
+        if !merge.collisions.is_empty() {
+            collisions.push((module.name.clone(), merge.collisions));
+        }
     }
     Err(format!(
         "chosen module {chosen} absent from its own closure"
@@ -20301,6 +21333,623 @@ fn selected_real_module_resource_probe() {
         !matches!(verdict, Outcome::InternalFault(_)),
         "{chosen}:{selector}: an internal fault is never a resource observation"
     );
+    if std::env::var_os("FLN_CORPUS_PROBE_COUNCIL").is_some() {
+        let env = item.env.clone();
+        let decl = item.decl.clone();
+        let started = Instant::now();
+        let council = std::thread::Builder::new()
+            .name("fln-corpus-probe-council".to_string())
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let engine = fln::Engine::from_environment(env);
+                let mut limits = fln::EngineAdmissionLimits::new(budget);
+                if let Ok(raw) = std::env::var("FLN_CORPUS_PROBE_COUNCIL_STEPS") {
+                    limits.checker.admission.inference.max_steps = raw
+                        .parse::<u64>()
+                        .expect("FLN_CORPUS_PROBE_COUNCIL_STEPS must be a base-10 step count");
+                }
+                engine.admit_declaration(decl, &fln::KVMap::new(), limits)
+            })
+            .expect("spawn council resource probe thread")
+            .join()
+            .expect("council resource probe thread must not panic");
+        let wall_ms = started.elapsed().as_millis();
+        match council {
+            Ok(Outcome::Complete(admitted)) => eprintln!(
+                "council_resource_probe module={chosen} declaration={selector} outcome=accepted checker={:?} wall_ms={wall_ms}",
+                admitted.checker
+            ),
+            Ok(Outcome::Inconclusive(reason)) => eprintln!(
+                "council_resource_probe module={chosen} declaration={selector} outcome=inconclusive:{reason:?} wall_ms={wall_ms}"
+            ),
+            Ok(Outcome::InternalFault(fault)) => {
+                panic!("{chosen}:{selector}: council internal fault: {fault:?}")
+            }
+            Err(error) => eprintln!(
+                "council_resource_probe module={chosen} declaration={selector} outcome=error:{error} wall_ms={wall_ms}"
+            ),
+        }
+    }
+}
+
+/// Check every admission unit of one provisioned Reference module in a single
+/// closure decode and report per-unit governed kernel consumption.
+///
+/// Diagnostic-only companion to [`selected_real_module_resource_probe`] so
+/// identifying which declaration(s) inside a multi-hundred-declaration module
+/// cross a step threshold decodes the import closure once rather than `N`
+/// times. Results are collected in deterministic `unit_index` order regardless
+/// of `FLN_CORPUS_PROBE_JOBS` (1..=32, default 8).
+#[ignore = "cost: decodes one selected module's real import closure and checks all units; on-demand resource probe"]
+#[test]
+fn selected_real_module_units_resource_probe() {
+    let chosen = std::env::var("FLN_CORPUS_PROBE_MODULE")
+        .expect("FLN_CORPUS_PROBE_MODULE must name one provisioned Reference module");
+    assert!(
+        !chosen.trim().is_empty(),
+        "FLN_CORPUS_PROBE_MODULE must be non-empty"
+    );
+    let steps_override = match std::env::var("FLN_CORPUS_PROBE_STEPS") {
+        Ok(raw) => Some(
+            raw.parse::<u64>()
+                .expect("FLN_CORPUS_PROBE_STEPS must be a base-10 step count"),
+        ),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => panic!("read FLN_CORPUS_PROBE_STEPS: {error}"),
+    };
+    let min_report_steps = match std::env::var("FLN_CORPUS_PROBE_MIN_STEPS") {
+        Ok(raw) => raw
+            .parse::<u64>()
+            .expect("FLN_CORPUS_PROBE_MIN_STEPS must be a base-10 step count"),
+        Err(std::env::VarError::NotPresent) => 500_000,
+        Err(error) => panic!("read FLN_CORPUS_PROBE_MIN_STEPS: {error}"),
+    };
+    let jobs = match std::env::var("FLN_CORPUS_PROBE_JOBS") {
+        Ok(raw) => raw
+            .parse::<usize>()
+            .expect("FLN_CORPUS_PROBE_JOBS must be a positive integer")
+            .clamp(1, 32),
+        Err(std::env::VarError::NotPresent) => 8,
+        Err(error) => panic!("read FLN_CORPUS_PROBE_JOBS: {error}"),
+    };
+    let stack_bytes = KERNEL_REPLAY_WORKER_STACK_BYTES;
+    let steps = steps_override.unwrap_or(Budget::DEFAULT_STEPS);
+    assert!(steps > 0, "resource-probe step budget must be nonzero");
+    let budget = if steps_override.is_none() {
+        Budget::DEFAULT
+    } else {
+        Budget::derive(
+            StackMeasurement::k1_here(),
+            ExecConfig::current(),
+            stack_bytes,
+            steps,
+        )
+    };
+
+    let reference_lib = reference_lib().expect("pinned toolchain required for the resource probe");
+    let roots = chosen_set_roots(&reference_lib);
+    let inventory = closure_inventory(&roots, &chosen)
+        .unwrap_or_else(|error| panic!("{chosen}: closure inventory failed: {error}"));
+    assert!(
+        inventory.missing_imports.is_empty(),
+        "{chosen}: closure has unresolved imports: {:?}",
+        inventory.missing_imports
+    );
+    let PreparedChosenModule {
+        prep,
+        collision_count,
+    } = prepare_chosen_module(&inventory, &chosen)
+        .unwrap_or_else(|error| panic!("{chosen}: replay preparation failed: {error}"));
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let total = prep.items.len();
+    let outcomes = std::sync::Mutex::new(Vec::with_capacity(total));
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(total.max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let item = &prep.items[idx];
+                    let verdict = check_work_item_with_stack(item, budget, stack_bytes);
+                    let fault = matches!(verdict, Outcome::InternalFault(_));
+                    let outcome = unit_outcome(item, &verdict);
+                    outcomes
+                        .lock()
+                        .expect("probe outcomes mutex")
+                        .push((idx, outcome, fault));
+                }
+            });
+        }
+    });
+    let mut rows = outcomes.into_inner().expect("probe outcomes mutex");
+    rows.sort_by_key(|(idx, _, _)| *idx);
+    let mut accepted = 0usize;
+    let mut non_accepted = 0usize;
+    let mut max_steps = 0u64;
+    let mut max_lead = String::from("none");
+    let mut total_steps = 0u64;
+    for (unit_index, outcome, fault) in &rows {
+        assert!(
+            !*fault,
+            "{chosen}:{}: an internal fault is never a resource observation",
+            outcome.lead
+        );
+        total_steps = total_steps.saturating_add(outcome.steps_used);
+        if outcome.steps_used >= max_steps {
+            max_steps = outcome.steps_used;
+            max_lead = outcome.lead.clone();
+        }
+        if outcome.outcome == "accepted" {
+            accepted += 1;
+        } else {
+            non_accepted += 1;
+        }
+        if outcome.outcome != "accepted" || outcome.steps_used >= min_report_steps {
+            eprintln!(
+                "kernel_units_probe_row module={} unit_index={} unit_lead={} kind={} members={} outcome={} steps_used={} max_depth={} budget_steps={}",
+                chosen,
+                unit_index,
+                outcome.lead,
+                outcome.kind,
+                outcome.members,
+                outcome.outcome,
+                outcome.steps_used,
+                outcome.max_depth,
+                budget.steps,
+            );
+        }
+    }
+    eprintln!(
+        "kernel_units_probe_summary module={} total_units={} accepted={} non_accepted={} max_steps={} max_lead={} total_steps={} budget_steps={} closure_modules={} collision_count={}",
+        chosen,
+        total,
+        accepted,
+        non_accepted,
+        max_steps,
+        max_lead,
+        total_steps,
+        budget.steps,
+        inventory.modules.len(),
+        collision_count,
+    );
+}
+
+/// The two `fln-4hol` admission units stay within their measured step ceilings
+/// at `Budget::DEFAULT` (bead `franken_lean-z8j.1.13`, acceptance criterion 1).
+///
+/// After `e7cdcbbc` (theorem unfolding in the delta gate) both units exhausted
+/// even a 200,000,000-step measurement budget, while the pinned leanchecker
+/// accepts both. The `fln-hvrk` lazy-delta chain plus `68429a1a` returned them
+/// to the parent cell's order of magnitude, measured 2026-10-07 at `247bfe8b`
+/// (release, `Budget::DEFAULT`): `Vector.swap_swap` 17,428 steps and
+/// `ByteArray.utf8DecodeChar?_utf8EncodeChar_append` 525,319.
+///
+/// The ceilings are deliberately bands, not exact pins: roughly ten times the
+/// measured consumption, far below both `Budget::DEFAULT` and the measured
+/// blowup (which sits more than 380x over the looser ceiling), so ordinary
+/// kernel drift passes while a recurrence of the unfolding pathology fails by
+/// margin rather than by budget exhaustion. The whole-stdlib differential
+/// already answers accepted-or-not on demand; this lane adds the consumption
+/// bound for the two named units in one command any kernel change can re-run.
+#[ignore = "cost: two ~26K-declaration closure decodes (about 25 s release, minutes in debug); on-demand regression lane for the fln-4hol units (bead franken_lean-z8j.1.13)"]
+#[test]
+fn fln_4hol_units_accept_within_their_step_ceilings() {
+    let reference_lib =
+        reference_lib().expect("pinned toolchain required for the fln-4hol unit regression");
+    let roots = chosen_set_roots(&reference_lib);
+    for (chosen, selector, ceiling) in [
+        ("Init.Data.Vector.Lemmas", "Vector.swap_swap", 175_000u64),
+        (
+            "Init.Data.String.Decode",
+            "ByteArray.utf8DecodeChar?_utf8EncodeChar_append",
+            4_000_000u64,
+        ),
+    ] {
+        let inventory = closure_inventory(&roots, chosen)
+            .unwrap_or_else(|error| panic!("{chosen}: closure inventory failed: {error}"));
+        assert!(
+            inventory.missing_imports.is_empty(),
+            "{chosen}: closure has unresolved imports: {:?}",
+            inventory.missing_imports
+        );
+        let PreparedChosenModule {
+            prep,
+            collision_count,
+        } = prepare_chosen_module(&inventory, chosen)
+            .unwrap_or_else(|error| panic!("{chosen}: replay preparation failed: {error}"));
+        assert_eq!(
+            collision_count, 0,
+            "{chosen}: a colliding closure is not the measured fixture"
+        );
+        let matches = prep
+            .items
+            .iter()
+            .filter(|item| {
+                item.member_names
+                    .iter()
+                    .any(|name| name.to_display_string() == selector)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches.len() == 1,
+            "{chosen}: selector `{selector}` matched {} admission units; expected exactly one",
+            matches.len()
+        );
+        let item = matches[0];
+        let verdict =
+            check_work_item_with_stack(item, Budget::DEFAULT, KERNEL_REPLAY_WORKER_STACK_BYTES);
+        let outcome = unit_outcome(item, &verdict);
+        assert!(
+            outcome.outcome == "accepted",
+            "{chosen}: `{selector}` produced `{}` ({}); the fln-4hol unit must accept at \
+             Budget::DEFAULT",
+            outcome.outcome,
+            outcome.message
+        );
+        assert!(
+            outcome.steps_used <= ceiling,
+            "{chosen}: `{selector}` consumed {} steps against a {ceiling}-step ceiling; the \
+             fln-4hol unfolding pathology (or a cost regression of its class) is back",
+            outcome.steps_used
+        );
+        assert!(
+            outcome.steps_used > 0,
+            "{chosen}: `{selector}` reported zero steps; an accepted unit cannot be free, so \
+             this measurement is broken"
+        );
+    }
+}
+
+/// The three S26 K1 corpus regression units accept within their measured step
+/// ceilings at `Budget::DEFAULT` (`fln-frontier-k1-step-stops-since-s25-uvm6`):
+/// two stay strictly below the pre-calibration 10M step cap once pin-faithful
+/// `EquivManager` / `lazy_delta` parity is restored (`8,820,732` vs Reference
+/// `8,786,664` `IO.getNumHeartbeats`; `7,878,455` vs Reference `8,034,967`),
+/// while `Polynomial.iterate_derivative_derivative_mul_X` consumes `464,519,812`
+/// steps against Reference's `348,896,102` `IO.getNumHeartbeats` (`134.2M`
+/// `g_heartbeat`, 35.4 s in C++) under pin-faithful last-to-first argument order.
+#[ignore = "cost: three ~2,635..2,905-module Mathlib closure decodes (~17 min release); on-demand regression lane for bead fln-frontier-k1-step-stops-since-s25-uvm6"]
+#[test]
+fn s26_k1_step_regression_units_accept_within_their_step_ceilings() {
+    let reference_lib =
+        reference_lib().expect("pinned toolchain required for the S26 K1 unit regression");
+    let roots = chosen_set_roots(&reference_lib);
+    assert!(
+        roots.len() > 1,
+        "FLN_MATHLIB_CORPUS is required to resolve Mathlib modules for the S26 K1 regression lane"
+    );
+    for (chosen, selector, ceiling) in [
+        (
+            "Mathlib.RingTheory.Morita.Matrix",
+            "MatrixModCat.unitIso._proof_2",
+            9_500_000u64,
+        ),
+        (
+            "Mathlib.Algebra.Category.ModuleCat.Monoidal.Basic",
+            "ModuleCat.monoidalCategory._proof_4",
+            9_000_000u64,
+        ),
+        (
+            "Mathlib.Algebra.Polynomial.Derivative",
+            "Polynomial.iterate_derivative_derivative_mul_X",
+            480_000_000u64,
+        ),
+    ] {
+        let inventory = closure_inventory(&roots, chosen)
+            .unwrap_or_else(|error| panic!("{chosen}: closure inventory failed: {error}"));
+        assert!(
+            inventory.missing_imports.is_empty(),
+            "{chosen}: closure has unresolved imports: {:?}",
+            inventory.missing_imports
+        );
+        let PreparedChosenModule {
+            prep,
+            collision_count,
+        } = prepare_chosen_module(&inventory, chosen)
+            .unwrap_or_else(|error| panic!("{chosen}: replay preparation failed: {error}"));
+        assert_eq!(
+            collision_count, 0,
+            "{chosen}: a colliding closure is not the measured fixture"
+        );
+        let matches = prep
+            .items
+            .iter()
+            .filter(|item| {
+                item.member_names
+                    .iter()
+                    .any(|name| name.to_display_string() == selector)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matches.len(),
+            1,
+            "{chosen}: selector `{selector}` matched {} admission units; expected exactly one",
+            matches.len()
+        );
+        let item = matches[0];
+        let verdict =
+            check_work_item_with_stack(item, Budget::DEFAULT, KERNEL_REPLAY_WORKER_STACK_BYTES);
+        let outcome = unit_outcome(item, &verdict);
+        eprintln!(
+            "s26_k1_regression_unit module={} declaration={} outcome={} steps_used={} max_depth={} ceiling={}",
+            chosen, selector, outcome.outcome, outcome.steps_used, outcome.max_depth, ceiling
+        );
+        assert_eq!(
+            outcome.outcome, "accepted",
+            "{chosen}: `{selector}` produced `{}` ({}); the S26 K1 unit must accept at Budget::DEFAULT",
+            outcome.outcome, outcome.message
+        );
+        assert!(
+            outcome.steps_used <= ceiling,
+            "{chosen}: `{selector}` consumed {} steps against a {ceiling}-step ceiling",
+            outcome.steps_used
+        );
+        assert!(
+            outcome.steps_used > 0,
+            "{chosen}: `{selector}` reported zero steps"
+        );
+    }
+}
+
+/// One judged mutant row on the FrankenLean side, ready for the verdict join.
+struct BemcJudgedRow {
+    lead: String,
+    outcome: String,
+    message: String,
+}
+
+/// The four-cell join, pure over its inputs so hand-written tables exercise
+/// every cell and the rig's own mutants die in a per-commit unit test
+/// (bead `fln-kernel-reject-side-at-scale-bemc`, the "mutants of the rig"
+/// list). The join is BY NAME, never by position; an unjoined name is an
+/// error, not a skip; inconclusive is its own cell, never agreement and never
+/// a rejection. Every distinct pin name must appear exactly once.
+struct BemcJoinCells {
+    joined: u64,
+    agree_reject: u64,
+    agree_accept: u64,
+    fatal: Vec<String>,
+    inconclusive: Vec<String>,
+    deferred_rejects: Vec<String>,
+    other: Vec<String>,
+}
+
+fn join_bemc_rows(
+    judged: &[BemcJudgedRow],
+    pin_verdicts: &HashMap<String, (String, String)>,
+) -> Result<BemcJoinCells, String> {
+    let mut cells = BemcJoinCells {
+        joined: 0,
+        agree_reject: 0,
+        agree_accept: 0,
+        fatal: Vec::new(),
+        inconclusive: Vec::new(),
+        deferred_rejects: Vec::new(),
+        other: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    for row in judged {
+        if !seen.insert(&row.lead) {
+            return Err(format!("{}: duplicate judged declaration", row.lead));
+        }
+        let Some((pin_verdict, pin_class)) = pin_verdicts.get(&row.lead) else {
+            return Err(format!(
+                "{}: judged unit has no row in the pin verdict table; the join is by name \
+                 and this name is unjoined",
+                row.lead
+            ));
+        };
+        cells.joined += 1;
+        let rendered = format!(
+            "unit={} pin={pin_verdict}:{pin_class} fln={}:{}",
+            row.lead, row.outcome, row.message
+        );
+        match (pin_verdict.as_str(), row.outcome.as_str()) {
+            ("reject", fln) if fln.starts_with("rejected") => cells.agree_reject += 1,
+            ("accept", "accepted") => cells.agree_accept += 1,
+            ("reject", "accepted") => cells.fatal.push(rendered),
+            ("reject", "deferred") => cells.deferred_rejects.push(rendered),
+            (_, "deferred") | ("inconclusive", _) => cells.inconclusive.push(rendered),
+            (_, fln) if fln.starts_with("inconclusive") => cells.inconclusive.push(rendered),
+            _ => cells.other.push(rendered),
+        }
+    }
+    if seen.len() != pin_verdicts.len() {
+        return Err(format!(
+            "judged {} distinct declarations for {} pin rows",
+            seen.len(),
+            pin_verdicts.len()
+        ));
+    }
+    Ok(cells)
+}
+
+/// The join's own behavior under hand-written tables: every cell reachable,
+/// an unjoined name an error, inconclusive never agreement, and the
+/// classification independent of row order (the join is by name). This is the
+/// per-commit test the rig's four mutants die in.
+#[test]
+fn bemc_join_cells_classify_and_conserve() {
+    let table: HashMap<String, (String, String)> = [
+        ("a".into(), ("reject".into(), "appTypeMismatch".into())),
+        ("b".into(), ("accept".into(), String::new())),
+        ("c".into(), ("reject".into(), "declTypeMismatch".into())),
+        ("d".into(), ("accept".into(), String::new())),
+        ("e".into(), ("reject".into(), "invalidProj".into())),
+    ]
+    .into_iter()
+    .collect();
+    let judged = vec![
+        // deliberately NOT in table order: a position join classifies `e`
+        // with `a`'s pin row and dies here.
+        BemcJudgedRow {
+            lead: "e".into(),
+            outcome: "accepted".into(),
+            message: String::new(),
+        },
+        BemcJudgedRow {
+            lead: "a".into(),
+            outcome: "rejected:TypeMismatch".into(),
+            message: "application type mismatch".into(),
+        },
+        BemcJudgedRow {
+            lead: "b".into(),
+            outcome: "accepted".into(),
+            message: String::new(),
+        },
+        BemcJudgedRow {
+            lead: "c".into(),
+            outcome: "inconclusive:Steps".into(),
+            message: String::new(),
+        },
+        BemcJudgedRow {
+            lead: "d".into(),
+            outcome: "rejected:TypeMismatch".into(),
+            message: "false rejection".into(),
+        },
+    ];
+    let cells = join_bemc_rows(&judged, &table).expect("every name joins");
+    assert_eq!(cells.joined, 5, "five judged rows join five table rows");
+    assert_eq!(cells.agree_reject, 1, "only `a` is reject/reject");
+    assert_eq!(cells.agree_accept, 1, "only `b` is accept/accept");
+    assert_eq!(
+        cells.fatal,
+        vec!["unit=e pin=reject:invalidProj fln=accepted:".to_string()],
+        "exactly the pin-rejected-but-accepted row is fatal"
+    );
+    assert_eq!(
+        cells.inconclusive.len(),
+        1,
+        "the inconclusive row is its own cell: never agreement, never a rejection"
+    );
+    assert!(
+        cells.inconclusive[0].starts_with("unit=c "),
+        "and it is `c`, the pin-rejected inconclusive"
+    );
+    assert_eq!(
+        cells.other.len(),
+        1,
+        "the pin-accepted-but-rejected row is a finding, not agreement"
+    );
+    assert!(cells.other[0].starts_with("unit=d "));
+
+    assert!(join_bemc_rows(&judged[..4], &table).is_err());
+    let mut duplicated = judged;
+    duplicated[4].lead = duplicated[0].lead.clone();
+    assert!(
+        join_bemc_rows(&duplicated, &table).is_err(),
+        "a duplicate cannot substitute for a missing name even at the expected count"
+    );
+    let unknown_pin =
+        HashMap::from([("a".into(), ("inconclusive".into(), "deepRecursion".into()))]);
+    let cells = join_bemc_rows(&duplicated[1..2], &unknown_pin).unwrap();
+    assert_eq!((cells.agree_reject, cells.inconclusive.len()), (0, 1));
+
+    let deferred = [BemcJudgedRow {
+        lead: "a".into(),
+        outcome: "deferred".into(),
+        message: "no independent conversion rule".into(),
+    }];
+    for (verdict, expected_deferred, expected_inconclusive) in [("reject", 1, 0), ("accept", 0, 1)]
+    {
+        let oracle = HashMap::from([("a".into(), (verdict.into(), String::new()))]);
+        let cells = join_bemc_rows(&deferred, &oracle).unwrap();
+        assert_eq!((cells.agree_reject, cells.agree_accept), (0, 0));
+        assert_eq!(
+            (cells.deferred_rejects.len(), cells.inconclusive.len()),
+            (expected_deferred, expected_inconclusive)
+        );
+    }
+
+    let missing = vec![BemcJudgedRow {
+        lead: "zz".into(),
+        outcome: "accepted".into(),
+        message: String::new(),
+    }];
+    assert!(
+        join_bemc_rows(&missing, &table).is_err(),
+        "an unjoined name is an error, never a skip"
+    );
+}
+
+#[path = "kernel_replay/bemc.rs"]
+mod bemc;
+
+/// The reject-side join (bead `fln-kernel-reject-side-at-scale-bemc`).
+/// Each engine reads the synthetic module, judges each declaration in the
+/// original import environment, and joins its answers to the pin by name.
+/// K1 must decide all cases. A definite divergence, fault, resource stop or
+/// missing row from either engine fails. For pin-rejected inputs the checker's
+/// explicit Deferred verdict is reported as uncovered. Set
+/// `FLN_BEMC_REQUIRE_COMPLETE_CHECKER=1` to require a decision there too.
+///
+/// Run with:
+///   FLN_BEMC_ROOT=<dir holding Bemc/...> \
+///   FLN_BEMC_MODULE=Bemc.Init.Data.Nat.Basic \
+///   cargo test -p fln-conformance --test kernel_replay \
+///     bemc_synthetic_module_pin_and_kernel_verdicts_join -- --ignored --exact --nocapture
+#[ignore = "cost: decodes the synthetic module's real import closure; on-demand reject-side join lane (bead fln-kernel-reject-side-at-scale-bemc)"]
+#[test]
+fn bemc_synthetic_module_pin_and_kernel_verdicts_join() {
+    let chosen = std::env::var("FLN_BEMC_MODULE")
+        .expect("FLN_BEMC_MODULE must name one synthetic Bemc.* module");
+    let bemc_root = std::env::var("FLN_BEMC_ROOT")
+        .expect("FLN_BEMC_ROOT must name the generator's output root");
+    let reference_lib =
+        reference_lib().expect("pinned toolchain required for the reject-side join");
+    let roots = chosen_set_roots_with_bemc(&reference_lib);
+    let inventory = closure_inventory(&roots, &chosen)
+        .unwrap_or_else(|error| panic!("{chosen}: closure inventory failed: {error}"));
+    assert!(
+        inventory.missing_imports.is_empty(),
+        "{chosen}: closure has unresolved imports: {:?}",
+        inventory.missing_imports
+    );
+    let tsv_path = PathBuf::from(&bemc_root)
+        .join(chosen.replace('.', "/"))
+        .with_extension("tsv");
+    let table = std::fs::read_to_string(&tsv_path).unwrap_or_else(|error| {
+        panic!("read the pin verdict table {}: {error}", tsv_path.display())
+    });
+    let mut pin_verdicts: HashMap<String, (String, String)> = HashMap::new();
+    for line in table.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert!(
+            fields.len() == 5,
+            "verdict table row must have five fields, got {}: {line:?}",
+            fields.len()
+        );
+        assert!(
+            matches!(fields[3], "accept" | "reject" | "inconclusive"),
+            "unknown pin verdict: {line:?}"
+        );
+        assert!(
+            pin_verdicts
+                .insert(
+                    fields[1].to_string(),
+                    (fields[3].to_string(), fields[4].to_string()),
+                )
+                .is_none(),
+            "duplicate pin verdict: {line:?}"
+        );
+    }
+    assert!(
+        !pin_verdicts.is_empty(),
+        "an empty verdict table is a broken generator run, not a clean join"
+    );
+
+    // Use the same explicit kernel stack floor as the positive replay lane.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(KERNEL_REPLAY_WORKER_STACK_BYTES)
+            .spawn_scoped(scope, || bemc::judge(&inventory, &chosen, &pin_verdicts))
+            .expect("spawn reject-side worker")
+            .join()
+            .expect("reject-side worker must complete");
+    });
 }
 
 fn validate_leanchecker_authority_contract(script: &str, findings: &str) -> Result<(), String> {

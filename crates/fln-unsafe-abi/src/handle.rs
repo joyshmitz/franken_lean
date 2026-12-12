@@ -25,6 +25,17 @@ use crate::rc::{self, Header};
 use crate::shadow;
 use crate::tagged;
 
+pub mod fs;
+pub mod stdout_capture;
+
+/// Flush native writes to the process stdout before a host publishes through
+/// its own stdout buffer. Thread-local stream overrides and other files are
+/// untouched. An error retains any bytes the OS already accepted; no action is
+/// repeated and no logical IO result or declaration authority is produced.
+pub fn flush_native_stdout() -> std::io::Result<()> {
+    crate::stdio::flush_native_stdout()
+}
+
 /// Boxed-convention function types for the callable-closure constructors: every
 /// parameter and the result are `lean_object*`, per the pin's `m_fun` contract
 /// (`lean.h:211-217`; apply arms `apply.cpp:101-460`).
@@ -62,6 +73,80 @@ unsafe extern "C" fn counting_foreach(_data: *mut c_void, _fn: *mut LeanObject) 
 /// An owned CompatHeap reference (or boxed scalar). See the module invariant.
 pub struct Obj(*mut LeanObject);
 
+/// Bounded stdout callback failures. Invalid inputs are rejected before the
+/// write. The other variants describe a completed write attempt: their byte
+/// count is exactly what fwrite reported, not an OS-flush or rollback promise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdioPutStrError {
+    InvalidCallback,
+    InvalidString,
+    InvalidWorld,
+    Capture(stdout_capture::StdoutCaptureError),
+    UnrepresentableWrite { errno: i32, bytes_written: usize },
+    MalformedResult { bytes_written: usize },
+}
+
+/// Typed refusal returned by [`Obj::try_apply_native`] (FL-INV-07).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeApplyError {
+    /// Application requires at least one argument.
+    EmptyArgs,
+    /// Callee is not a closure object.
+    NotCallable,
+    /// Callee is a non-callable layout shell (`m_fun == dangling`).
+    UnboundShellClosure,
+    /// Callee is one of the four unreviewed `IO.FS.Stream` methods still
+    /// quarantined from general VM application.
+    QuarantinedStdioClosure,
+    /// A re-entrant native->VM closure callback latched a typed fault.
+    CallbackFault(crate::vm_trampoline::VmTrampolineFault),
+}
+
+/// Binary `Nat` operations bound directly to Marrow's exported `lean_nat_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiNatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Land,
+    Lor,
+    Xor,
+    Gcd,
+    ShiftLeft,
+    ShiftRight,
+    Pow,
+}
+
+/// `Nat` order/equality comparisons bound to Marrow's exported `lean_nat_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiNatCmp {
+    Eq,
+    Le,
+    Lt,
+}
+
+/// Binary signed `Int` operations bound directly to Marrow's exported `lean_int_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiIntBinOp {
+    Add,
+    Sub,
+    Mul,
+    TDiv,
+    TMod,
+    EDiv,
+    EMod,
+}
+
+/// Signed `Int` comparisons bound to Marrow's exported `lean_int_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiIntCmp {
+    Eq,
+    Le,
+    Lt,
+}
+
 // The single allowance for this module: every method body below manipulates
 // raw membrane objects under the documented linear-ownership invariant.
 
@@ -83,6 +168,14 @@ fn assert_scalar_bounds(h: &crate::rc::Header, byte_off: usize, size: usize) {
         "scalar access at byte offset {byte_off} with size {size} escapes the \
          ctor scalar area [{floor}, {extent})"
     );
+}
+
+fn sarray_allocation_fits(element_size: u8, capacity: usize) -> bool {
+    element_size != 0
+        && capacity
+            .checked_mul(usize::from(element_size))
+            .and_then(|bytes| bytes.checked_add(size_of::<crate::layout::LeanSarrayObject>()))
+            .is_some_and(|bytes| bytes <= isize::MAX as usize)
 }
 
 // UNSAFE-LEDGER: FLN-UL-0049
@@ -154,6 +247,24 @@ impl Obj {
         }
     }
 
+    /// Append an owned element, reusing an exclusive array's spare capacity.
+    ///
+    /// Shared arrays use the membrane's copy-on-write path, so retained aliases
+    /// keep their original contents. Invalid categories or inconsistent headers
+    /// return both owned inputs without transferring either reference.
+    pub fn try_array_push(self, value: Obj) -> Result<Obj, (Obj, Obj)> {
+        if self.try_array_view().is_none() {
+            return Err((self, value));
+        }
+        // The existing export consumes both references and returns one owned
+        // array. Transferring them without a retain preserves exclusivity; the
+        // export alone decides whether to grow, copy, or reuse its allocation.
+        Ok(Obj(export::export_lean_array_push(
+            self.into_raw(),
+            value.into_raw(),
+        )))
+    }
+
     /// Scalar array over raw bytes (`elem_size` recorded in `m_other`).
     pub fn mk_sarray(elem_size: u8, data: &[u8]) -> Obj {
         assert!(elem_size > 0 && data.len().is_multiple_of(usize::from(elem_size)));
@@ -167,14 +278,146 @@ impl Obj {
         }
     }
 
+    /// Append a byte, preserving an exclusive byte array's spare capacity.
+    ///
+    /// The borrowed header check performs no payload copy. Wrong categories,
+    /// element widths, or inconsistent headers return the original owned
+    /// handle. Shared arrays follow the existing export's copy-on-write path.
+    pub fn try_byte_array_push(self, value: u8) -> Result<Obj, Obj> {
+        if !matches!(self.try_borrow_sarray_view(), Some((1, _, _, _))) {
+            return Err(self);
+        }
+        Ok(Obj(export::export_lean_byte_array_push(
+            self.into_raw(),
+            value,
+        )))
+    }
+
+    /// Replace one scalar-array element, reusing exclusive storage.
+    ///
+    /// The supplied bytes must match the array's element width exactly. Shared,
+    /// persistent and MT arrays copy their initialized payload and retain spare
+    /// capacity. Invalid layouts, indices or widths return the original handle
+    /// before any mutation or reference transfer.
+    pub fn try_sarray_set(self, index: usize, value: &[u8]) -> Result<Obj, Obj> {
+        let Some((width, size, capacity, _)) = self.try_borrow_sarray_view() else {
+            return Err(self);
+        };
+        if index >= size
+            || value.len() != usize::from(width)
+            || !sarray_allocation_fits(width, capacity)
+        {
+            return Err(self);
+        }
+        let array = if self.header().rc == 1 {
+            self
+        } else {
+            // SAFETY: the checked header has size <= capacity and allocation
+            // arithmetic fits isize. Copy only initialized bytes into distinct
+            // fresh storage; self releases its own reference afterwards.
+            unsafe {
+                let copy = object::alloc_sarray(width, size, capacity);
+                let (_, _, _, source) = object::sarray_fields(self.0);
+                let (_, _, _, destination) = object::sarray_fields(copy);
+                core::ptr::copy_nonoverlapping(source, destination, size * usize::from(width));
+                Obj(copy)
+            }
+        };
+        // SAFETY: index < size and value is exactly one element wide. The
+        // destination is exclusively owned. A slice borrowing an alias of the
+        // input keeps it shared, so that case took the distinct-copy branch.
+        unsafe {
+            let (_, _, _, destination) = object::sarray_fields(array.0);
+            core::ptr::copy_nonoverlapping(
+                value.as_ptr(),
+                destination.add(index * usize::from(width)),
+                value.len(),
+            );
+        }
+        Ok(array)
+    }
+
+    /// Copy a bounded source slice into an owned byte-array destination.
+    ///
+    /// Source offsets beyond the end leave the destination unchanged; lengths
+    /// clamp to the source remainder and destination offsets clamp to its end.
+    /// The native export preserves exclusive capacity and copies shared inputs,
+    /// including when source and destination are aliases of the same array.
+    pub fn try_byte_array_copy_slice(
+        self,
+        source: &Obj,
+        source_offset: usize,
+        destination_offset: usize,
+        length: usize,
+        exact: bool,
+    ) -> Result<Obj, Obj> {
+        let Some((1, source_size, source_capacity, _)) = source.try_borrow_sarray_view() else {
+            return Err(self);
+        };
+        let Some((1, size, capacity, _)) = self.try_borrow_sarray_view() else {
+            return Err(self);
+        };
+        if !sarray_allocation_fits(1, source_capacity) || !sarray_allocation_fits(1, capacity) {
+            return Err(self);
+        }
+        if source_offset > source_size {
+            return Ok(self);
+        }
+        let length = length.min(source_size - source_offset);
+        let destination_offset = destination_offset.min(size);
+        let Some(end) = destination_offset.checked_add(length) else {
+            return Err(self);
+        };
+        let new_size = size.max(end);
+        let new_capacity = if new_size <= capacity {
+            capacity
+        } else if exact {
+            new_size
+        } else {
+            let Some(doubled) = new_size.checked_mul(2) else {
+                return Err(self);
+            };
+            doubled
+        };
+        if !sarray_allocation_fits(1, new_capacity) {
+            return Err(self);
+        }
+        // The validated sizes and clamped offsets fit the small-Nat payload.
+        // Source stays borrowed until the export returns; an aliased destination
+        // therefore has at least two references and must copy before writing.
+        Ok(Obj(export::export_lean_byte_array_copy_slice(
+            source.0,
+            tagged::boxi(source_offset),
+            self.into_raw(),
+            tagged::boxi(destination_offset),
+            tagged::boxi(length),
+            exact,
+        )))
+    }
+
+    /// Append a Float, preserving exclusive capacity and shared snapshots.
+    ///
+    /// The checked eight-byte element width authenticates the native FloatArray
+    /// representation before the existing COW export consumes this handle.
+    /// Invalid categories and headers return the original owned handle.
+    pub fn try_float_array_push(self, value: f64) -> Result<Obj, Obj> {
+        if !matches!(self.try_borrow_sarray_view(), Some((8, _, _, _))) {
+            return Err(self);
+        }
+        Ok(Obj(export::export_lean_float_array_push(
+            self.into_raw(),
+            value,
+        )))
+    }
+
     /// Closure shell (function pointer dangling; layout/RC suites only). A
-    /// shell must never reach [`Obj::apply`] — the callable constructors are
-    /// the `mk_closure_fn*` family, where the arity comes from the TYPE.
+    /// shell must never reach [`Obj::apply`] — callable closures are built via
+    /// [`Obj::mk_vm_closure`], [`crate::plugin::NativePlugin::bind_boxed_closure`],
+    /// or the `mk_closure_fn*` family.
     pub fn mk_closure(arity: u16, fixed: Vec<Obj>) -> Obj {
         // SAFETY: fresh allocation; fixed slots initialized with owned refs;
         // the dangling fun pointer is inert layout data — the apply machinery
-        // (export.rs `apply_core`, 83r slice 4) is only reachable through the
-        // typed `mk_closure_fn*` constructors below.
+        // (export.rs `apply_core`, 83r slice 4) refuses dangling shells.
         unsafe {
             let o = object::alloc_closure(
                 core::ptr::dangling_mut::<c_void>(),
@@ -186,6 +429,47 @@ impl Obj {
             }
             Obj(o)
         }
+    }
+
+    /// Callable Golem VM closure backed by a real `extern "C"` trampoline
+    /// matching `arity` (bead `franken_lean-z8j.1.24`). `fixed[0]` holds the
+    /// tagged VM function-table word; native C code calling `lean_apply_*`
+    /// re-enters the active thread-local VM handler seamlessly.
+    pub fn mk_vm_closure(arity: u16, fixed: Vec<Obj>) -> Obj {
+        assert!(arity >= 1, "VM closure arity must be at least 1");
+        assert!(
+            !fixed.is_empty() && fixed[0].is_scalar(),
+            "VM closure fixed[0] must carry the scalar function target word"
+        );
+        assert!(
+            fixed.len() < usize::from(arity),
+            "VM closure must leave at least one open argument slot"
+        );
+        let trampoline = crate::vm_trampoline::trampoline_for_arity(arity);
+        // SAFETY: fresh closure allocation; `trampoline` is a real static
+        // `extern "C"` function matching Lean's boxed calling convention for
+        // `arity`; every fixed slot is initialized with an owned reference.
+        unsafe {
+            let o = object::alloc_closure(
+                trampoline,
+                arity,
+                u16::try_from(fixed.len()).expect("num_fixed"),
+            );
+            for (i, f) in fixed.into_iter().enumerate() {
+                object::closure_set(o, i, f.into_raw());
+            }
+            Obj(o)
+        }
+    }
+
+    /// Wrap an owned raw `lean_object*` pointer transferred across the crate-internal
+    /// ABI boundary into a linear RAII [`Obj`].
+    ///
+    /// # Safety
+    /// `raw` must be either a valid tagged scalar or a live membrane object
+    /// carrying one owned RC reference transferred to this handle.
+    pub(crate) unsafe fn from_raw(raw: *mut LeanObject) -> Obj {
+        Obj(raw)
     }
 
     /// Callable unary closure. The arity is derived from the function TYPE, so
@@ -237,7 +521,6 @@ impl Obj {
     /// arguments (the erased-proof arm). Consumes `self` and every argument;
     /// panics on an empty argument list (an application of nothing is a
     /// caller bug, not a runtime state).
-    #[allow(dead_code)]
     pub(crate) fn apply(self, args: Vec<Obj>) -> Obj {
         assert!(!args.is_empty(), "apply needs at least one argument");
         let mut f = self.into_raw();
@@ -258,6 +541,212 @@ impl Obj {
         }
         raw.clear();
         Obj(f)
+    }
+
+    /// True when `self` is a Golem VM closure backed by one of Marrow's real
+    /// `extern "C"` VM trampolines (never a dangling layout shell).
+    pub fn is_vm_trampoline_closure(&self) -> bool {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return false;
+        }
+        // SAFETY: live closure object per tag check above; `fun` is inspected
+        // only by pointer equality and never dereferenced.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        crate::vm_trampoline::is_vm_trampoline(fun)
+    }
+
+    /// True when `self` is a callable native closure (excluding layout shells,
+    /// VM trampolines, and `IO.FS.Stream` method closures whose stream/capture
+    /// contracts are enforced on dedicated stdio paths).
+    pub fn is_callable_native_closure(&self) -> bool {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return false;
+        }
+        // SAFETY: live closure object per tag check above; `fun` is inspected
+        // only by pointer equality and never dereferenced.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        fun != core::ptr::dangling_mut::<c_void>()
+            && !crate::vm_trampoline::is_vm_trampoline(fun)
+            && !crate::stdio::is_stdio_stream_closure(fun)
+    }
+
+    /// Apply any callable closure (native plugin closure, `mk_closure_fn*`, or
+    /// VM-trampoline closure) to `args` through Lean's exported `lean_apply_*`
+    /// ABI. Refuses empty args, non-closures, dangling shells, and `IO.FS.Stream`
+    /// method closures without invoking any function pointer, and surfaces any
+    /// [`crate::vm_trampoline::VmTrampolineFault`] latched during nested
+    /// native->VM callbacks inside this invocation's isolated fault scope.
+    pub fn try_apply_native(self, args: Vec<Obj>) -> Result<Obj, NativeApplyError> {
+        if args.is_empty() {
+            return Err(NativeApplyError::EmptyArgs);
+        }
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return Err(NativeApplyError::NotCallable);
+        }
+        // SAFETY: live closure object per tag check above.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        if fun == core::ptr::dangling_mut::<c_void>() {
+            return Err(NativeApplyError::UnboundShellClosure);
+        }
+        if crate::stdio::is_stdio_stream_closure(fun) {
+            return Err(NativeApplyError::QuarantinedStdioClosure);
+        }
+        let fault_scope = crate::vm_trampoline::ScopedFaultIsolation::enter();
+        let result = self.apply(args);
+        if let Some(fault) = fault_scope.finish() {
+            drop(result);
+            return Err(NativeApplyError::CallbackFault(fault));
+        }
+        Ok(result)
+    }
+
+    fn assert_nat_operand(&self) {
+        if self.is_scalar() {
+            return;
+        }
+        assert!(
+            self.obj_tag() == usize::from(crate::contract::TAG_MPZ),
+            "ABI Nat operation requires scalar or mpz object, got tag {}",
+            self.obj_tag()
+        );
+        // SAFETY: tag checked to be `TAG_MPZ` directly above.
+        let (_, size, _, _) = unsafe { object::mpz_fields(self.0) };
+        assert!(size >= 0, "ABI Nat operation requires non-negative mpz");
+    }
+
+    fn assert_int_operand(&self) {
+        if self.is_scalar() {
+            return;
+        }
+        assert!(
+            self.obj_tag() == usize::from(crate::contract::TAG_MPZ),
+            "ABI Int operation requires scalar or mpz object, got tag {}",
+            self.obj_tag()
+        );
+    }
+
+    /// Execute a binary `Nat` operation through Marrow's single-source-of-truth
+    /// exported `lean_nat_*` ABI (bead `franken_lean-z8j.1.24`). Both operands
+    /// are borrowed; the result is a fresh normalized owned [`Obj`].
+    pub fn abi_nat_binop(&self, op: AbiNatBinOp, other: &Obj) -> Obj {
+        self.assert_nat_operand();
+        other.assert_nat_operand();
+        let raw = match op {
+            AbiNatBinOp::Add => export::nat_add_abi(self.0, other.0),
+            AbiNatBinOp::Sub => export::nat_sub_abi(self.0, other.0),
+            AbiNatBinOp::Mul => export::nat_mul_abi(self.0, other.0),
+            AbiNatBinOp::Div => export::nat_div_abi(self.0, other.0),
+            AbiNatBinOp::Mod => export::nat_mod_abi(self.0, other.0),
+            AbiNatBinOp::Land => export::nat_land_abi(self.0, other.0),
+            AbiNatBinOp::Lor => export::nat_lor_abi(self.0, other.0),
+            AbiNatBinOp::Xor => export::nat_xor_abi(self.0, other.0),
+            AbiNatBinOp::Gcd => export::export_lean_nat_gcd(self.0, other.0),
+            AbiNatBinOp::ShiftLeft => export::export_lean_nat_shiftl(self.0, other.0),
+            AbiNatBinOp::ShiftRight => export::nat_shiftr_abi(self.0, other.0),
+            AbiNatBinOp::Pow => export::export_lean_nat_pow(self.0, other.0),
+        };
+        Obj(raw)
+    }
+
+    /// Compare two `Nat` objects through Marrow's exported `lean_nat_big_*` ABI.
+    pub fn abi_nat_cmp(&self, op: AbiNatCmp, other: &Obj) -> bool {
+        self.assert_nat_operand();
+        other.assert_nat_operand();
+        match op {
+            AbiNatCmp::Eq => export::nat_eq_abi(self.0, other.0),
+            AbiNatCmp::Le => export::nat_le_abi(self.0, other.0),
+            AbiNatCmp::Lt => export::nat_lt_abi(self.0, other.0),
+        }
+    }
+
+    /// Compute `Nat.log2` through Marrow's exported `lean_nat_log2` ABI.
+    pub fn abi_nat_log2(&self) -> Obj {
+        self.assert_nat_operand();
+        Obj(export::export_lean_nat_log2(self.0))
+    }
+
+    /// Execute a binary signed `Int` operation through Marrow's exported
+    /// `lean_int_big_*` ABI. Both operands are borrowed; returns owned [`Obj`].
+    pub fn abi_int_binop(&self, op: AbiIntBinOp, other: &Obj) -> Obj {
+        self.assert_int_operand();
+        other.assert_int_operand();
+        let raw = match op {
+            AbiIntBinOp::Add => export::int_add_abi(self.0, other.0),
+            AbiIntBinOp::Sub => export::int_sub_abi(self.0, other.0),
+            AbiIntBinOp::Mul => export::int_mul_abi(self.0, other.0),
+            AbiIntBinOp::TDiv => export::int_div_abi(self.0, other.0),
+            AbiIntBinOp::TMod => export::int_mod_abi(self.0, other.0),
+            AbiIntBinOp::EDiv => export::int_ediv_abi(self.0, other.0),
+            AbiIntBinOp::EMod => export::int_emod_abi(self.0, other.0),
+        };
+        Obj(raw)
+    }
+
+    /// Negate a signed `Int` through Marrow's exported `lean_int_big_neg` ABI.
+    pub fn abi_int_neg(&self) -> Obj {
+        self.assert_int_operand();
+        Obj(export::int_neg_abi(self.0))
+    }
+
+    /// Compare two signed `Int` objects through Marrow's exported `lean_int_big_*` ABI.
+    pub fn abi_int_cmp(&self, op: AbiIntCmp, other: &Obj) -> bool {
+        self.assert_int_operand();
+        other.assert_int_operand();
+        match op {
+            AbiIntCmp::Eq => export::int_eq_abi(self.0, other.0),
+            AbiIntCmp::Le => export::int_le_abi(self.0, other.0),
+            AbiIntCmp::Lt => export::int_lt_abi(self.0, other.0),
+        }
+    }
+
+    /// Non-negativity predicate through Marrow's exported `lean_int_big_nonneg` ABI.
+    pub fn abi_int_nonneg(&self) -> bool {
+        self.assert_int_operand();
+        export::int_nonneg_abi(self.0)
+    }
+
+    /// Append `other` (borrowed) onto `self` (owned) through Marrow's exported
+    /// `lean_string_append` ABI, reusing exclusive capacity in-place. Returns
+    /// `None` without mutating if either operand is not a canonical `String`.
+    pub fn try_string_append(self, other: &Obj) -> Option<Obj> {
+        if self.is_scalar()
+            || other.is_scalar()
+            || self.obj_tag() != usize::from(crate::contract::TAG_STRING)
+            || other.obj_tag() != usize::from(crate::contract::TAG_STRING)
+        {
+            return None;
+        }
+        // SAFETY: both tags verified `TAG_STRING`; check non-empty NUL-terminated
+        // salient size before crossing into `export_lean_string_append`.
+        let (s1_ok, s2_ok) = unsafe {
+            let (n1, c1, _, b1) = object::string_fields(self.0);
+            let (n2, c2, _, b2) = object::string_fields(other.0);
+            (
+                n1 >= 1 && n1 <= c1 && b1.get(n1 - 1) == Some(&0),
+                n2 >= 1 && n2 <= c2 && b2.get(n2 - 1) == Some(&0),
+            )
+        };
+        if !s1_ok || !s2_ok {
+            return None;
+        }
+        Some(Obj(export::export_lean_string_append(
+            self.into_raw(),
+            other.0,
+        )))
+    }
+
+    /// Compute Lean's MurmurHash64A string hash through Marrow's exported
+    /// `lean_string_hash` ABI. Returns `None` if `self` is not a canonical `String`.
+    pub fn try_string_hash(&self) -> Option<u64> {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_STRING) {
+            return None;
+        }
+        // SAFETY: tag verified `TAG_STRING`; check non-empty NUL-terminated size.
+        let ok = unsafe {
+            let (n, cap, _, bytes) = object::string_fields(self.0);
+            n >= 1 && n <= cap && bytes.get(n - 1) == Some(&0)
+        };
+        ok.then(|| export::export_lean_string_hash(self.0))
     }
 
     /// `IO.Ref` cell; consumes the value.
@@ -457,23 +946,79 @@ impl Obj {
         unsafe { object::ctor_get_scalar::<u64>(self.0, byte_off) }
     }
 
-    /// Fallible string view `(size, capacity, length, bytes-with-NUL)`.
+    /// Copy a 32-bit constructor scalar, refusing non-constructors and offsets
+    /// outside their scalar storage. The width matters for boxed `Float32`:
+    /// its four payload bytes must not depend on the allocation's padding.
+    pub fn try_ctor_scalar_u32(&self, byte_off: usize) -> Option<u32> {
+        if !self.has_scalar_storage(byte_off, size_of::<u32>()) {
+            return None;
+        }
+        // SAFETY: has_scalar_storage checked the tag, object-field boundary,
+        // and complete scalar extent before the existing membrane read.
+        Some(unsafe { object::ctor_get_scalar::<u32>(self.0, byte_off) })
+    }
+
+    /// Copy a 64-bit constructor scalar with the same fallible bounds contract
+    /// as [`Self::try_ctor_scalar_u32`]. No pointer or borrowed storage escapes.
+    pub fn try_ctor_scalar_u64(&self, byte_off: usize) -> Option<u64> {
+        if !self.has_scalar_storage(byte_off, size_of::<u64>()) {
+            return None;
+        }
+        // SAFETY: the complete scalar read is inside a live constructor's
+        // scalar storage; the returned integer is a plain value copy.
+        Some(unsafe { object::ctor_get_scalar::<u64>(self.0, byte_off) })
+    }
+
+    fn has_scalar_storage(&self, byte_off: usize, width: usize) -> bool {
+        if self.is_scalar() {
+            return false;
+        }
+        let header = self.header();
+        let floor = usize::from(header.other) * size_of::<*mut LeanObject>();
+        // The constructor allocator initializes its final padded word, so the
+        // aligned header extent contains initialized bytes after mk_ctor's
+        // explicit payload too. Foreign-memory validation is a separate door.
+        let extent = usize::from(header.cs_sz).saturating_sub(size_of::<LeanObject>());
+        header.tag <= TAG_MAX_CTOR_TAG
+            && byte_off >= floor
+            && byte_off.checked_add(width).is_some_and(|end| end <= extent)
+    }
+
+    /// Borrow a string view `(size, capacity, length, bytes-with-NUL)`.
     ///
     /// Returns `None` when the handle is not a string or the header is
     /// inconsistent (`m_size == 0`, `m_size` past `m_capacity`, missing
-    /// NUL). Product paths that accept untrusted objects must use this;
-    /// [`string_view`] still asserts. Inflating both `m_size` and
-    /// `m_capacity` past the minted allocation remains outside this check
-    /// (same residual as [`try_mpz_view`]): the test plants `m_size` only,
-    /// so Drop still frees with the real `m_capacity`.
-    pub fn try_string_view(&self) -> Option<(usize, usize, usize, Vec<u8>)> {
+    /// NUL). The returned bytes alias the immutable ABI buffer and remain
+    /// valid only while this handle is borrowed. There is no allocation,
+    /// copy, UTF-8 scan, or ownership transfer: callers can check their byte
+    /// allowance before validating the text or creating an owned copy.
+    /// `length` is the recorded character count, not a verified count.
+    ///
+    /// Inflating both `m_size` and `m_capacity` past the minted allocation
+    /// remains outside this check (same residual as [`Self::try_mpz_view`]):
+    /// the test plants `m_size` only, so Drop still frees with the real
+    /// `m_capacity`.
+    ///
+    /// The byte slice cannot outlive its owning handle:
+    ///
+    /// ```compile_fail
+    /// use fln_unsafe_abi::handle::Obj;
+    /// let bytes = {
+    ///     let value = Obj::mk_string("borrowed");
+    ///     value.try_borrow_string_view().unwrap().3
+    /// };
+    /// assert_eq!(bytes, b"borrowed\0");
+    /// ```
+    pub fn try_borrow_string_view(&self) -> Option<(usize, usize, usize, &[u8])> {
         if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_STRING) {
             return None;
         }
         // SAFETY: tag is TAG_STRING, so the object is a LeanStringObject.
         // `m_size <= m_capacity` is the inline-buffer law: the minted
-        // data area is `m_capacity` bytes. Copying `m_size` after that
-        // check cannot run past the header's own capacity claim.
+        // data area is `m_capacity` bytes. Reading `m_size` after that
+        // check cannot run past the header's own capacity claim. The live
+        // owning &self keeps the immutable allocation alive for the slice's
+        // complete lifetime; no raw pointer or unconstrained borrow escapes.
         unsafe {
             let s = self.0.cast::<crate::layout::LeanStringObject>();
             let size = (&raw const (*s).m_size).read();
@@ -483,12 +1028,23 @@ impl Obj {
                 return None;
             }
             let data = (&raw const (*s).m_data).cast::<u8>();
-            let copy = core::slice::from_raw_parts(data, size).to_vec();
-            if copy[size - 1] != 0 {
+            let bytes = core::slice::from_raw_parts(data, size);
+            if bytes[size - 1] != 0 {
                 return None;
             }
-            Some((size, cap, len, copy))
+            Some((size, cap, len, bytes))
         }
+    }
+
+    /// Copy a fallible string view `(size, capacity, length, bytes-with-NUL)`.
+    ///
+    /// Uses [`Self::try_borrow_string_view`]'s category, header, and terminator
+    /// checks before allocating the copy. Resource-bounded callers should use
+    /// that borrowed view to check their allowance before copying; this
+    /// convenience observer retains its original owned-byte behavior.
+    pub fn try_string_view(&self) -> Option<(usize, usize, usize, Vec<u8>)> {
+        self.try_borrow_string_view()
+            .map(|(size, cap, len, bytes)| (size, cap, len, bytes.to_vec()))
     }
 
     /// String salient facts `(size, capacity, length, bytes-with-NUL)`.
@@ -557,6 +1113,91 @@ impl Obj {
         self.try_array_view().expect("array header is consistent")
     }
 
+    /// Consume an array and replace one element, copying only when shared.
+    /// A bad carrier or index is refused before touching any slot.
+    pub fn try_array_set(self, index: usize, value: Obj) -> Option<Obj> {
+        let (size, capacity) = self.try_array_view()?;
+        if index >= size {
+            return None;
+        }
+        let array = self.exclusive_array(size, capacity)?;
+        // SAFETY: the array is exclusively owned and index < size. Transfer
+        // the old slot into an Obj before initializing it with the new owned
+        // reference; dropping the old Obj releases exactly that slot's ref.
+        unsafe {
+            let old = Obj(object::array_get(array.0, index));
+            object::array_set_core(array.0, index, value.into_raw());
+            drop(old);
+        }
+        Some(array)
+    }
+
+    /// Consume an array and remove its last element, reusing exclusive storage.
+    /// Empty arrays retain their identity and capacity.
+    pub fn try_array_pop(self) -> Option<Obj> {
+        let (size, capacity) = self.try_array_view()?;
+        if size == 0 {
+            return Some(self);
+        }
+        let array = self.exclusive_array(size, capacity)?;
+        // SAFETY: the last slot is initialized and exclusively owned. Remove
+        // it from the live range before releasing its reference, so the array
+        // destructor can never release the removed child a second time.
+        unsafe {
+            let old = Obj(object::array_get(array.0, size - 1));
+            (*array.0.cast::<crate::layout::LeanArrayObject>()).m_size = size - 1;
+            drop(old);
+        }
+        Some(array)
+    }
+
+    /// Consume an array and exchange two in-bounds slots. Shared arrays copy;
+    /// an equal-index exchange returns the original handle without allocation.
+    pub fn try_array_swap(self, first: usize, second: usize) -> Option<Obj> {
+        let (size, capacity) = self.try_array_view()?;
+        if first >= size || second >= size {
+            return None;
+        }
+        if first == second {
+            return Some(self);
+        }
+        let array = self.exclusive_array(size, capacity)?;
+        // SAFETY: distinct initialized slots of one exclusive array exchange
+        // their owned references. Neither reference is cloned or released.
+        unsafe {
+            let left = object::array_get(array.0, first);
+            let right = object::array_get(array.0, second);
+            object::array_set_core(array.0, first, right);
+            object::array_set_core(array.0, second, left);
+        }
+        Some(array)
+    }
+
+    /// Called only after the array header has been validated. MT and persistent
+    /// references are never exclusive, even when this is their only Obj handle.
+    /// Like `lean_copy_expand_array(a, false)`, a copy keeps spare capacity.
+    fn exclusive_array(self, size: usize, capacity: usize) -> Option<Obj> {
+        if self.header().rc == 1 {
+            return Some(self);
+        }
+        let bytes = size_of::<crate::layout::LeanArrayObject>()
+            .checked_add(size_of::<*mut LeanObject>().checked_mul(capacity)?)?;
+        if bytes > isize::MAX as usize {
+            return None;
+        }
+        let items: Vec<_> = (0..size).map(|index| self.array_child(index)).collect();
+        // SAFETY: the validated header has size <= capacity, and allocation
+        // arithmetic is checked above. Every initialized source slot supplies
+        // one retained reference; spare slots stay outside the live range.
+        unsafe {
+            let array = object::alloc_array(size, capacity);
+            for (index, item) in items.into_iter().enumerate() {
+                object::array_set_core(array, index, item.into_raw());
+            }
+            Some(Obj(array))
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn plant_array_size(&self, size: usize) {
         assert!(self.obj_tag() == usize::from(crate::contract::TAG_ARRAY));
@@ -577,7 +1218,7 @@ impl Obj {
         }
     }
 
-    /// Fallible sarray view `(elem_size, size, capacity, live-bytes)`.
+    /// Borrow an sarray view `(elem_size, size, capacity, live-bytes)`.
     ///
     /// Returns `None` when the handle is not a scalar array, `m_other`
     /// (element size) is 0, `m_size` is past `m_capacity`, or
@@ -587,25 +1228,47 @@ impl Obj {
     /// `m_size` and `m_capacity` past the minted allocation remains
     /// outside this check (same residual as [`try_array_view`]): the
     /// test plants `m_size` only, so Drop still frees with the real
-    /// `m_capacity`.
-    pub fn try_sarray_view(&self) -> Option<(u8, usize, usize, Vec<u8>)> {
+    /// `m_capacity`. The immutable slice borrows this owning handle; there is
+    /// no allocation or reference transfer, and no spare capacity is exposed.
+    /// Callers can check a byte allowance before scanning or copying data.
+    ///
+    /// ```compile_fail
+    /// use fln_unsafe_abi::handle::Obj;
+    /// let bytes = {
+    ///     let value = Obj::mk_sarray(1, b"borrowed");
+    ///     value.try_borrow_sarray_view().unwrap().3
+    /// };
+    /// assert_eq!(bytes, b"borrowed");
+    /// ```
+    pub fn try_borrow_sarray_view(&self) -> Option<(u8, usize, usize, &[u8])> {
         if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_SCALAR_ARRAY) {
             return None;
         }
         // SAFETY: tag is TAG_SCALAR_ARRAY, so the object is a
         // LeanSarrayObject. `m_size <= m_capacity` is the inline-buffer
         // law: the minted data area is `m_capacity * elem_size` bytes.
-        // Copying `m_size * elem_size` after that check and the overflow
-        // check cannot run past the header's own capacity claim.
+        // Reading `m_size * elem_size` after that check and the overflow
+        // check cannot run past the header's own capacity claim. The owning
+        // &self keeps that immutable allocation live for the returned borrow.
         unsafe {
             let (elem, size, cap, data) = object::sarray_fields(self.0);
             if elem == 0 || size > cap {
                 return None;
             }
             let nbytes = size.checked_mul(usize::from(elem))?;
-            let copy = core::slice::from_raw_parts(data, nbytes).to_vec();
-            Some((elem, size, cap, copy))
+            let bytes = core::slice::from_raw_parts(data, nbytes);
+            Some((elem, size, cap, bytes))
         }
+    }
+
+    /// Copy a fallible sarray view `(elem_size, size, capacity, live-bytes)`.
+    ///
+    /// Uses [`Self::try_borrow_sarray_view`]'s category and layout checks.
+    /// Bounded consumers should use that borrowed view before allocating;
+    /// this convenience observer retains its original owned-copy behavior.
+    pub fn try_sarray_view(&self) -> Option<(u8, usize, usize, Vec<u8>)> {
+        self.try_borrow_sarray_view()
+            .map(|(elem, size, cap, bytes)| (elem, size, cap, bytes.to_vec()))
     }
 
     #[cfg(test)]
@@ -718,19 +1381,23 @@ impl Obj {
         }
     }
 
-    /// Inspect a non-callable closure shell and retain each fixed argument.
+    /// Inspect a Golem VM closure (trampoline-backed or legacy layout shell)
+    /// and retain each fixed argument.
     ///
-    /// `None` distinguishes a native closure carrying a real function pointer
-    /// from the shells created by [`Obj::mk_closure`]. The returned children
-    /// are fresh owned references; no raw function or object pointer escapes.
+    /// `None` distinguishes native/plugin/stdio closures from Golem VM closures
+    /// ([`Obj::mk_vm_closure`]) and layout shells ([`Obj::mk_closure`]). The
+    /// returned children are fresh owned references; no raw function or object
+    /// pointer escapes.
     pub fn closure_shell_parts(&self) -> Option<(u16, Vec<Obj>)> {
         assert!(self.obj_tag() == usize::from(crate::contract::TAG_CLOSURE));
         // SAFETY: invariant + tag assertion. The function pointer is compared
-        // only with the shell sentinel and never dereferenced. Every child is
-        // retained before an owned handle escapes.
+        // only with the shell sentinel and our static VM trampolines and never
+        // dereferenced. Every child is retained before an owned handle escapes.
         unsafe {
             let (fun, arity, num_fixed, args) = object::closure_fields(self.0);
-            if fun != core::ptr::dangling_mut::<c_void>() {
+            if fun != core::ptr::dangling_mut::<c_void>()
+                && !crate::vm_trampoline::is_vm_trampoline(fun)
+            {
                 return None;
             }
             let mut fixed = Vec::with_capacity(usize::from(num_fixed));
@@ -743,6 +1410,150 @@ impl Obj {
             }
             Some((arity, fixed))
         }
+    }
+
+    /// Retain this thread's stdout only when it is the exact six-method
+    /// native stream_of_handle carrier over one live Handle. A malformed,
+    /// foreign, or Golem-shell TLS override returns None before core can
+    /// assign private callable types to its fields.
+    pub fn stdio_stdout() -> Option<Obj> {
+        crate::stdio::checked_get_stdout().map(Obj)
+    }
+
+    /// Retain this thread's stdin only after the complete native six-method
+    /// stream and its single shared Handle have been validated under TLS borrow.
+    pub fn stdio_stdin() -> Option<Obj> {
+        crate::stdio::checked_get_stdin().map(Obj)
+    }
+
+    /// Retain this thread's stderr only after the complete native six-method
+    /// stream and its single shared Handle have been validated under TLS borrow.
+    pub fn stdio_stderr() -> Option<Obj> {
+        crate::stdio::checked_get_stderr().map(Obj)
+    }
+
+    /// Recognize exactly the native getLine callback over one live Handle.
+    pub fn is_stdio_get_line_closure(&self) -> bool {
+        // SAFETY: Obj is live; the observer checks category, pointer, arity
+        // and capture before borrowing its exact Handle, and invokes nothing.
+        unsafe { crate::stdio::stream_get_line_handle(self.0).is_some() }
+    }
+
+    /// Read through the exact native getLine callback without general native
+    /// apply. None means an unrelated callback and precedes all input effects.
+    /// Success returns the same private seven-field packet as try_file_get_line;
+    /// resource/post-read failures retain its consumed-byte observations.
+    pub fn try_stdio_get_line(
+        &self,
+        world: &Obj,
+        max_input_bytes: usize,
+        max_output_bytes: usize,
+    ) -> Result<Option<Obj>, fs::FileReadError> {
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(fs::FileReadError::InvalidWorld);
+        }
+        // SAFETY: the observer lends a live Handle from the borrowed closure.
+        // Retain before wrapping as Obj, then let ordinary RAII settle exactly
+        // that reference after the bounded call; the native pointer is not run.
+        let handle = unsafe {
+            let Some(handle) = crate::stdio::stream_get_line_handle(self.0) else {
+                return Ok(None);
+            };
+            rc::inc_ref_n(handle, 1);
+            Obj(handle)
+        };
+        handle
+            .try_file_get_line(world, max_input_bytes, max_output_bytes)
+            .map(Some)
+    }
+
+    /// Whether this is precisely Marrow's putStr callback over a live Handle.
+    /// Arbitrary native closures, shells, and other stream methods are false.
+    pub fn is_stdio_put_str_closure(&self) -> bool {
+        // SAFETY: the Obj invariant supplies a live object or scalar; the
+        // checked observer does not invoke the stored function pointer.
+        unsafe { crate::stdio::stream_put_str_handle(self.0).is_some() }
+    }
+
+    /// Apply the one reviewed native stdout callback to canonical String and
+    /// world scalar 0, borrowing all three inputs. No general closure apply
+    /// machinery is reached. Invalid input errors precede effects; an
+    /// unrepresentable write error or malformed result preserves fwrite's count.
+    ///
+    /// Ok is an owned neutral tag-0 record with exactly six object fields:
+    /// [success Bool, errorTag Nat, osCode Nat, hasFilename Bool, filename
+    /// String, details String]. Success uses [1, 0, 0, 0, "", ""]. This is
+    /// transport data, never the logical Unit, IO.Error, or EST.Out layout.
+    pub fn try_stdio_put_str(&self, text: &Obj, world: &Obj) -> Result<Obj, StdioPutStrError> {
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(StdioPutStrError::InvalidWorld);
+        }
+        if !canonical_stdio_string(text) {
+            return Err(StdioPutStrError::InvalidString);
+        }
+        if !self.is_stdio_put_str_closure() {
+            return Err(StdioPutStrError::InvalidCallback);
+        }
+        if stdout_capture::write_if_captured(self, text).map_err(StdioPutStrError::Capture)? {
+            return Ok(Obj::mk_ctor(
+                0,
+                vec![
+                    Obj::mk_nat(1),
+                    Obj::mk_nat(0),
+                    Obj::mk_nat(0),
+                    Obj::mk_nat(0),
+                    Obj::mk_string(""),
+                    Obj::mk_string(""),
+                ],
+                &[],
+            ));
+        }
+        // SAFETY: the observer checks the native callback and Handle before
+        // the primitive; canonical_stdio_string established the String law.
+        // The returned native result carries exactly one owned reference.
+        let native = unsafe { crate::stdio::checked_stream_put_str(self.0, text.0) }.map_err(
+            |(errno, bytes_written)| StdioPutStrError::UnrepresentableWrite {
+                errno,
+                bytes_written,
+            },
+        )?;
+        let (result, bytes_written) = native.ok_or(StdioPutStrError::InvalidCallback)?;
+        let result = Obj(result);
+        stdio_result_transport(&result).ok_or(StdioPutStrError::MalformedResult { bytes_written })
+    }
+
+    /// Apply a native putStr callback only to an installed memory capture.
+    ///
+    /// The returned object uses the pin's compiled `IO.Result.ok Unit` ABI,
+    /// through the same builder used by native stream writes. This differs
+    /// from [`Self::try_stdio_put_str`]'s source-adapter transport. A missing
+    /// matching capture refuses before any host write, including when the
+    /// callback contains a different stream Handle.
+    pub fn try_captured_stdio_put_str(
+        &self,
+        text: &Obj,
+        world: &Obj,
+    ) -> Result<Obj, StdioPutStrError> {
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(StdioPutStrError::InvalidWorld);
+        }
+        if !canonical_stdio_string(text) {
+            return Err(StdioPutStrError::InvalidString);
+        }
+        if !self.is_stdio_put_str_closure() {
+            return Err(StdioPutStrError::InvalidCallback);
+        }
+        if !stdout_capture::write_if_captured(self, text).map_err(StdioPutStrError::Capture)? {
+            return Err(StdioPutStrError::Capture(
+                stdout_capture::StdoutCaptureError::ScopeUnavailable,
+            ));
+        }
+        // SAFETY: the existing native result builder consumes the immortal
+        // scalar Unit and returns exactly one owned reference. No callback or
+        // host I/O is invoked; the complete write was accepted by the sink.
+        Ok(Obj(unsafe {
+            crate::stdio::io_result_mk_ok(tagged::boxi(0))
+        }))
     }
 
     /// Fallible `ST.Ref` read.
@@ -975,7 +1786,7 @@ impl Obj {
         unsafe { rc::mt_stress(self.0, threads, iters) };
     }
 
-    fn into_raw(self) -> *mut LeanObject {
+    pub(crate) fn into_raw(self) -> *mut LeanObject {
         let p = self.0;
         core::mem::forget(self);
         p
@@ -1039,6 +1850,127 @@ impl Obj {
     }
 }
 
+fn canonical_stdio_string(value: &Obj) -> bool {
+    let Some((size, _, length, bytes)) = value.try_borrow_string_view() else {
+        return false;
+    };
+    std::str::from_utf8(&bytes[..size - 1]).is_ok_and(|text| text.chars().count() == length)
+}
+
+fn native_stdio_ctor_shape(value: &Obj, tag: u8, fields: u8, scalar_bytes: usize) -> bool {
+    if value.is_scalar() {
+        return false;
+    }
+    let header = value.header();
+    let word = size_of::<usize>();
+    let expected_size =
+        (size_of::<LeanObject>() + usize::from(fields) * word + scalar_bytes).div_ceil(word) * word;
+    header.tag == tag && header.other == fields && value.byte_size() == expected_size
+}
+
+/// Decode the pinned native IO.Result and packed IO.Error layouts into a
+/// neutral transport. No native packed constructor escapes as a logical
+/// constructor: core must supply independently admitted reconstruction.
+pub(crate) fn stdio_result_transport(result: &Obj) -> Option<Obj> {
+    if result.is_scalar() || result.header().tag > 1 {
+        return None;
+    }
+    let success = result.header().tag == 0;
+    if !native_stdio_ctor_shape(result, u8::from(!success), 1, 0) {
+        return None;
+    }
+    let payload = result.try_ctor_child(0)?;
+    let (tag, code, filename, details) = if success {
+        if !payload.is_scalar() || payload.unbox() != 0 {
+            return None;
+        }
+        (0, 0, None, Obj::mk_string(""))
+    } else if payload.is_scalar() {
+        if payload.unbox() != 17 {
+            return None;
+        }
+        (17, 0, None, Obj::mk_string(""))
+    } else {
+        let tag = payload.header().tag;
+        match tag {
+            // The pin's optional-filename constructors contain two object
+            // fields followed by the unboxed UInt32 operating-system code.
+            0 | 12..=16 => {
+                if !native_stdio_ctor_shape(&payload, tag, 2, 4) {
+                    return None;
+                }
+                let option = payload.try_ctor_child(0)?;
+                let filename = if option.is_scalar() {
+                    if option.unbox() != 0 {
+                        return None;
+                    }
+                    None
+                } else {
+                    if !native_stdio_ctor_shape(&option, 1, 1, 0) {
+                        return None;
+                    }
+                    Some(option.try_ctor_child(0)?)
+                };
+                (
+                    tag,
+                    payload.try_ctor_scalar_u32(2 * size_of::<usize>())?,
+                    filename,
+                    payload.try_ctor_child(1)?,
+                )
+            }
+            // interrupted and noFileOrDirectory require a filename.
+            10 | 11 => {
+                if !native_stdio_ctor_shape(&payload, tag, 2, 4) {
+                    return None;
+                }
+                (
+                    tag,
+                    payload.try_ctor_scalar_u32(2 * size_of::<usize>())?,
+                    Some(payload.try_ctor_child(0)?),
+                    payload.try_ctor_child(1)?,
+                )
+            }
+            1..=9 => {
+                if !native_stdio_ctor_shape(&payload, tag, 1, 4) {
+                    return None;
+                }
+                (
+                    tag,
+                    payload.try_ctor_scalar_u32(size_of::<usize>())?,
+                    None,
+                    payload.try_ctor_child(0)?,
+                )
+            }
+            18 => {
+                if !native_stdio_ctor_shape(&payload, tag, 1, 0) {
+                    return None;
+                }
+                (tag, 0, None, payload.try_ctor_child(0)?)
+            }
+            _ => return None,
+        }
+    };
+    if !canonical_stdio_string(&details)
+        || filename
+            .as_ref()
+            .is_some_and(|value| !canonical_stdio_string(value))
+    {
+        return None;
+    }
+    Some(Obj::mk_ctor(
+        0,
+        vec![
+            Obj::mk_nat(usize::from(success)),
+            Obj::mk_nat(usize::from(tag)),
+            Obj::mk_nat(code as usize),
+            Obj::mk_nat(usize::from(filename.is_some())),
+            filename.unwrap_or_else(|| Obj::mk_string("")),
+            details,
+        ],
+        &[],
+    ))
+}
+
 // UNSAFE-LEDGER: FLN-UL-0050
 #[allow(unsafe_code)]
 impl Drop for Obj {
@@ -1050,3 +1982,15 @@ impl Drop for Obj {
         }
     }
 }
+
+#[cfg(test)]
+mod stdio_tests;
+
+#[cfg(test)]
+mod stdio_input_tests;
+
+#[cfg(test)]
+mod stderr_tests;
+
+#[cfg(test)]
+mod sarray_view_tests;

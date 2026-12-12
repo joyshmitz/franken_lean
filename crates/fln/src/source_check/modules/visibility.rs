@@ -1,0 +1,1226 @@
+//! Separate public and private source worlds. Exported declarations are checked
+//! against exported imports and prior exports. A hidden proof fixes its statement
+//! in that world, checks its implementation privately, and exports the checked signature.
+//! Every declaration still passes ordinary admission; no caller-authored proof is trusted.
+use super::*;
+use crate::source_records::ScopedCommandSyntax;
+
+mod deriving;
+
+/// This receipt is private to the source module driver. Public source interfaces
+/// are checked against the exported predecessor. A private-named constructor
+/// may remain in an exported inductive's kernel family; its presence grants no
+/// source access and does not expose private projections or helper bodies.
+pub(crate) struct PublicWorld<'a> {
+    module: Name,
+    initial: Environment,
+    engine: Engine,
+    scope: fln_elab::source::scope::SourceScope,
+    declarations: Vec<Declaration>,
+    meter: &'a mut Meter,
+    cancellation: Option<&'a dyn CancellationProbe>,
+}
+
+struct StagedPublicEquations {
+    public: Engine,
+    private: Engine,
+    admissions: Vec<crate::DeclarationAdmission>,
+    declarations: Vec<Declaration>,
+}
+
+pub(crate) struct PrivateSourceAdmission {
+    pub(crate) engine: Engine,
+    pub(crate) admission: DeclarationBatchAdmission,
+    pub(crate) traces: Vec<fln_elab::source::trace::SourceTrace>,
+}
+
+enum PrivateCommand<'a> {
+    Source,
+    Parsed(Box<ScopedCommandSyntax>),
+    Observed(&'a fln_parse::ParsedSourceCommand),
+}
+
+impl<'a> PublicWorld<'a> {
+    pub(super) fn new(
+        module: &Name,
+        engine: Engine,
+        meter: &'a mut Meter,
+        cancellation: Option<&'a dyn CancellationProbe>,
+    ) -> Self {
+        let scope = fln_elab::source::scope::SourceScope {
+            private_module: Some(module.clone()),
+            frontier_recursors: engine.mode().permits_frontier(),
+            ..engine.base_source_scope()
+        };
+        Self {
+            module: module.clone(),
+            initial: engine.environment.clone(),
+            engine,
+            scope,
+            declarations: Vec::new(),
+            meter,
+            cancellation,
+        }
+    }
+
+    pub(crate) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub(crate) fn file_base(&self) -> &Environment {
+        &self.initial
+    }
+
+    pub(crate) fn scope(&self) -> &fln_elab::source::scope::SourceScope {
+        &self.scope
+    }
+
+    /// Save the actual final lexical prefix, including private commands between
+    /// public declarations. Its activation anchors belong to this engine only.
+    pub(crate) fn retain_scope(&mut self, scope: fln_elab::source::scope::SourceScope) {
+        self.scope = scope;
+    }
+
+    /// A syntax command generates a public meta definition at the pin. Its
+    /// implementation has already passed ordinary private admission. Check its
+    /// exact signature, or its complete body under explicit `expose` visibility,
+    /// again in the public predecessor before making it available to importers.
+    pub(crate) fn admit_parser_interface(
+        &mut self,
+        private: &Engine,
+        admitted: &DeclarationBatchAdmission,
+        scope: &fln_elab::source::scope::SourceScope,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        if admitted.admissions.is_empty() {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a source grammar command must have checked implementations",
+            });
+        }
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-parser",
+            )));
+        }
+        let interfaces = admitted
+            .admissions
+            .iter()
+            .map(|row| {
+                let Declaration::Defn(definition) = &row.declaration else {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "a source parser implementation must be a definition",
+                    });
+                };
+                if definition.safety != DefinitionSafety::Safe {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "a source parser implementation must be safe",
+                    });
+                }
+                Ok(if scope.expose_definitions {
+                    Declaration::Defn(definition.clone())
+                } else {
+                    Declaration::Axiom(fln_env::constants::AxiomVal {
+                        base: definition.base.clone(),
+                        is_unsafe: false,
+                    })
+                })
+            })
+            .collect::<Result<Vec<_>, EngineExecutionError>>()?;
+        let checked = match self
+            .engine
+            .admit_declarations(&interfaces, options, limits)?
+        {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let mut scope = scope.clone();
+        scope.public_declarations = true;
+        match self.check_new_names(private, &checked.engine, &scope)? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-parser",
+            )));
+        }
+        self.engine = checked.engine;
+        self.declarations.extend(interfaces);
+        Ok(Outcome::Complete(()))
+    }
+
+    /// Stage both grammar journals before publishing either successor. Public
+    /// parser activations retain the same descriptions and scoped registration
+    /// order as the private implementation, with independently checked names.
+    pub(crate) fn publish_grammar(
+        &mut self,
+        private: &Engine,
+        grammar: &grammar::SourceGrammar,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let next_private = grammar.record(private.environment())?;
+        let next_public =
+            grammar.record_public(private.environment(), self.engine.environment())?;
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            &next_public,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        replay::Export::capture(
+            &self.module,
+            private.environment(),
+            &next_private,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-grammar",
+            )));
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine.environment = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
+    /// An implementation may first request an exposed public definition's
+    /// equation. Stage only those checked equations in both worlds; the caller
+    /// publishes them only after the complete source command succeeds.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_command_equations(
+        &mut self,
+        private: &Engine,
+        syntaxes: &[&fln_syntax::tree::Syntax],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        source_base: Option<&Environment>,
+    ) -> Result<Outcome<StagedPublicEquations>, EngineExecutionError> {
+        use fln_elab::source::equation_theorems::{self as equations, Request, Suffix};
+        use fln_elab::source::scope::simp::equations as simp_equations;
+
+        if syntaxes.is_empty() {
+            return Ok(Outcome::Complete(StagedPublicEquations {
+                public: self.engine.clone(),
+                private: private.clone(),
+                admissions: Vec::new(),
+                declarations: Vec::new(),
+            }));
+        }
+        // Resolve names in the real private lexical scope. A same-spelled
+        // private definition must never trigger generation for a public one.
+        let requests = match crate::source_records::elaboration_outcome(equations::requests(
+            syntaxes,
+            private.environment(),
+            scope,
+            limits.kernel,
+        ))? {
+            Outcome::Complete(requests) => requests,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let mut public = self.engine.clone();
+        let mut equations = Vec::new();
+        for request in requests {
+            if self
+                .cancellation
+                .is_some_and(CancellationProbe::is_cancelled)
+            {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-module/private-equations",
+                )));
+            }
+            let origin = match request {
+                Request::Equations(origin) => Some(origin),
+                Request::Name(name) => equations::target(private.environment(), &name)
+                    .and_then(|(origin, suffix)| (suffix == Suffix::Equation).then_some(origin)),
+            };
+            let Some(origin) = origin else { continue };
+            if source_base.is_some_and(|base| base.contains(&origin))
+                || self.initial.contains(&origin)
+            {
+                continue;
+            }
+            // The body must be the same exposed definition in both worlds.
+            // Hidden interfaces, private declarations and imported defaults
+            // provide no authority to infer an exposed source policy here.
+            if !matches!(
+                (public.environment().find(&origin), private.environment().find(&origin)),
+                (Some(ConstantInfo::Defn(exported)), Some(ConstantInfo::Defn(local)))
+                    if exported == local && exported.safety == DefinitionSafety::Safe
+            ) {
+                continue;
+            }
+            let candidate = match crate::source_records::elaboration_outcome(
+                simp_equations::prepare_owned(public.environment(), &origin, limits.kernel),
+            )? {
+                Outcome::Complete(simp_equations::Preparation::Ready(candidate)) => candidate,
+                Outcome::Complete(
+                    simp_equations::Preparation::NotRequired
+                    | simp_equations::Preparation::Unsupported,
+                ) => continue,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            if candidate.existing {
+                continue;
+            }
+            let status = |environment: &Environment| {
+                fln_elab::reducibility::table(environment)
+                    .map(|table| table.status(&origin))
+                    .map_err(|error| {
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::Unification(Box::new(
+                                fln_elab::constraint::unify::UnificationError::Reducibility(error),
+                            )),
+                        )
+                    })
+            };
+            match crate::source_records::elaboration_outcome(
+                status(public.environment()).and_then(|exported| {
+                    status(private.environment()).map(|local| exported == local)
+                }),
+            )? {
+                Outcome::Complete(true) => {}
+                Outcome::Complete(false) => continue,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+            // A private reducibility attribute can differ without changing
+            // the constant record. Require the private realization policy and
+            // candidate too before moving a public equation into that world.
+            match crate::source_records::elaboration_outcome(simp_equations::prepare_owned(
+                private.environment(),
+                &origin,
+                limits.kernel,
+            ))? {
+                Outcome::Complete(simp_equations::Preparation::Ready(local))
+                    if local == candidate => {}
+                Outcome::Complete(_) => continue,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+            let admitted =
+                match public.admit_declaration(candidate.declaration.clone(), options, limits)? {
+                    Outcome::Complete(admitted) => admitted,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+            public = admitted.engine.clone();
+            public.environment = match crate::source_records::elaboration_outcome(
+                simp_equations::finish(public.environment(), &candidate, limits.kernel),
+            )? {
+                Outcome::Complete(environment) => environment,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            equations.push(admitted);
+        }
+        let declarations: Vec<_> = equations
+            .iter()
+            .map(|admitted| admitted.declaration.clone())
+            .collect();
+        let staged = if equations.is_empty() {
+            private.clone()
+        } else {
+            let mut public_scope = scope.clone();
+            public_scope.public_declarations = true;
+            match self.check_new_names(private, &public, &public_scope)? {
+                Outcome::Complete(()) => {}
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+            let export = replay::Export::capture(
+                &self.module,
+                self.engine.environment(),
+                public.environment(),
+                declarations.clone(),
+                self.meter,
+            )
+            .map_err(execution_error)?;
+            match export
+                .replay(
+                    private.clone(),
+                    &self.module,
+                    options,
+                    self.meter,
+                    self.cancellation,
+                )
+                .map_err(execution_error)?
+            {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        Ok(Outcome::Complete(StagedPublicEquations {
+            public,
+            private: staged,
+            admissions: equations,
+            declarations,
+        }))
+    }
+
+    /// A private theorem's generated public equations remain provisional until
+    /// its proof passes both checkers. Executable source retains any observations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_private_command(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
+        observed: Option<&fln_parse::ParsedSourceCommand>,
+    ) -> Result<Outcome<PrivateSourceAdmission>, EngineExecutionError> {
+        let parsed = match observed {
+            Some(parsed) => PrivateCommand::Observed(parsed),
+            None if crate::source_records::may_name_equation_theorems(source) => {
+                PrivateCommand::Parsed(Box::new(crate::source_records::parse_scoped_command(
+                    source,
+                )?))
+            }
+            None => PrivateCommand::Source,
+        };
+        self.admit_private_command_parsed(
+            private,
+            source,
+            parsed,
+            options,
+            limits,
+            scope,
+            source_base,
+        )
+    }
+
+    /// Expanded private implementations may introduce public equation names
+    /// absent from the source text. Stage those equations from the exact tree,
+    /// and publish neither world until its complete command has been checked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_private_command_syntax(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        parsed: ScopedCommandSyntax,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
+    ) -> Result<Outcome<PrivateSourceAdmission>, EngineExecutionError> {
+        self.admit_private_command_parsed(
+            private,
+            source,
+            PrivateCommand::Parsed(Box::new(parsed)),
+            options,
+            limits,
+            scope,
+            source_base,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_private_command_parsed(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        parsed: PrivateCommand<'_>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
+    ) -> Result<Outcome<PrivateSourceAdmission>, EngineExecutionError> {
+        let syntaxes = match &parsed {
+            PrivateCommand::Parsed(parsed) => parsed.syntaxes(),
+            PrivateCommand::Observed(parsed)
+                if crate::source_records::may_name_equation_theorems(source) =>
+            {
+                vec![parsed.syntax()]
+            }
+            // Ordinary text and observed commands retain the lexical
+            // prefilter. Expanded commands always enter through Parsed.
+            PrivateCommand::Source | PrivateCommand::Observed(_) => Vec::new(),
+        };
+        let mut staged = match self.stage_command_equations(
+            private,
+            &syntaxes,
+            options,
+            limits,
+            scope,
+            Some(source_base),
+        )? {
+            Outcome::Complete(staged) => staged,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let (mut checked, traces) = match parsed {
+            PrivateCommand::Source => {
+                let checked = match staged.private.admit_source_command_in_scope_with_base(
+                    source,
+                    options,
+                    limits,
+                    scope,
+                    Some(source_base),
+                )? {
+                    Outcome::Complete(checked) => checked,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                (checked, Vec::new())
+            }
+            PrivateCommand::Observed(parsed) => {
+                // Observed elaboration has no lazy prepass of its own. Keep the
+                // ordinary private equations and their receipts before collecting
+                // observations, just as the unobserved command path does.
+                let mut equations = match staged.private.realize_equation_theorems(
+                    &[parsed.syntax()],
+                    scope,
+                    options,
+                    limits,
+                    Some(source_base),
+                )? {
+                    Outcome::Complete(equations) => equations,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                let engine = equations
+                    .as_ref()
+                    .map_or(&staged.private, |batch| &batch.engine);
+                let mut observed = match engine
+                    .admit_observed_source_definition(parsed, options, limits, scope)?
+                {
+                    Outcome::Complete(observed) => observed,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                if let Some(mut equations) = equations.take() {
+                    equations
+                        .admissions
+                        .append(&mut observed.admission.admissions);
+                    observed.admission.admissions = equations.admissions;
+                    observed.admission.base_logical_root = equations.base_logical_root;
+                }
+                (observed.admission, observed.traces)
+            }
+            PrivateCommand::Parsed(parsed) => {
+                let checked = match staged.private.admit_scoped_command_syntax_with_base(
+                    source,
+                    *parsed,
+                    options,
+                    limits,
+                    scope,
+                    Some(source_base),
+                )? {
+                    Outcome::Complete(checked) => checked,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                (checked, Vec::new())
+            }
+        };
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/private-equations",
+            )));
+        }
+        if !staged.admissions.is_empty() {
+            staged.admissions.append(&mut checked.admissions);
+            checked.admissions = staged.admissions;
+            checked.base_logical_root = private.logical_root(options);
+            self.engine = staged.public;
+            self.declarations.extend(staged.declarations);
+        }
+        Ok(Outcome::Complete(PrivateSourceAdmission {
+            engine: checked.engine.clone(),
+            admission: checked,
+            traces,
+        }))
+    }
+
+    /// Check and atomically publish a source command in its appropriate worlds.
+    /// The returned admission retains the proof's ordinary council evidence;
+    /// only this receipt's export journal substitutes its safe signature.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_command(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-command",
+            )));
+        }
+        self.admit_command_parsed(
+            private,
+            source,
+            crate::source_records::parse_scoped_command(source)?,
+            options,
+            limits,
+            public_scope,
+            private_scope,
+            crate::source_records::may_name_equation_theorems(source),
+        )
+    }
+
+    /// Publish the expanded command through the ordinary separate public-type
+    /// and private-implementation checks. No source reparse may replace its tree.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_command_syntax(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        parsed: ScopedCommandSyntax,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
+        self.admit_command_parsed(
+            private,
+            source,
+            parsed,
+            options,
+            limits,
+            public_scope,
+            private_scope,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_command_parsed(
+        &mut self,
+        private: &Engine,
+        source: &[u8],
+        parsed: ScopedCommandSyntax,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
+        discover_equations: bool,
+    ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-command",
+            )));
+        }
+        // The ordinary text path retains its cheap lexical prefilter. Expanded
+        // syntax always participates: a macro can introduce an equation name.
+        let syntaxes = if discover_equations {
+            parsed.syntaxes()
+        } else {
+            Vec::new()
+        };
+        let mut equations = match self.stage_command_equations(
+            private,
+            &syntaxes,
+            options,
+            limits,
+            private_scope,
+            None,
+        )? {
+            Outcome::Complete(equations) => equations,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let deriving = match deriving::prepare(
+            &parsed,
+            &equations.private,
+            limits,
+            (public_scope, private_scope),
+        )? {
+            Outcome::Complete(deriving) => deriving,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if let Some(plan) = deriving {
+            return self.admit_deriving_plan(
+                source,
+                plan,
+                equations,
+                private,
+                (options, limits),
+                (public_scope, private_scope),
+            );
+        }
+        let mut staged = match equations.private.admit_public_scoped_command_syntax(
+            &equations.public,
+            source,
+            parsed,
+            options,
+            limits,
+            public_scope,
+            private_scope,
+        )? {
+            Outcome::Complete(staged) => staged,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let mut declarations = equations.declarations;
+        declarations.extend(
+            staged
+                .public
+                .admissions
+                .iter()
+                .map(|row| row.declaration.clone()),
+        );
+        let Some(mut checked) = staged.private_implementation else {
+            if !equations.admissions.is_empty() {
+                equations.admissions.append(&mut staged.public.admissions);
+                staged.public.admissions = equations.admissions;
+                staged.public.base_logical_root = self.engine.logical_root(options);
+            }
+            return Ok(
+                match self.publish(
+                    private,
+                    staged.public.engine.clone(),
+                    declarations,
+                    public_scope,
+                    options,
+                )? {
+                    Outcome::Complete(engine) => Outcome::Complete((engine, staged.public)),
+                    Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                    Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+                },
+            );
+        };
+        match self.check_new_names(private, &staged.public.engine, public_scope)? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        let engine = if staged.metadata_complete {
+            // Paired families validate and register their complete metadata
+            // separately in both worlds. Replaying that suffix would duplicate
+            // noncomputable/auxiliary tags. Both successors already descend from
+            // the staged equation predecessors above.
+            checked.engine.clone()
+        } else {
+            // The private successor already contains its checked body. Replay
+            // only metadata, never its same-name public axiom, so ordinary
+            // hidden bodies retain public priorities and reducibility.
+            let metadata = replay::Export::capture(
+                &self.module,
+                equations.public.environment(),
+                staged.public.engine.environment(),
+                Vec::new(),
+                self.meter,
+            )
+            .map_err(execution_error)?;
+            match metadata
+                .replay(
+                    checked.engine.clone(),
+                    &self.module,
+                    options,
+                    self.meter,
+                    self.cancellation,
+                )
+                .map_err(execution_error)?
+            {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-proof",
+            )));
+        }
+        checked.engine = engine.clone();
+        checked.result_logical_root = engine.logical_root(options);
+        checked.local_instance = staged.public.local_instance;
+        checked.local_symm = staged.public.local_symm;
+        checked.local_named_simp = staged.public.local_named_simp;
+        if !equations.admissions.is_empty() {
+            equations.admissions.append(&mut checked.admissions);
+            checked.admissions = equations.admissions;
+            checked.base_logical_root = private.logical_root(options);
+        }
+        self.engine = staged.public.engine;
+        self.declarations.extend(declarations);
+        Ok(Outcome::Complete((engine, checked)))
+    }
+
+    fn check_new_names(
+        &mut self,
+        private: &Engine,
+        next: &Engine,
+        scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        for (name, _) in next
+            .environment()
+            .constants_added_since(self.engine.environment())
+        {
+            self.meter.work(1).map_err(execution_error)?;
+            if self
+                .cancellation
+                .is_some_and(CancellationProbe::is_cancelled)
+            {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-module/public-name",
+                )));
+            }
+            scope
+                .check_public_name(name, private.environment())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?;
+        }
+        Ok(Outcome::Complete(()))
+    }
+
+    /// Publish the public subset of an already staged global default attribute.
+    /// The private journal keeps its complete source order; replaying the public
+    /// subset into it would duplicate registrations and change equal priorities.
+    pub(crate) fn publish_default_attributes(
+        &mut self,
+        private: &Engine,
+        next_private: Environment,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/default-attributes",
+            )));
+        }
+        let remaining = self.meter.limits.max_work.saturating_sub(self.meter.work);
+        let registrations = fln_elab::instances::defaults::registrations(
+            private.environment(),
+            &next_private,
+            remaining,
+        )
+        .map_err(|error| {
+            execution_error(match error {
+                fln_elab::instances::InstanceRegistryError::Limit => {
+                    SourceModuleCheckError::Limit {
+                        resource: "module work",
+                        limit: self.meter.limits.max_work,
+                    }
+                }
+                _ => SourceModuleCheckError::Extension {
+                    module: self.module.clone(),
+                    extension: fln_elab::instances::defaults::journal_name(),
+                    reason: "default attributes must extend the checked predecessor journal",
+                },
+            })
+        })?;
+        self.meter
+            .work(registrations.work)
+            .map_err(execution_error)?;
+        self.meter
+            .bytes(registrations.bytes_examined)
+            .map_err(execution_error)?;
+        let mut next_public = self.engine.clone();
+        for registration in registrations.entries {
+            self.meter.work(1).map_err(execution_error)?;
+            if self
+                .cancellation
+                .is_some_and(CancellationProbe::is_cancelled)
+            {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-module/default-attributes",
+                )));
+            }
+            let candidate = &registration.candidate;
+            if next_public.environment().contains(&candidate.declaration) {
+                next_public.environment = fln_elab::instances::defaults::register(
+                    next_public.environment(),
+                    &candidate.declaration,
+                    candidate.priority,
+                )
+                .map_err(|error| {
+                    EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::InstanceRegistry(error),
+                        ),
+                    ))
+                })?;
+            }
+        }
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            next_public.environment(),
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/default-attributes",
+            )));
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
+    /// Keep compiled trigger groups in source order in both checked worlds.
+    /// The native journal is replayable in memory; pinned artifact emission
+    /// remains explicitly refused by the separate codec support whitelist.
+    pub(crate) fn publish_grind_patterns(
+        &mut self,
+        private: &Engine,
+        next_private: Environment,
+        next_public: Environment,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let cancelled =
+            || Outcome::Inconclusive(Inconclusive::cancelled("source-module/grind-patterns"));
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let journal = fln_elab::grind_patterns::journal_name();
+        for environment in [
+            private.environment(),
+            &next_private,
+            self.engine.environment(),
+            &next_public,
+        ] {
+            if let Some(extension) = environment.extension(&journal) {
+                self.meter.work(extension.len()).map_err(execution_error)?;
+                for entry in extension.entries() {
+                    self.meter
+                        .bytes(entry.payload.len())
+                        .map_err(execution_error)?;
+                }
+            }
+        }
+        let invalid = || {
+            execution_error(SourceModuleCheckError::Extension {
+                module: self.module.clone(),
+                extension: journal.clone(),
+                reason: "grind patterns require checked chronological journals",
+            })
+        };
+        let work_limit = self.meter.limits.max_work;
+        let registry_error = |error| match fln_elab::source::grind_patterns::registry_error(error) {
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::ResourceLimit,
+            ) => execution_error(SourceModuleCheckError::Limit {
+                resource: "module work",
+                limit: work_limit,
+            }),
+            _ => invalid(),
+        };
+        let before =
+            fln_elab::grind_patterns::read(private.environment()).map_err(registry_error)?;
+        let after = fln_elab::grind_patterns::read(&next_private).map_err(registry_error)?;
+        let public_before =
+            fln_elab::grind_patterns::read(self.engine.environment()).map_err(registry_error)?;
+        let public_after = fln_elab::grind_patterns::read(&next_public).map_err(registry_error)?;
+        if !after.starts_with(&before) || !public_after.starts_with(&public_before) {
+            return Err(invalid());
+        }
+        let exported: Vec<_> = after[before.len()..]
+            .iter()
+            .filter(|entry| self.engine.environment().contains(&entry.declaration))
+            .cloned()
+            .collect();
+        if public_after[public_before.len()..] != exported {
+            return Err(invalid());
+        }
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            &next_public,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine.environment = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
+    /// Preserve the private command's exact insertion order while exporting its
+    /// public subset. Replaying that subset into the private journal would add
+    /// synthetic duplicate rows and move local activation boundaries.
+    pub(crate) fn publish_symm_attributes(
+        &mut self,
+        private: &Engine,
+        next_private: Environment,
+        next_public: Environment,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let cancelled =
+            || Outcome::Inconclusive(Inconclusive::cancelled("source-module/symm-attributes"));
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let journal = fln_elab::symm::journal_name();
+        // Charge before decoding; all four snapshots are bounded journals, and
+        // each prefix validation must account for the rows and bytes it reads.
+        for environment in [
+            private.environment(),
+            &next_private,
+            self.engine.environment(),
+            &next_public,
+        ] {
+            if let Some(extension) = environment.extension(&journal) {
+                self.meter.work(extension.len()).map_err(execution_error)?;
+                for entry in extension.entries() {
+                    self.meter
+                        .bytes(entry.payload.len())
+                        .map_err(execution_error)?;
+                }
+            }
+        }
+        let registry_error = |error| {
+            execution_error(match error {
+                fln_elab::symm::SymmRegistryError::Limit => SourceModuleCheckError::Limit {
+                    resource: "module work",
+                    limit: self.meter.limits.max_work,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: self.module.clone(),
+                    extension: journal.clone(),
+                    reason: "symmetry attributes require checked chronological journals",
+                },
+            })
+        };
+        let before = fln_elab::symm::read(private.environment()).map_err(registry_error)?;
+        let after = fln_elab::symm::read(&next_private).map_err(registry_error)?;
+        let public_before =
+            fln_elab::symm::read(self.engine.environment()).map_err(registry_error)?;
+        let public_after = fln_elab::symm::read(&next_public).map_err(registry_error)?;
+        if !after.starts_with(&before) || !public_after.starts_with(&public_before) {
+            return Err(registry_error(fln_elab::symm::SymmRegistryError::Malformed));
+        }
+        let exported: Vec<_> = after[before.len()..]
+            .iter()
+            .filter(|entry| self.engine.environment().contains(&entry.lemma.declaration))
+            .cloned()
+            .collect();
+        if public_after[public_before.len()..] != exported {
+            return Err(registry_error(fln_elab::symm::SymmRegistryError::Malformed));
+        }
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            &next_public,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine.environment = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
+    /// Publish one successfully checked public command in both worlds. A failure
+    /// in name collision checking, replay or metadata leaves this receipt intact.
+    pub(crate) fn publish(
+        &mut self,
+        private: &Engine,
+        next: Engine,
+        declarations: Vec<Declaration>,
+        scope: &fln_elab::source::scope::SourceScope,
+        options: &KVMap,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        if !declarations.is_empty() {
+            match self.check_new_names(private, &next, scope)? {
+                Outcome::Complete(()) => {}
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        }
+        let export = replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            next.environment(),
+            declarations.clone(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        let replayed = export
+            .replay(
+                private.clone(),
+                &self.module,
+                options,
+                self.meter,
+                self.cancellation,
+            )
+            .map_err(execution_error)?;
+        if matches!(replayed, Outcome::Complete(_)) {
+            self.engine = next;
+            self.declarations.extend(declarations);
+        }
+        Ok(replayed)
+    }
+
+    pub(super) fn finish(self) -> Result<replay::Export, SourceModuleCheckError> {
+        replay::Export::capture(
+            &self.module,
+            &self.initial,
+            self.engine.environment(),
+            self.declarations,
+            self.meter,
+        )
+    }
+}
+
+/// Build the module's exported import world independently of the private world.
+/// The mixed source/artifact order is retained, including instance precedence.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn imports<'e>(
+    base: &Engine,
+    contexts: Option<&contexts::ImportContexts>,
+    index: usize,
+    plan: &graph::Plan,
+    modules: &[SourceModuleInput<'_>],
+    export: impl Fn(usize) -> &'e replay::Export,
+    options: &KVMap,
+    meter: &mut Meter,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Outcome<(Engine, usize)>, SourceModuleCheckError> {
+    let steps = match contexts {
+        Some(contexts) => contexts.public_order(index, plan, modules, meter)?,
+        None => contexts::source_order(index, plan, modules, meter, true)?,
+    };
+    let mut engine = match contexts {
+        Some(contexts) => match contexts.project(&steps, options, meter, cancellation)? {
+            Outcome::Complete(engine) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        },
+        None => base.clone(),
+    };
+    let sources: BTreeSet<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            contexts::Step::Source(dependency, _) => Some(*dependency),
+            contexts::Step::External(_, _) => None,
+        })
+        .collect();
+    let mut replayed_declarations = 0usize;
+    for &dependency in &plan.order {
+        if !sources.contains(&dependency) {
+            continue;
+        }
+        let export = export(dependency);
+        replayed_declarations += export.declarations.len();
+        engine = match export.replay_declarations(
+            engine,
+            modules[dependency].name,
+            options,
+            meter,
+            cancellation,
+        )? {
+            Outcome::Complete(engine) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+    }
+    for step in &steps {
+        let replayed = match step {
+            contexts::Step::Source(dependency, _) => export(*dependency).replay_metadata(
+                engine,
+                modules[*dependency].name,
+                meter,
+                cancellation,
+            )?,
+            contexts::Step::External(name, private) => contexts
+                .expect("external import steps have retained contexts")
+                .replay_metadata(name, *private, engine, meter, cancellation)?,
+        };
+        engine = match replayed {
+            Outcome::Complete(engine) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+    }
+    engine = match contexts::finish_imports(
+        engine,
+        contexts::ImportReplay {
+            base,
+            contexts,
+            index,
+            plan,
+            modules,
+            options,
+            cancellation,
+            exported_roots: true,
+        },
+        export,
+        meter,
+    )? {
+        Outcome::Complete(engine) => engine,
+        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    };
+    Ok(Outcome::Complete((engine, replayed_declarations)))
+}
+
+fn execution_error(error: SourceModuleCheckError) -> EngineExecutionError {
+    match error {
+        SourceModuleCheckError::Replay { error, .. } => *error,
+        SourceModuleCheckError::Source { error, .. } => error.into_execution_error(),
+        SourceModuleCheckError::Limit { resource, limit } => {
+            EngineExecutionError::SourceScopeLimit { resource, limit }
+        }
+        SourceModuleCheckError::Extension { reason, .. } => {
+            EngineExecutionError::NotImplemented { feature: reason }
+        }
+        other => EngineExecutionError::ScopeTransition {
+            message: other.to_string(),
+        },
+    }
+}

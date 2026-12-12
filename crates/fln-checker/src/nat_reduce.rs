@@ -10,18 +10,22 @@
 //! This is not a general normalizer. Native and String reduction, recursors,
 //! typing, declaration admission, and consensus remain outside this module.
 
+mod memo;
+#[cfg(test)]
+mod shared_tests;
+
+use std::sync::Arc;
+
 use crate::numeric::{
     self, NatBudget, NatComparison, NatFault, NatOperation, NatOutcome, NatProgress, NatRefusal,
     NatStop, NatValue,
 };
 use crate::whnf::{
-    WhnfBudget, WhnfContext, WhnfFault, WhnfOutcome, WhnfRefusal, WhnfStop, whnf_core_at_with,
-    whnf_delta_step_at_with,
+    WhnfBudget, WhnfContext, WhnfCoreOutcome, WhnfEagerNatOutcome, WhnfFault, WhnfInput,
+    WhnfNatProgress, WhnfOutcome, WhnfRefusal, WhnfStop, whnf_core_at_with, whnf_core_step_of_with,
+    whnf_eager_nat_at_with,
 };
-use crate::wire::{
-    ExprId, ExprNode, NamePart, WireExpr, WireName, expression_owned_units, level_owned_units,
-    usize_units,
-};
+use crate::wire::{ExprId, ExprNode, NamePart, WireExpr, WireName, usize_units};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NatReductionOperation {
@@ -43,7 +47,7 @@ pub enum NatReductionOperation {
 }
 
 impl NatReductionOperation {
-    const fn arity(self) -> u8 {
+    pub(crate) const fn arity(self) -> u8 {
         match self {
             NatReductionOperation::Successor => 1,
             NatReductionOperation::Add
@@ -254,6 +258,24 @@ pub enum NatReductionStop {
 }
 
 impl NatReductionStop {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            NatReductionStop::Cancelled { .. } => true,
+            NatReductionStop::Whnf { stop, .. } => stop.is_cancelled(),
+            NatReductionStop::Numeric { stop, .. } => stop.is_cancelled(),
+            NatReductionStop::Resource { .. }
+            | NatReductionStop::AllocationFailed { .. }
+            | NatReductionStop::OutputSizeOverflow { .. } => false,
+        }
+    }
+
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            NatReductionStop::Whnf { stop, .. } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
+
     pub const fn progress(&self) -> NatReductionProgress {
         match self {
             NatReductionStop::Resource { progress, .. }
@@ -334,7 +356,7 @@ impl Halt {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ArenaSource {
     Candidate,
     Generated(usize),
@@ -349,7 +371,7 @@ impl ArenaSource {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Cursor {
     source: ArenaSource,
     root: ExprId,
@@ -365,7 +387,7 @@ struct EvalFrame {
     cursor: Cursor,
     operation: NatReductionOperation,
     operands: [Option<ExprId>; 2],
-    values: [Option<NatValue>; 2],
+    values: [Option<Arc<NatValue>>; 2],
     next_operand: u8,
     top_level: bool,
 }
@@ -376,7 +398,7 @@ enum EvalState {
         core_normalized: bool,
     },
     ForceDelta(Cursor),
-    Natural(NatValue),
+    Natural(Arc<NatValue>),
     NonNatural,
 }
 
@@ -527,15 +549,7 @@ impl<'a> Control<'a> {
             .ok_or(Halt::stop(NatReductionStop::OutputSizeOverflow {
                 progress: self.progress,
             }))?;
-        let owned_units = term
-            .nodes()
-            .iter()
-            .fold(0_u64, |units, node| {
-                units.saturating_add(expression_owned_units(node))
-            })
-            .saturating_add(term.levels().iter().fold(0_u64, |units, node| {
-                units.saturating_add(level_owned_units(node))
-            }));
+        let owned_units = term.owned_units();
         let admission = self.prepare_materialization(arena_nodes, owned_units, at)?;
         let observed = self.progress.generated_arenas.saturating_add(1);
         if observed > self.budget.max_generated_arenas {
@@ -591,6 +605,24 @@ impl<'a> Control<'a> {
             .saturating_add(result.delta_reductions);
     }
 
+    fn absorb_whnf_counters(&mut self, steps: u64, reductions: u64, delta_reductions: u64) {
+        self.progress.whnf_steps = self.progress.whnf_steps.saturating_add(steps);
+        self.progress.whnf_reductions = self.progress.whnf_reductions.saturating_add(reductions);
+        self.progress.delta_unfolds = self.progress.delta_unfolds.saturating_add(delta_reductions);
+    }
+
+    fn absorb_whnf_nat(&mut self, progress: WhnfNatProgress) {
+        self.progress.numeric_steps = self.progress.numeric_steps.saturating_add(progress.steps);
+        self.progress.numeric_materialized_limbs = self
+            .progress
+            .numeric_materialized_limbs
+            .saturating_add(progress.materialized_limbs);
+        self.progress.numeric_reductions = self
+            .progress
+            .numeric_reductions
+            .saturating_add(progress.reductions);
+    }
+
     fn remaining_numeric(&self) -> NatBudget {
         NatBudget::new(
             self.budget
@@ -643,7 +675,7 @@ fn text_name(name: &WireName, namespace: &str, leaf: &str) -> bool {
     )
 }
 
-fn operation_for_name(name: &WireName) -> Option<NatReductionOperation> {
+pub(crate) fn operation_for_name(name: &WireName) -> Option<NatReductionOperation> {
     let [NamePart::Text(namespace), NamePart::Text(leaf)] = name.parts() else {
         return None;
     };
@@ -768,13 +800,42 @@ pub(crate) fn is_potential_nat_reduction(term: &WireExpr, root: ExprId) -> bool 
     parse_application_unmetered(term, root).is_some()
 }
 
-/// Whether the KR-313 reducer must refuse a free-variable pair before trying
-/// operand WHNF. The pin permits the open form only inside the domain
-/// comparison selected by an exact `eagerReduce _ _` argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether the KR-313 reducer must refuse a free-variable form before trying
+/// operand WHNF. For a compared pair, the pin permits the open form only inside
+/// the domain comparison selected by an exact `eagerReduce _ _` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NatReductionScope {
     ClosedPair,
     EagerOpenPair,
+    /// A binary operation at the head of a term being whnf'd, which is not a
+    /// compared pair. The pin's `whnf` offers every form to `reduce_nat`, and
+    /// `reduce_nat` has no free-variable guard: it whnfs each operand and
+    /// computes when both are literals (`type_checker.cpp` lines 595-603 and
+    /// 628-657 of the vendored source). Here a form is offered when its only
+    /// free variables are let-bound to closed values, since each unfolds to its
+    /// value and the operands can then be literals. That is what `omega`
+    /// certificates compute on: refusing them unfolded `Nat.add` and `Nat.mul`
+    /// into their unary recursion on literal operands, and
+    /// `Char.ofOrdinal._proof_3` ran out of 100,000,000 steps where the pin
+    /// takes 7 ms. A form with a variable that is genuinely free is still
+    /// declined, departing from the pin: offering those too normalized open
+    /// operands inside open operands, each on a smaller share of the budget,
+    /// until `ByteArray.isUTF8FirstByte_of_isSome_utf8DecodeChar?` (294 ms
+    /// before) ran out.
+    WhnfHead,
+    /// A recursor is computing its discriminant, not comparing a pair, so
+    /// there is no companion to check. The discriminant itself must be closed,
+    /// and here the checker departs from the pin. The pin's `whnf` offers every
+    /// form to `reduce_nat` whether it is open or not (`type_checker.cpp`
+    /// `whnf` and `reduce_nat`). Its `has_fvar` guard sits only in
+    /// `lazy_delta_reduction`, which is `ClosedPair`'s. The checker declines an
+    /// open discriminant because normalizing its operands in the hope of a
+    /// literal measured as pure cost: on
+    /// `assemble₃_eq_some_iff_utf8EncodeChar_eq`, 673 of 673 attempts ended
+    /// `NotReduced`, and their nesting took minutes. Declining only ever
+    /// yields `NotReduced`, and a `Nat.succ _` discriminant still reduces by
+    /// iota.
+    DemandedMajor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -817,9 +878,19 @@ fn validate_child(input: NatReductionInput, parent: ExprId, child: ExprId) -> Re
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClosedWork {
+    /// 0 for the term itself, `k` for the value of the `k`th binding followed.
+    arena: usize,
+    id: ExprId,
+    depth: u32,
+}
+
 fn push_child(
-    stack: &mut Vec<ExprId>,
+    stack: &mut Vec<ClosedWork>,
+    arena: usize,
     child: ExprId,
+    depth: u32,
     parent: ExprId,
     input: NatReductionInput,
     control: &mut Control<'_>,
@@ -827,7 +898,11 @@ fn push_child(
     validate_child(input, parent, child)?;
     control.push_work(
         stack,
-        child,
+        ClosedWork {
+            arena,
+            id: child,
+            depth,
+        },
         parent.index(),
         NatReductionAllocation::ClosedWalk,
     )
@@ -839,25 +914,99 @@ fn is_closed(
     root: ExprId,
     control: &mut Control<'_>,
 ) -> Result<bool, Halt> {
+    is_closed_in(term, input, root, None, control)
+}
+
+/// Whether `root` has no free variable and no loose bound variable. With
+/// `bindings`, a free variable let-bound there counts as closed when its value
+/// is: normalizing the form unfolds it to that value. Each binding is followed
+/// once.
+fn is_closed_in<'t>(
+    term: &'t WireExpr,
+    input: NatReductionInput,
+    root: ExprId,
+    bindings: Option<&'t WhnfContext>,
+    control: &mut Control<'_>,
+) -> Result<bool, Halt> {
+    let mut arenas: Vec<&'t WireExpr> = vec![term];
+    let mut followed: Vec<&'t WireName> = Vec::new();
     let mut pending = Vec::new();
+    // Each node expanded so far, with the least binder depth it was expanded at.
+    let mut expanded: std::collections::HashMap<(usize, ExprId), u32> =
+        std::collections::HashMap::new();
     control.push_work(
         &mut pending,
-        root,
+        ClosedWork {
+            arena: 0,
+            id: root,
+            depth: 0,
+        },
         root.index(),
         NatReductionAllocation::ClosedWalk,
     )?;
     while let Some(current) = pending.pop() {
-        control.step(current.index())?;
-        let node = term
-            .node(current)
+        // A node already expanded at no greater depth adds nothing: that walk
+        // counted as loose every index this one would, and more, having fewer
+        // binders in scope. Terms are shared, so walking once per path instead
+        // of once per node is exponential in the sharing; the pin pays nothing
+        // here, reading `has_fvar` and the loose range cached on each node.
+        let key = (current.arena, current.id);
+        if expanded
+            .get(&key)
+            .is_some_and(|depth| *depth <= current.depth)
+        {
+            continue;
+        }
+        expanded.try_reserve(1).map_err(|_| {
+            Halt::stop(NatReductionStop::AllocationFailed {
+                allocation: NatReductionAllocation::ClosedWalk,
+                requested: 1,
+                progress: control.progress,
+            })
+        })?;
+        expanded.insert(key, current.depth);
+        control.step(current.id.index())?;
+        let arena_index = current.arena;
+        let node = arenas
+            .get(arena_index)
+            .and_then(|arena| arena.node(current.id))
             .ok_or(Halt::Fault(NatReductionFault::MissingExpression {
                 input,
-                index: current.index(),
+                index: current.id.index(),
             }))?;
         match node {
-            ExprNode::Free { .. } => return Ok(false),
-            ExprNode::Bound { .. }
-            | ExprNode::Meta { .. }
+            ExprNode::Free { name } => {
+                let Some(binding) = bindings.and_then(|context| {
+                    context
+                        .free_bindings()
+                        .iter()
+                        .rev()
+                        .find(|binding| binding.name() == name)
+                }) else {
+                    return Ok(false);
+                };
+                if !followed.contains(&binding.name()) {
+                    followed.push(binding.name());
+                    let value = binding.value();
+                    arenas.push(value);
+                    control.push_work(
+                        &mut pending,
+                        ClosedWork {
+                            arena: arenas.len() - 1,
+                            id: value.root(),
+                            depth: 0,
+                        },
+                        current.id.index(),
+                        NatReductionAllocation::ClosedWalk,
+                    )?;
+                }
+            }
+            ExprNode::Bound { index } => {
+                if *index >= current.depth {
+                    return Ok(false);
+                }
+            }
+            ExprNode::Meta { .. }
             | ExprNode::Sort { .. }
             | ExprNode::Constant { .. }
             | ExprNode::StringLiteral(_) => {}
@@ -865,13 +1014,29 @@ fn is_closed(
                 if limbs_le.last() == Some(&0) {
                     return Err(Halt::Fault(NatReductionFault::NonCanonicalNatLiteral {
                         input,
-                        index: current.index(),
+                        index: current.id.index(),
                     }));
                 }
             }
             ExprNode::Apply { function, argument } => {
-                push_child(&mut pending, *function, current, input, control)?;
-                push_child(&mut pending, *argument, current, input, control)?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *function,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *argument,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
             }
             ExprNode::Lambda {
                 binder_type, body, ..
@@ -879,18 +1044,66 @@ fn is_closed(
             | ExprNode::Forall {
                 binder_type, body, ..
             } => {
-                push_child(&mut pending, *binder_type, current, input, control)?;
-                push_child(&mut pending, *body, current, input, control)?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *binder_type,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *body,
+                    current.depth.saturating_add(1),
+                    current.id,
+                    input,
+                    control,
+                )?;
             }
             ExprNode::Let {
                 type_, value, body, ..
             } => {
-                push_child(&mut pending, *type_, current, input, control)?;
-                push_child(&mut pending, *value, current, input, control)?;
-                push_child(&mut pending, *body, current, input, control)?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *type_,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *value,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *body,
+                    current.depth.saturating_add(1),
+                    current.id,
+                    input,
+                    control,
+                )?;
             }
             ExprNode::Metadata { expression, .. } | ExprNode::Projection { expression, .. } => {
-                push_child(&mut pending, *expression, current, input, control)?;
+                push_child(
+                    &mut pending,
+                    arena_index,
+                    *expression,
+                    current.depth,
+                    current.id,
+                    input,
+                    control,
+                )?;
             }
         }
     }
@@ -969,46 +1182,187 @@ fn direct_natural(
     }
 }
 
-fn normalize_cursor(
+fn normalize_core_cursor(
     cursor: Cursor,
-    phase: NatReductionPhase,
     candidate: &WireExpr,
     generated: &mut Vec<WireExpr>,
     context: &WhnfContext,
+    retain_unchanged: bool,
     control: &mut Control<'_>,
 ) -> Result<(Cursor, bool), Halt> {
+    let phase = NatReductionPhase::OperandCore;
+    if retain_unchanged {
+        let outcome = {
+            let term = source_term(cursor.source, candidate, generated)?;
+            let budget = control.remaining_whnf();
+            whnf_core_at_with(term, cursor.root, context, budget, control.cancelled)
+        };
+        return match outcome {
+            WhnfOutcome::Complete(result) => {
+                let changed = result.reductions != 0;
+                control.absorb_whnf(&result);
+                let next = control.retain_generated(generated, result.term, cursor.root.index())?;
+                Ok((next, changed))
+            }
+            WhnfOutcome::Refused(refusal) => Err(Halt::Refusal {
+                refusal: Box::new(NatReductionRefusal::Whnf { phase, refusal }),
+                progress: control.progress,
+            }),
+            WhnfOutcome::Inconclusive(stop) => Err(Halt::stop(NatReductionStop::Whnf {
+                phase,
+                stop,
+                progress: control.progress,
+            })),
+            WhnfOutcome::InternalFault(fault) => {
+                Err(Halt::Fault(NatReductionFault::Whnf { phase, fault }))
+            }
+        };
+    }
     let outcome = {
         let term = source_term(cursor.source, candidate, generated)?;
         let budget = control.remaining_whnf();
-        match phase {
-            NatReductionPhase::OperandCore => {
-                whnf_core_at_with(term, cursor.root, context, budget, control.cancelled)
-            }
-            NatReductionPhase::OperandDelta => {
-                whnf_delta_step_at_with(term, cursor.root, context, budget, control.cancelled)
-            }
-        }
+        whnf_core_step_of_with(
+            WhnfInput::from_term(term),
+            cursor.root,
+            context,
+            budget,
+            control.cancelled,
+        )
     };
     match outcome {
-        WhnfOutcome::Complete(result) => {
-            let changed = match phase {
-                NatReductionPhase::OperandCore => result.reductions != 0,
-                NatReductionPhase::OperandDelta => result.delta_reductions != 0,
-            };
-            control.absorb_whnf(&result);
-            let next = control.retain_generated(generated, result.term, cursor.root.index())?;
-            Ok((next, changed))
+        WhnfCoreOutcome::Unchanged {
+            steps,
+            reductions,
+            delta_reductions,
+            ..
+        } => {
+            control.absorb_whnf_counters(steps, reductions, delta_reductions);
+            Ok((cursor, false))
         }
-        WhnfOutcome::Refused(refusal) => Err(Halt::Refusal {
+        WhnfCoreOutcome::Complete { result, .. } => {
+            let changed = result.reductions != 0;
+            control.absorb_whnf(&result);
+            if changed {
+                let next = control.retain_generated(generated, result.term, cursor.root.index())?;
+                Ok((next, true))
+            } else {
+                Ok((cursor, false))
+            }
+        }
+        WhnfCoreOutcome::Refused(refusal) => Err(Halt::Refusal {
             refusal: Box::new(NatReductionRefusal::Whnf { phase, refusal }),
             progress: control.progress,
         }),
-        WhnfOutcome::Inconclusive(stop) => Err(Halt::stop(NatReductionStop::Whnf {
+        WhnfCoreOutcome::Inconclusive(stop) => Err(Halt::stop(NatReductionStop::Whnf {
             phase,
             stop,
             progress: control.progress,
         })),
-        WhnfOutcome::InternalFault(fault) => {
+        WhnfCoreOutcome::InternalFault(fault) => {
+            Err(Halt::Fault(NatReductionFault::Whnf { phase, fault }))
+        }
+    }
+}
+
+enum EagerDeltaStep {
+    Changed(Cursor),
+    Unchanged,
+    PowCap(u64),
+}
+
+fn normalize_eager_delta_cursor(
+    cursor: Cursor,
+    candidate: &WireExpr,
+    generated: &mut Vec<WireExpr>,
+    context: &WhnfContext,
+    scope: NatReductionScope,
+    control: &mut Control<'_>,
+) -> Result<EagerDeltaStep, Halt> {
+    let outcome = {
+        let term = source_term(cursor.source, candidate, generated)?;
+        let budget = control.remaining_whnf();
+        let numeric = control.remaining_numeric();
+        whnf_eager_nat_at_with(
+            term,
+            cursor.root,
+            context,
+            scope,
+            budget,
+            numeric,
+            control.cancelled,
+        )
+    };
+    let phase = NatReductionPhase::OperandDelta;
+    match outcome {
+        WhnfEagerNatOutcome::Complete(eager) => {
+            let changed = eager.result.delta_reductions != 0 || eager.result.reductions != 0;
+            control.absorb_whnf(&eager.result);
+            control.absorb_whnf_nat(eager.nat_progress);
+            if changed {
+                let next =
+                    control.retain_generated(generated, eager.result.term, cursor.root.index())?;
+                Ok(EagerDeltaStep::Changed(next))
+            } else {
+                Ok(EagerDeltaStep::Unchanged)
+            }
+        }
+        WhnfEagerNatOutcome::PowCap {
+            cap,
+            steps,
+            reductions,
+            delta_reductions,
+            nat_progress,
+        } => {
+            control.absorb_whnf_counters(steps, reductions, delta_reductions);
+            control.absorb_whnf_nat(nat_progress);
+            Ok(EagerDeltaStep::PowCap(cap))
+        }
+        WhnfEagerNatOutcome::Refused(refusal) => Err(Halt::Refusal {
+            refusal: Box::new(NatReductionRefusal::Whnf { phase, refusal }),
+            progress: control.progress,
+        }),
+        WhnfEagerNatOutcome::Inconclusive(WhnfStop::NatReduction {
+            at,
+            stop,
+            completed_steps,
+            completed_reductions,
+        }) => match *stop {
+            NatReductionStop::Numeric {
+                operation,
+                stop: nat_stop,
+                progress,
+            } => {
+                control.progress.numeric_steps = control
+                    .progress
+                    .numeric_steps
+                    .saturating_add(progress.numeric_steps);
+                control.progress.numeric_materialized_limbs = control
+                    .progress
+                    .numeric_materialized_limbs
+                    .saturating_add(progress.numeric_materialized_limbs);
+                Err(Halt::stop(NatReductionStop::Numeric {
+                    operation,
+                    stop: nat_stop,
+                    progress: control.progress,
+                }))
+            }
+            other => Err(Halt::stop(NatReductionStop::Whnf {
+                phase,
+                stop: WhnfStop::NatReduction {
+                    at,
+                    stop: Box::new(other),
+                    completed_steps,
+                    completed_reductions,
+                },
+                progress: control.progress,
+            })),
+        },
+        WhnfEagerNatOutcome::Inconclusive(stop) => Err(Halt::stop(NatReductionStop::Whnf {
+            phase,
+            stop,
+            progress: control.progress,
+        })),
+        WhnfEagerNatOutcome::InternalFault(fault) => {
             Err(Halt::Fault(NatReductionFault::Whnf { phase, fault }))
         }
     }
@@ -1209,11 +1563,11 @@ fn output_term(
     let admission = control.prepare_materialization(1, owned_units, 0)?;
     let node = match executed {
         Executed::Natural(value) => ExprNode::NatLiteral {
-            limbs_le: value.into_limbs_le(),
+            limbs_le: value.into_limbs_le().into(),
         },
         Executed::Boolean(value) => ExprNode::Constant {
             name: bool_name(value, control)?,
-            levels: Vec::new(),
+            levels: crate::wire::SmallLevels::new(),
         },
         Executed::PowCap(_) => {
             return Err(Halt::Fault(NatReductionFault::ValueStack { operation }));
@@ -1273,6 +1627,21 @@ fn operand_identity(index: u8) -> NatReductionOperand {
     }
 }
 
+/// A bare monomorphic constant has the same meaning in every arena of this
+/// query. Applied functions and universe arguments require their full cursor;
+/// a name-only key would discard those semantic inputs.
+fn operand_name<'a>(
+    cursor: Cursor,
+    candidate: &'a WireExpr,
+    generated: &'a [WireExpr],
+) -> Result<Option<&'a WireName>, Halt> {
+    let term = source_term(cursor.source, candidate, generated)?;
+    Ok(match term.node(cursor.root) {
+        Some(ExprNode::Constant { name, levels }) if levels.is_empty() => Some(name),
+        _ => None,
+    })
+}
+
 fn reduce_inner(
     query: NatReductionQuery<'_>,
     budget: NatReductionBudget,
@@ -1302,33 +1671,44 @@ fn reduce_inner(
         }
     };
 
-    if scope == NatReductionScope::ClosedPair {
-        if !is_closed(
+    let candidate_closed = match scope {
+        NatReductionScope::EagerOpenPair => true,
+        NatReductionScope::WhnfHead => is_closed_in(
+            candidate,
+            NatReductionInput::Candidate,
+            candidate_root,
+            Some(context),
+            &mut control,
+        )?,
+        NatReductionScope::ClosedPair | NatReductionScope::DemandedMajor => is_closed(
             candidate,
             NatReductionInput::Candidate,
             candidate_root,
             &mut control,
-        )? {
-            return Ok(NatReductionOutcome::NotReduced {
-                reason: NatNotReduced::OpenPair {
-                    input: NatReductionInput::Candidate,
-                },
-                progress: control.progress,
-            });
-        }
-        if !is_closed(
+        )?,
+    };
+    if !candidate_closed {
+        return Ok(NatReductionOutcome::NotReduced {
+            reason: NatNotReduced::OpenPair {
+                input: NatReductionInput::Candidate,
+            },
+            progress: control.progress,
+        });
+    }
+    if scope == NatReductionScope::ClosedPair
+        && !is_closed(
             companion,
             NatReductionInput::Companion,
             companion_root,
             &mut control,
-        )? {
-            return Ok(NatReductionOutcome::NotReduced {
-                reason: NatNotReduced::OpenPair {
-                    input: NatReductionInput::Companion,
-                },
-                progress: control.progress,
-            });
-        }
+        )?
+    {
+        return Ok(NatReductionOutcome::NotReduced {
+            reason: NatNotReduced::OpenPair {
+                input: NatReductionInput::Companion,
+            },
+            progress: control.progress,
+        });
     }
 
     let top_cursor = Cursor {
@@ -1350,6 +1730,7 @@ fn reduce_inner(
     };
     let mut generated = Vec::new();
     let mut context_validated = false;
+    let mut memo = memo::NaturalMemo::default();
 
     loop {
         state = match state {
@@ -1358,10 +1739,18 @@ fn reduce_inner(
                 core_normalized,
             } => {
                 if context_validated
+                    && let Some(value) = memo.recall_operand(
+                        cursor,
+                        operand_name(cursor, candidate, &generated)?,
+                        &mut control,
+                    )?
+                {
+                    EvalState::Natural(value)
+                } else if context_validated
                     && let Some(value) =
                         direct_natural(cursor, candidate, &generated, &mut control)?
                 {
-                    EvalState::Natural(value)
+                    EvalState::Natural(Arc::new(value))
                 } else {
                     let nested = {
                         let term = source_term(cursor.source, candidate, &generated)?;
@@ -1381,12 +1770,12 @@ fn reduce_inner(
                             core_normalized: false,
                         }
                     } else if !core_normalized {
-                        let (next, _) = normalize_cursor(
+                        let (next, _) = normalize_core_cursor(
                             cursor,
-                            NatReductionPhase::OperandCore,
                             candidate,
                             &mut generated,
                             context,
+                            !context_validated,
                             &mut control,
                         )?;
                         context_validated = true;
@@ -1397,29 +1786,34 @@ fn reduce_inner(
                     } else if let Some(value) =
                         direct_natural(cursor, candidate, &generated, &mut control)?
                     {
-                        EvalState::Natural(value)
+                        EvalState::Natural(Arc::new(value))
                     } else {
                         EvalState::ForceDelta(cursor)
                     }
                 }
             }
             EvalState::ForceDelta(cursor) => {
-                let (next, changed) = normalize_cursor(
+                let step = normalize_eager_delta_cursor(
                     cursor,
-                    NatReductionPhase::OperandDelta,
                     candidate,
                     &mut generated,
                     context,
+                    scope,
                     &mut control,
                 )?;
                 context_validated = true;
-                if changed {
-                    EvalState::Seek {
+                match step {
+                    EagerDeltaStep::Changed(next) => EvalState::Seek {
                         cursor: next,
                         core_normalized: false,
+                    },
+                    EagerDeltaStep::Unchanged => EvalState::NonNatural,
+                    EagerDeltaStep::PowCap(cap) => {
+                        return Ok(NatReductionOutcome::NotReduced {
+                            reason: NatNotReduced::PowExponentAbovePinCap { cap },
+                            progress: control.progress,
+                        });
                     }
-                } else {
-                    EvalState::NonNatural
                 }
             }
             EvalState::Natural(value) => {
@@ -1429,6 +1823,17 @@ fn reduce_inner(
                         .ok_or(Halt::Fault(NatReductionFault::ValueStack {
                             operation: parsed.operation,
                         }))?;
+                // Remember the demand, not only a newly materialized arithmetic
+                // root. Beta/zeta/delta and metadata normalization may move that
+                // root into a different arena, while repeated operands still
+                // refer to their original immutable source cursor.
+                let operand = current_operand(frame)?;
+                memo.remember_operand(
+                    operand,
+                    operand_name(operand, candidate, &generated)?,
+                    &value,
+                    &mut control,
+                )?;
                 frame.values[usize::from(frame.next_operand)] = Some(value);
                 if frame.next_operand + 1 < frame.operation.arity() {
                     frame.next_operand += 1;
@@ -1475,7 +1880,7 @@ fn reduce_inner(
                                 progress: control.progress,
                             });
                         }
-                        Executed::Natural(value) => EvalState::Natural(value),
+                        Executed::Natural(value) => EvalState::Natural(Arc::new(value)),
                         Executed::Boolean(_) => EvalState::NonNatural,
                     }
                 }
@@ -1530,6 +1935,68 @@ pub fn reduce_nat_with(
     )
 }
 
+/// The natural number a normalized operand denotes: a literal or `Nat.zero`,
+/// as the pin's `is_nat_lit_ext`. `Err` is a non-canonical literal.
+pub(crate) fn natural_of(node: &ExprNode) -> Result<Option<NatValue>, ()> {
+    match node {
+        ExprNode::NatLiteral { limbs_le } => {
+            if limbs_le.last() == Some(&0) {
+                return Err(());
+            }
+            NatValue::from_limbs_le(limbs_le.to_vec())
+                .map(Some)
+                .map_err(|_| ())
+        }
+        ExprNode::Constant { name, levels }
+            if levels.is_empty() && text_name(name, "Nat", "zero") =>
+        {
+            Ok(Some(NatValue::zero()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// One operation on operands its caller already normalized to naturals: the
+/// WHNF reducer evaluates operands in its own loop and computes here, so the
+/// arithmetic is this module's in both lanes. `Nat.pow` above the pin's
+/// exponent cap is `NotReduced`, and the operation then unfolds.
+pub(crate) fn execute_operation(
+    operation: NatReductionOperation,
+    operands: &[NatValue],
+    budget: NatReductionBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> NatReductionOutcome {
+    let mut control = Control::new(budget, cancelled);
+    let executed = match (operation.arity(), operands) {
+        (1, [value]) => execute_successor(value, &mut control),
+        (2, [left, right]) => execute_binary(operation, left, right, &mut control),
+        _ => Err(Halt::Fault(NatReductionFault::ValueStack { operation })),
+    };
+    let outcome = match executed {
+        Ok(Executed::PowCap(cap)) => Ok(NatReductionOutcome::NotReduced {
+            reason: NatNotReduced::PowExponentAbovePinCap { cap },
+            progress: control.progress,
+        }),
+        Ok(executed) => output_term(executed, operation, &mut control).map(|term| {
+            NatReductionOutcome::Reduced(NatReductionResult {
+                term,
+                operation,
+                progress: control.progress,
+            })
+        }),
+        Err(halt) => Err(halt),
+    };
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(Halt::Refusal { refusal, progress }) => NatReductionOutcome::Refused {
+            refusal: *refusal,
+            progress,
+        },
+        Err(Halt::Stop(stop)) => NatReductionOutcome::Inconclusive(*stop),
+        Err(Halt::Fault(fault)) => NatReductionOutcome::InternalFault(fault),
+    }
+}
+
 pub(crate) fn reduce_nat_at_with(
     query: NatReductionQuery<'_>,
     budget: NatReductionBudget,
@@ -1544,5 +2011,166 @@ pub(crate) fn reduce_nat_at_with(
         },
         Err(Halt::Stop(stop)) => NatReductionOutcome::Inconclusive(*stop),
         Err(Halt::Fault(fault)) => NatReductionOutcome::InternalFault(fault),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(index: usize) -> ExprId {
+        ExprId::from_index(index).expect("a small test arena")
+    }
+
+    fn literal(value: u64) -> ExprNode {
+        ExprNode::NatLiteral {
+            limbs_le: crate::wire::SmallLimbs::one(value),
+        }
+    }
+
+    /// `Nat.add 2 3`.
+    fn two_plus_three() -> WireExpr {
+        let add = WireName::from_parts(vec![
+            NamePart::Text("Nat".to_owned()),
+            NamePart::Text("add".to_owned()),
+        ]);
+        WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: add,
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                literal(2),
+                literal(3),
+                ExprNode::Apply {
+                    function: id(0),
+                    argument: id(1),
+                },
+                ExprNode::Apply {
+                    function: id(3),
+                    argument: id(2),
+                },
+            ],
+            Vec::new(),
+            id(4),
+        )
+    }
+
+    fn reduced_to_five(outcome: &NatReductionOutcome) -> Option<&NatReductionProgress> {
+        match outcome {
+            NatReductionOutcome::Reduced(result)
+                if result.term.node(result.term.root())
+                    == Some(&ExprNode::NatLiteral {
+                        limbs_le: crate::wire::SmallLimbs::one(5),
+                    }) =>
+            {
+                Some(&result.progress)
+            }
+            _ => None,
+        }
+    }
+
+    /// Bead fln-e44s. `a_48 = a_47 a_47`, ..., `a_0 = 7`: 49 nodes, a tree of
+    /// 2^48 paths. A companion this shared costs the pin nothing, whose
+    /// `has_fvar` is cached per node; walking it once per path exhausted the
+    /// checker's work items on `Std.Http.instInhabitedCustomStatus._proof_1`,
+    /// whose companion is the whole `decide` term. Walked once per node, the
+    /// closed pair reduces within a budget of a thousand work items.
+    #[test]
+    fn a_shared_companion_is_walked_once_per_node() {
+        let mut nodes = vec![literal(7)];
+        for level in 1..=48 {
+            nodes.push(ExprNode::Apply {
+                function: id(level - 1),
+                argument: id(level - 1),
+            });
+        }
+        let companion = WireExpr::from_parts(nodes, Vec::new(), id(48));
+        let budget = NatReductionBudget {
+            max_steps: 1_000,
+            max_work_items: 1_000,
+            ..NatReductionBudget::unlimited()
+        };
+        let outcome = reduce_nat(
+            &two_plus_three(),
+            &companion,
+            &WhnfContext::default(),
+            budget,
+        );
+        let progress = reduced_to_five(&outcome);
+        assert!(progress.is_some(), "{outcome:?}");
+        if let Some(progress) = progress {
+            assert!(progress.work_items < 200, "{progress:?}");
+        }
+    }
+
+    /// A node first reached under a binder, where its `#0` is bound, and then
+    /// at depth 0, where the same `#0` is loose, must be walked again: the
+    /// companion `#0 (fun (_ : 1) => #0)` shares one `#0` node and is open. The
+    /// same term with the loose occurrence removed is closed.
+    #[test]
+    fn a_node_reached_again_with_fewer_binders_is_walked_again() {
+        let open = WireExpr::from_parts(
+            vec![
+                ExprNode::Bound { index: 0 },
+                literal(1),
+                ExprNode::Lambda {
+                    binder_name: WireName::default(),
+                    binder_type: id(1),
+                    body: id(0),
+                    style: crate::wire::BinderStyle::Default,
+                },
+                ExprNode::Apply {
+                    function: id(0),
+                    argument: id(2),
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        let outcome = reduce_nat(
+            &two_plus_three(),
+            &open,
+            &WhnfContext::default(),
+            NatReductionBudget::unlimited(),
+        );
+        assert!(
+            matches!(
+                outcome,
+                NatReductionOutcome::NotReduced {
+                    reason: NatNotReduced::OpenPair {
+                        input: NatReductionInput::Companion,
+                    },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+
+        let closed = WireExpr::from_parts(
+            vec![
+                ExprNode::Bound { index: 0 },
+                literal(1),
+                ExprNode::Lambda {
+                    binder_name: WireName::default(),
+                    binder_type: id(1),
+                    body: id(0),
+                    style: crate::wire::BinderStyle::Default,
+                },
+                ExprNode::Apply {
+                    function: id(2),
+                    argument: id(1),
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        let outcome = reduce_nat(
+            &two_plus_three(),
+            &closed,
+            &WhnfContext::default(),
+            NatReductionBudget::unlimited(),
+        );
+        assert!(reduced_to_five(&outcome).is_some(), "{outcome:?}");
     }
 }

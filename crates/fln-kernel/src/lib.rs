@@ -82,6 +82,16 @@ impl Declaration {
             Declaration::Mutual(_) | Declaration::Inductive(_) | Declaration::Quotient(_) => &[],
         }
     }
+
+    fn checking_safety(&self) -> DefinitionSafety {
+        // Pin add_axiom permits unsafe references only in an unsafe axiom.
+        // add_opaque deliberately uses a safe checker even for unsafe opaques;
+        // non-safe definitions have their own admission paths below.
+        match self {
+            Declaration::Axiom(v) if v.is_unsafe => DefinitionSafety::Unsafe,
+            _ => DefinitionSafety::Safe,
+        }
+    }
 }
 
 /// The kernel's one authority (§8.2b): checks the declaration against the
@@ -107,20 +117,107 @@ pub fn check(env: &Environment, decl: &Declaration, budget: Budget) -> Outcome<V
         }
         _ => {}
     }
-    // Pin add_definition (unsafe branch) / add_mutual (partial|unsafe):
-    // a NON-SAFE definition checks its header against `env`, is added to a
-    // scratch environment (non-safe definitions may be recursive — the
-    // `._unsafe_rec` implementation helpers reference themselves), and checks
-    // its body there, under a checker running at the definition's own safety.
+    // Pin add_definition (environment.cpp:160-190): only an UNSAFE definition
+    // checks its header against `env`, is added to a scratch environment (so it
+    // may be recursive), and checks its body there under an unsafe checker. A
+    // PARTIAL `defnDecl` takes the other branch, a default (safe) type checker
+    // with no pre-add: the pin rejects it when it is self-recursive (unknown
+    // constant) or references a partial constant. Partial recursion is admitted
+    // only as a mutual block (`add_mutual`, above), which is how Lean adds
+    // partial definitions and how the .olean planner presents them (fln-tio5).
     if let Declaration::Defn(v) = decl
-        && v.safety != DefinitionSafety::Safe
+        && v.safety == DefinitionSafety::Unsafe
     {
         return check_nonsafe_definition(env, v, budget);
     }
-    let mut checker = TypeChecker::new(env, decl.level_params(), budget);
+    let mut checker =
+        TypeChecker::new_with_safety(env, decl.level_params(), budget, decl.checking_safety());
     let outcome = check_inner(env, decl, &mut checker);
     let consumption = checker.consumption();
     check_result_to_outcome(outcome, consumption, budget)
+}
+
+/// Non-authoritative unfold-count observation for differential diagnostics
+/// (`fln-kernel-unfold-differential-tfvw`). Never mints admission tokens.
+#[derive(Debug, Clone)]
+pub struct UnfoldObservation {
+    pub outcome: Outcome<Verdict>,
+    pub steps_used: u64,
+    pub unfolds: std::collections::BTreeMap<Name, u64>,
+    pub cache_summary: String,
+}
+
+/// Check `decl` while recording every delta unfold and recursor/quotient
+/// reduction into `unfolds` (mirroring Lean 4 `Kernel.Diagnostics.unfoldCounter`).
+/// When `force_left_delta` is true, lazy delta always unfolds the left term first
+/// (negative control proving the differential detects priority-order divergences).
+pub fn observe_unfolds(
+    env: &Environment,
+    decl: &Declaration,
+    budget: Budget,
+    force_left_delta: bool,
+) -> UnfoldObservation {
+    if let Some(refusal) = refuse_uncalibrated_budget(budget) {
+        return UnfoldObservation {
+            outcome: refusal,
+            steps_used: 0,
+            unfolds: std::collections::BTreeMap::new(),
+            cache_summary: String::new(),
+        };
+    }
+    match decl {
+        Declaration::Inductive(_) | Declaration::Quotient(_) | Declaration::Mutual(_) => {
+            let outcome = check(env, decl, budget);
+            let steps_used = match &outcome {
+                Outcome::Complete(Verdict::Accepted { consumption, .. })
+                | Outcome::Complete(Verdict::Rejected { consumption, .. }) => {
+                    consumption.steps_used
+                }
+                _ => budget.steps,
+            };
+            UnfoldObservation {
+                outcome,
+                steps_used,
+                unfolds: std::collections::BTreeMap::new(),
+                cache_summary: String::new(),
+            }
+        }
+        Declaration::Defn(v) if v.safety == DefinitionSafety::Unsafe => {
+            let outcome = check_nonsafe_definition(env, v, budget);
+            let steps_used = match &outcome {
+                Outcome::Complete(Verdict::Accepted { consumption, .. })
+                | Outcome::Complete(Verdict::Rejected { consumption, .. }) => {
+                    consumption.steps_used
+                }
+                _ => budget.steps,
+            };
+            UnfoldObservation {
+                outcome,
+                steps_used,
+                unfolds: std::collections::BTreeMap::new(),
+                cache_summary: String::new(),
+            }
+        }
+        _ => {
+            let mut checker = TypeChecker::new_with_safety(
+                env,
+                decl.level_params(),
+                budget,
+                decl.checking_safety(),
+            );
+            checker.enable_unfold_observation(force_left_delta);
+            let outcome = check_inner(env, decl, &mut checker);
+            let consumption = checker.consumption();
+            let unfolds = checker.take_unfold_counts();
+            let cache_summary = checker.cache_diagnostic_summary();
+            UnfoldObservation {
+                outcome: check_result_to_outcome(outcome, consumption, budget),
+                steps_used: consumption.steps_used,
+                unfolds,
+                cache_summary,
+            }
+        }
+    }
 }
 
 fn add_consumption(total: &mut verdict::Consumption, increment: verdict::Consumption) {
@@ -154,11 +251,12 @@ fn recursive_header(definition: &DefinitionVal) -> DefinitionVal {
     }
 }
 
-/// Pin environment.cpp:160/225 (`add_definition` unsafe branch, `add_mutual`):
-/// header first (name/level laws + the type is a sort, under a checker at the
-/// definition's own safety), then the body against a scratch env CONTAINING
-/// the definition, defeq to the declared type. Non-safe definitions can be
-/// recursive — that is exactly why the body checks after the add.
+/// Pin environment.cpp:163-178 (`add_definition`, unsafe branch): header
+/// first (name/level laws + the type is a sort, under an unsafe checker), then
+/// the body against a scratch env CONTAINING the definition, defeq to the
+/// declared type. Unsafe definitions can be recursive — that is exactly why
+/// the body checks after the add. A partial `Declaration::Defn` never comes
+/// here (fln-tio5); partial recursion goes through `add_mutual`.
 fn check_nonsafe_definition(
     env: &Environment,
     v: &DefinitionVal,
@@ -196,6 +294,7 @@ fn check_nonsafe_definition(
     let mut body =
         TypeChecker::new_with_safety(&scratch, &v.base.level_params, remaining, v.safety);
     let outcome = (|| -> Result<(), Stop> {
+        check_closed_declaration_expr(&v.value)?;
         let value_type = body.infer(&v.value, 0)?;
         if !body.def_eq_public(&value_type, &v.base.type_, 0)? {
             return Err(Stop::Reject(
@@ -288,6 +387,7 @@ fn check_mutual_definitions(
                 safety,
             );
             let result = (|| -> Result<(), Stop> {
+                check_closed_declaration_expr(&definition.value)?;
                 let value_type = checker.infer(&definition.value, 0)?;
                 if !checker.def_eq_public(&value_type, &definition.base.type_, 0)? {
                     return Err(Stop::Reject(
@@ -405,6 +505,27 @@ fn exhaustion_outcome(
     }
 }
 
+/// Pin `check_no_metavar_no_fvar`: an input declaration must not refer to
+/// elaborator locals, including names that a checker will generate when it
+/// opens binders. Check the constructor-maintained flags before opening any
+/// telescope; rejecting free variables inside `infer` would also reject the
+/// legitimate locals used by inductive checking and conversion queries.
+fn check_closed_declaration_expr(expr: &fln_core::expr::Expr) -> Result<(), Stop> {
+    if expr.has_expr_mvar() || expr.has_level_mvar() {
+        return Err(Stop::Reject(
+            RejectClass::MVarInKernel,
+            "declaration contains metavariables".to_string(),
+        ));
+    }
+    if expr.has_fvar() {
+        return Err(Stop::Reject(
+            RejectClass::UnknownFVar,
+            "declaration contains free variables".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The shared header laws (KR-970/971/972) for a single-constant declaration.
 fn check_header(
     env: &Environment,
@@ -430,6 +551,7 @@ fn check_header(
             ));
         }
     }
+    check_closed_declaration_expr(type_)?;
     let type_sort = checker.infer(type_, 0)?;
     let type_sort = checker.whnf_public(&type_sort, 0)?;
     if !matches!(type_sort.node(), fln_core::expr::ExprNode::Sort { .. }) {
@@ -479,6 +601,7 @@ fn check_inner(
             return Ok(());
         }
     };
+    check_closed_declaration_expr(type_)?;
     let type_sort = checker.infer(type_, 0)?;
     let type_sort = checker.whnf_public(&type_sort, 0)?;
     if !matches!(type_sort.node(), fln_core::expr::ExprNode::Sort { .. }) {
@@ -502,6 +625,7 @@ fn check_inner(
     }
     // KR-974 (bodies): the inferred body type must be defeq to the declared type.
     if let Some(body) = body {
+        check_closed_declaration_expr(body)?;
         let body_type = checker.infer(body, 0)?;
         if !checker.def_eq_public(&body_type, type_, 0)? {
             return Err(Stop::Reject(
@@ -526,12 +650,87 @@ pub fn check_def_eq(
     s: &fln_core::expr::Expr,
     budget: Budget,
 ) -> Outcome<Verdict> {
+    def_eq_query(env, lparams, t, s, budget, None)
+}
+
+/// Delta restrictions for one conversion query. The borrowed set is immutable
+/// for the whole query, including its private normalization caches.
+/// Restrictions cannot grant declaration authority or enable any reduction
+/// unavailable to the ordinary kernel.
+#[derive(Debug, Clone, Copy)]
+pub struct DefEqUnfolding<'a> {
+    pub opaque_definitions: &'a std::collections::BTreeSet<Name>,
+    pub unfold_theorems: bool,
+}
+
+/// An equality query with caller-selected delta restrictions. Elaboration uses
+/// this to preserve its reducibility settings while retaining the kernel's
+/// conversion rules. [`check`], [`check_def_eq`] and declaration admission keep
+/// their ordinary unfolding policy. The supplied budget is used unchanged.
+pub fn check_def_eq_with_unfolding(
+    env: &Environment,
+    lparams: &[Name],
+    t: &fln_core::expr::Expr,
+    s: &fln_core::expr::Expr,
+    budget: Budget,
+    unfolding: DefEqUnfolding<'_>,
+) -> Outcome<Verdict> {
+    def_eq_query(env, lparams, t, s, budget, Some(unfolding))
+}
+
+/// Check a term at an expected type under one query's delta restrictions.
+/// Both the original term and its expected type are inferred under the policy;
+/// an application cannot hide a forbidden argument conversion behind an equal
+/// result type. This query admits no declaration and uses the supplied budget
+/// unchanged. Ordinary declaration checking retains its own unfolding policy.
+pub fn check_type_with_unfolding(
+    env: &Environment,
+    lparams: &[Name],
+    value: &fln_core::expr::Expr,
+    expected: &fln_core::expr::Expr,
+    budget: Budget,
+    unfolding: DefEqUnfolding<'_>,
+) -> Outcome<Verdict> {
     if let Some(refusal) = refuse_uncalibrated_budget(budget) {
         return refusal;
     }
-    let mut checker = TypeChecker::new(env, lparams, budget);
+    let mut checker = TypeChecker::new_for_def_eq(env, lparams, budget, Some(unfolding));
+    let outcome = (|| {
+        let type_sort = checker.infer(expected, 0)?;
+        let type_sort = checker.whnf_public(&type_sort, 0)?;
+        if !matches!(type_sort.node(), fln_core::expr::ExprNode::Sort { .. }) {
+            return Err(Stop::Reject(
+                RejectClass::SortExpected,
+                "expected type is not a sort".to_string(),
+            ));
+        }
+        let inferred = checker.infer(value, 0)?;
+        checker.def_eq_public(&inferred, expected, 0)
+    })();
+    conversion_query_outcome(outcome, checker.consumption(), budget)
+}
+
+fn def_eq_query(
+    env: &Environment,
+    lparams: &[Name],
+    t: &fln_core::expr::Expr,
+    s: &fln_core::expr::Expr,
+    budget: Budget,
+    unfolding: Option<DefEqUnfolding<'_>>,
+) -> Outcome<Verdict> {
+    if let Some(refusal) = refuse_uncalibrated_budget(budget) {
+        return refusal;
+    }
+    let mut checker = TypeChecker::new_for_def_eq(env, lparams, budget, unfolding);
     let outcome = checker.def_eq_public(t, s, 0);
-    let consumption = checker.consumption();
+    conversion_query_outcome(outcome, checker.consumption(), budget)
+}
+
+fn conversion_query_outcome(
+    outcome: Result<bool, Stop>,
+    consumption: verdict::Consumption,
+    budget: Budget,
+) -> Outcome<Verdict> {
     match outcome {
         Ok(true) => Outcome::complete(Verdict::Accepted { consumption }),
         Ok(false) => Outcome::complete(Verdict::Rejected {

@@ -1,0 +1,1155 @@
+//! Goal rewriting by explicit equality proofs. The result is an Eq.rec term,
+//! never an unchecked change of the goal's type or a new equality axiom.
+mod locations;
+mod matching;
+mod offset;
+mod simplify;
+pub(in crate::source) use simplify::SimpKeyCache;
+use simplify::SimpRule;
+pub(super) use simplify::ac_expr_lt;
+
+pub(in crate::source) struct RewriteMatch {
+    rule: Typed,
+    occurrence: Expr,
+    premises: Vec<ProofGoal>,
+    /// A simp rule whose sides are equal up to its pattern variables (`SimpTheorem.perm`).
+    perm: bool,
+    /// Simplification's post-order ordinal of the occurrence in the target (one-based).
+    position: usize,
+    /// Simplification's rule pattern before matching, its holes open.
+    pattern: Option<Expr>,
+}
+
+use super::*;
+use fln_core::level::{LMVarId, Level, LevelView};
+use fln_env::constants::ConstantInfo;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+impl Context {
+    pub(super) fn rewrite_rules<'a>(
+        &mut self,
+        args: &'a [Syntax],
+        close: bool,
+    ) -> Result<VecDeque<RewriteRule<'a>>, NatDefinitionElabError> {
+        let [keyword, config, sequence, _location] = args else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(
+            keyword,
+            if close { "rw" } else { "rewrite" },
+            "rewrite keyword",
+        )?;
+        expect_default_config(config, "default rewrite configuration")?;
+        let parts = expect_node(
+            sequence,
+            &parser_kind(&["Tactic", "rwRuleSeq"]),
+            3,
+            "rewrite rule sequence",
+        )?;
+        expect_atom(&parts[0], "[", "rewrite rule opener")?;
+        expect_atom(&parts[2], "]", "rewrite rule closer")?;
+        let rows = expect_null_args(&parts[1], "rewrite rules")?;
+        if rows.is_empty() {
+            return Err(error(TacticError::MalformedScript));
+        }
+        let mut rules = VecDeque::new();
+        for (index, row) in rows.iter().enumerate() {
+            self.tick()?;
+            if index % 2 == 1 {
+                expect_atom(row, ",", "rewrite rule separator")?;
+                continue;
+            }
+            let parts = expect_node(row, &parser_kind(&["Tactic", "rwRule"]), 2, "rewrite rule")?;
+            let direction = expect_null_args(&parts[0], "rewrite direction")?;
+            let reverse = match direction {
+                [] => false,
+                [Syntax::Atom { val, .. }] if val == "←" || val == "<-" => true,
+                _ => return Err(error(TacticError::MalformedScript)),
+            };
+            rules.push_back(RewriteRule {
+                syntax: &parts[1],
+                reverse,
+                post: true,
+                global: None,
+            });
+        }
+        Ok(rules)
+    }
+
+    /// `rw`'s closing `try (with_reducible rfl)` (vendored Init/Tactics.lean:605-609) on the
+    /// rewritten goal: `Eq.refl` and `HEq.refl` at reducible transparency, and `Iff.refl` for
+    /// an `↔` goal where the environment declares it (`@[refl]` and `exact Iff.rfl`,
+    /// Init/Core.lean:1035,1042; `Lean.MVarId.applyRfl`, Lean/Meta/Tactic/Rfl.lean:67).
+    ///
+    /// That `rfl` is the whole macro chain: `exact Iff.rfl` and `eq_refl` compare the sides
+    /// under the elaborator's configuration, then `apply_rfl` under `approxDefEq`, with
+    /// quasi-patterns (`Lean/Meta/Tactic/Rfl.lean:86`). Both comparisons here are transactional,
+    /// so a goal holding a hole is retried with quasi-patterns when the first answer is no.
+    pub(super) fn rewrite_reflexivity(
+        &mut self,
+        goal: &ProofGoal,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut value = self.rewrite_reflexivity_candidate(goal)?;
+        if value.is_none()
+            && !self.txn.quasi_pattern_approx
+            && self.instantiate(&goal.target)?.has_expr_mvar()
+        {
+            self.txn.quasi_pattern_approx = true;
+            let approximate = self.rewrite_reflexivity_candidate(goal);
+            self.txn.quasi_pattern_approx = false;
+            value = approximate?;
+        }
+        let Some(value) = value else {
+            return Ok(false);
+        };
+        // Each rewrite created a separate child. Its parent's introduced-binder
+        // closure remains below it on the work stack.
+        self.txn
+            .assign_mvar(
+                goal.id.clone(),
+                value,
+                AssignmentJustification::Tactic {
+                    tactic_name: Name::from_components(["rw", "rfl"]),
+                },
+            )
+            .map_err(|e| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Metavariable(e),
+                )))
+            })?;
+        Ok(true)
+    }
+
+    fn rewrite_reflexivity_candidate(
+        &mut self,
+        goal: &ProofGoal,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        match self.rewrite_iff_reflexivity(goal)? {
+            Some(value) => Ok(Some(value)),
+            None => self.automatic_reflexivity_candidate(goal, true),
+        }
+    }
+
+    /// `Iff.refl a` for a goal `a ↔ b` whose sides agree at reducible transparency, the
+    /// goal head read by `whnfR`. `None` for any other goal, or where `Iff.refl` is not
+    /// the pin's `(a : Prop) → a ↔ a`.
+    fn rewrite_iff_reflexivity(
+        &mut self,
+        goal: &ProofGoal,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        self.flush(false)?;
+        let target = self.whnf_with_transparency(
+            &goal.target,
+            UnificationTransparency::Abbreviations,
+            true,
+        )?;
+        let iff = Name::from_components(["Iff"]);
+        let ExprNode::App { f, a: right } = target.node() else {
+            return Ok(None);
+        };
+        let ExprNode::App { f: head, a: left } = f.node() else {
+            return Ok(None);
+        };
+        if !matches!(head.node(), ExprNode::Const { name, levels } if name == &iff && levels.is_empty())
+        {
+            return Ok(None);
+        }
+        let refl = Name::from_components(["Iff", "refl"]);
+        let statement = app(
+            Expr::const_(iff, Vec::new()),
+            [
+                Expr::bvar(0).expect("fixed binder"),
+                Expr::bvar(0).expect("fixed binder"),
+            ],
+        );
+        if !self.txn.env.find(&refl).is_some_and(|info| {
+            info.constant_val().level_params.is_empty()
+                && matches!(info.constant_val().type_.node(), ExprNode::ForallE {
+                    binder_type, body, binder_info: BinderInfo::Default, ..
+                } if binder_type == &Expr::sort(Level::zero()) && body == &statement)
+        }) {
+            return Ok(None);
+        }
+        let mut budget = UnificationBudget::new(self.kernel);
+        budget.zeta_delta = true;
+        if !self.proof_types_match_with_budget(left, right, budget)? {
+            return Ok(None);
+        }
+        Ok(Some(Expr::app(
+            Expr::const_(refl, Vec::new()),
+            left.clone(),
+        )))
+    }
+
+    /// Automatic tactic closure uses reducible transparency for both the goal
+    /// head and its operands. Ordinary `rfl` retains its separate, wider policy.
+    pub(super) fn automatic_reflexivity_candidate(
+        &mut self,
+        goal: &ProofGoal,
+        zeta_delta: bool,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        self.flush(false)?;
+        let transparency = UnificationTransparency::Abbreviations;
+        let target = self.whnf_with_transparency(&goal.target, transparency, zeta_delta)?;
+        if let Some((level, alpha, left, beta, right)) = equality::heterogeneous_target(&target) {
+            let mut budget = UnificationBudget::new(self.kernel);
+            budget.zeta_delta = zeta_delta;
+            let alpha_nf = self.whnf_with_transparency(&alpha, transparency, zeta_delta)?;
+            let beta_nf = self.whnf_with_transparency(&beta, transparency, zeta_delta)?;
+            if !self.proof_types_match_with_budget(&alpha_nf, &beta_nf, budget)? {
+                return Ok(None);
+            }
+            let left_nf = self.whnf_with_transparency(&left, transparency, zeta_delta)?;
+            let right_nf = self.whnf_with_transparency(&right, transparency, zeta_delta)?;
+            // An `HEq` goal gets the reduced sides, which the arithmetic walk does
+            // not read by shape: the pin's automatic closure leaves closed
+            // arithmetic under `HEq` unsolved (`HEq (2 + 3) 5 := by simp only []`
+            // is "`simp` made no progress", v4.32.0). Only `Eq` goals compute.
+            if !self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?
+                && !self.rewrite_arithmetic_reflexivity(goal, &left_nf, &right_nf)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(app(
+                Expr::const_(Name::from_components(["HEq", "refl"]), vec![level]),
+                [alpha, left_nf],
+            )));
+        }
+        let Some((level, alpha, left, right)) = equality_target(&target) else {
+            return Ok(None);
+        };
+        // The arithmetic walk reads class terms by shape, so it gets the sides as
+        // elaborated: abbreviation WHNF leaves `HAdd.hAdd …` as a projection stuck
+        // on an `ImplicitReducible` instance, a shape it cannot read.
+        let left_nf = self.whnf_with_transparency(&left, transparency, zeta_delta)?;
+        let right_nf = self.whnf_with_transparency(&right, transparency, zeta_delta)?;
+        let mut budget = UnificationBudget::new(self.kernel);
+        budget.zeta_delta = zeta_delta;
+        // The pin compares Nat offsets and literals under any head before reducing either side
+        // (`offsetCnstrs`, true by default, vendored Lean/Meta/Basic.lean:145; `isDefEqOffset`,
+        // Lean/Meta/Offset.lean:116),
+        // so `rw`'s closing `rfl` and simp's `eq_self` both close `g (1 + 1) = g 2` and
+        // `g (x + 1) = g (Nat.succ x)` at reducible transparency. Without it only a top-level
+        // offset was read (`automatic_nat_offset_reflexivity`). The `HEq` branch above is left
+        // as it is: the pin's `simp only` carries no `heq_self`.
+        budget.offset_constraints = true;
+        if !self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?
+            && !self.automatic_nat_offset_reflexivity(&alpha, &left, &right, zeta_delta)?
+            && !self.rewrite_arithmetic_reflexivity(goal, &left, &right)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(app(
+            Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+            [alpha, left_nf],
+        )))
+    }
+
+    /// The source unifier has no literal arithmetic reducer. Reuse K1 only
+    /// for closed arithmetic over the exact seed primitives: unrestricted
+    /// kernel conversion would also unfold ordinary definitions, exceeding
+    /// automatic closure's reducible transparency. Final admission checks both seats.
+    ///
+    /// Numerals and operators are elaborated as their class terms
+    /// (`OfNat.ofNat Nat 2 (instOfNatNat 2)`, `HAdd.hAdd Nat Nat Nat ...`). Those
+    /// are read by shape, as the pin's `evalNat` and its Nat simprocs read them:
+    /// an `OfNat.ofNat Nat` numeral, a Nat-typed heterogeneous operator, or
+    /// `Nat.succ` contributes its operands, and K1 below decides the equation
+    /// through whatever instance the term carries. Unfolding cannot stand in for
+    /// this. The effective reducibility table makes every native instance
+    /// `ImplicitReducible`, which abbreviation transparency leaves folded, and
+    /// instance transparency would also unfold `Nat.add`, whose status at the pin
+    /// is the same. Any other application is unfolded at abbreviation
+    /// transparency and qualifies only if that exposes one of these, so an
+    /// ordinary definition stays opaque, as at the pin.
+    fn rewrite_arithmetic_reflexivity(
+        &mut self,
+        goal: &ProofGoal,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let left = self.instantiate(left)?;
+        let right = self.instantiate(right)?;
+        // K1 runs in an empty local context: only closed terms qualify, even when
+        // a reduction below would have discarded the open part.
+        if [&left, &right].iter().any(|term| {
+            term.has_fvar()
+                || term.has_expr_mvar()
+                || term.has_level_mvar()
+                || term.has_loose_bvars()
+        }) {
+            return Ok(false);
+        }
+        let mut work = vec![left.clone(), right.clone()];
+        // Every visited term stays alive, so an allocation identity is never reused.
+        let mut visited = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(term) = work.pop() {
+            if !seen.insert(term.allocation_identity()) {
+                continue;
+            }
+            self.tick()?;
+            let mut head = &term;
+            let mut arguments = Vec::new();
+            while let ExprNode::App { f, a } = head.node() {
+                arguments.push(a.clone());
+                head = f;
+            }
+            match head.node() {
+                ExprNode::Lit {
+                    literal: Literal::Nat(_),
+                } if arguments.is_empty() => {}
+                ExprNode::MData { expr, .. } if arguments.is_empty() => work.push(expr.clone()),
+                // A source ascription `(10 : Nat)` is the numeral itself at the pin; this
+                // elaborator keeps it as `let _ : T := e; _`, which zeta-free WHNF leaves.
+                ExprNode::LetE { value, .. }
+                    if arguments.is_empty() && matching::is_ascription(&term) =>
+                {
+                    work.push(value.clone());
+                }
+                ExprNode::Const { name, levels }
+                    if levels.is_empty() && self.exact_nat_intrinsic(name) =>
+                {
+                    work.extend(arguments);
+                }
+                ExprNode::Const { name, .. }
+                    if nat_arithmetic_operands(name, &arguments).is_some() =>
+                {
+                    let operands = nat_arithmetic_operands(name, &arguments).unwrap_or_default();
+                    work.extend(operands.iter().map(|&index| arguments[index].clone()));
+                }
+                _ => {
+                    let reduced = self.whnf_with_transparency(
+                        &term,
+                        UnificationTransparency::Abbreviations,
+                        false,
+                    )?;
+                    if reduced == term {
+                        return Ok(false);
+                    }
+                    work.push(reduced);
+                }
+            }
+            visited.push(term);
+        }
+        match fln_kernel::check_def_eq(&self.txn.env, &[], &left, &right, self.kernel) {
+            Outcome::Complete(Verdict::Accepted { .. }) => Ok(true),
+            Outcome::Complete(Verdict::Rejected { .. }) => Ok(false),
+            outcome => Err(failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::AssignmentCheck {
+                    id: goal.id.clone(),
+                    outcome: Box::new(outcome),
+                },
+            )))),
+        }
+    }
+
+    /// `name` is one of the seed's Nat intrinsics returning `Nat`, and the
+    /// environment holds exactly the seed's checked declaration under that name.
+    fn exact_nat_intrinsic(&self, name: &Name) -> bool {
+        let Some(expected) = crate::seed::source_intrinsic_seed_declaration(name) else {
+            return false;
+        };
+        let expected = match expected {
+            Declaration::Axiom(value) => ConstantInfo::Axiom(value),
+            Declaration::Defn(value) => ConstantInfo::Defn(value),
+            _ => return false,
+        };
+        let mut result = &expected.constant_val().type_;
+        while let ExprNode::ForallE { body, .. } = result.node() {
+            result = body;
+        }
+        matches!(result.node(), ExprNode::Const { name, levels }
+            if name == &Name::from_components(["Nat"]) && levels.is_empty())
+            && self.txn.env.find(name) == Some(&expected)
+            && (name != &Name::from_components(["Nat", "add"])
+                || crate::seed::has_nat_add_seed_dependencies(&self.txn.env))
+    }
+
+    pub(in crate::source) fn rewrite_proof_term<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        rule: Typed,
+        reverse: bool,
+        remaining: VecDeque<RewriteRule<'a>>,
+        close: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        self.flush(false)?;
+        let original_target = self.instantiate(&goal.target)?;
+        let RewriteMatch {
+            rule,
+            occurrence,
+            premises,
+            ..
+        } = self
+            .instantiate_rewrite_rule(rule, &original_target, reverse, false, &[])?
+            .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+        let (next_goal, value) = self.rewrite_transport(&goal, rule, &occurrence, reverse, true)?;
+        proof.work.push(Work::Close(goal, value));
+        // LIFO: the rewritten goal comes first, then this rule's premises in
+        // telescope order. A later rule's premises precede earlier ones.
+        proof
+            .work
+            .extend(premises.into_iter().rev().map(Work::Goal));
+        proof.work.push(Work::Rewrite(next_goal, remaining, close));
+        Ok(())
+    }
+
+    /// Conversion mode's rewrite of an expression by one rule (`MVarId.rewrite`, vendored
+    /// src/Lean/Meta/Tactic/Rewrite.lean, as `Conv.evalRewrite` calls it on `lhs`): `lhs` with
+    /// every occurrence of the rule's instantiated side replaced, the equation
+    /// `congrArg (fun _a => …) h` between them, and the rule's hypotheses left as goals.
+    pub(in crate::source) fn conv_rewrite_expression(
+        &mut self,
+        lhs: &Expr,
+        rule: Typed,
+        reverse: bool,
+    ) -> Result<(Expr, Expr, Vec<ProofGoal>), NatDefinitionElabError> {
+        self.flush(false)?;
+        let target = self.instantiate(lhs)?;
+        let RewriteMatch {
+            rule,
+            occurrence,
+            premises,
+            ..
+        } = self
+            .instantiate_rewrite_rule(rule, &target, reverse, false, &[])?
+            .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+        let (next, proof) = self.conv_congr_arg_step(&target, rule, &occurrence, reverse, true)?;
+        Ok((next, proof, premises))
+    }
+
+    /// `target` with `occurrence` (an instance of the side `evidence` rewrites, its right side
+    /// when `reverse`) replaced by the other side, and `congrArg (fun _a => …) h : target =
+    /// target'`, `h` the evidence reversed by equality induction when `reverse`.
+    /// The congruence is built through the shared Eq.rec proof constructor, so
+    /// the native source seed needs no separately named Prelude helper.
+    /// With `kabstract`, every
+    /// instance of `occurrence` is abstracted as `rw` abstracts it
+    /// ([`Self::rewrite_kabstract`]; the pin's conv `rewrite` is the same `MVarId.rewrite`,
+    /// Lean/Meta/Tactic/Rewrite.lean:47); otherwise only its exact copies, as simp's step.
+    pub(in crate::source) fn conv_congr_arg_step(
+        &mut self,
+        target: &Expr,
+        evidence: Typed,
+        occurrence: &Expr,
+        reverse: bool,
+        kabstract: bool,
+    ) -> Result<(Expr, Expr), NatDefinitionElabError> {
+        let evidence_type = self.whnf(&evidence.type_)?;
+        let (u, alpha, from, to) =
+            equality_target(&evidence_type).ok_or_else(|| error(TacticError::ExpectedEquality))?;
+        let from = self.instantiate(&from)?;
+        let to = self.instantiate(&to)?;
+        let alpha = self.instantiate(&alpha)?;
+        let value = self.instantiate(&evidence.value)?;
+        let pattern = self.instantiate(occurrence)?;
+        if pattern.has_expr_mvar()
+            || pattern.has_loose_bvars()
+            || !self.rewrite_levels_known(&pattern, target)?
+        {
+            return Err(error(TacticError::ExpectedEquality));
+        }
+        let (replacement, equation) = if reverse {
+            (
+                from.clone(),
+                self.symmetric_equality(&u, &alpha, &from, &to, value)?,
+            )
+        } else {
+            (to, value)
+        };
+        let marker = FVarId(self.fresh_name()?);
+        let (template, matched) = if kabstract {
+            self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?
+        } else {
+            self.rewrite_template(target, &pattern, &Expr::fvar(marker.clone()))?
+        };
+        if !matched {
+            return Err(error(TacticError::RewriteNoMatch));
+        }
+        let abstracted = template
+            .abstract_fvar(&marker, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let next = self.substitute(&abstracted, &replacement)?;
+        let next = self.instantiate(&next)?;
+        let target_type = self
+            .known_type(target)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let target_type = self.instantiate(&target_type)?;
+        let sort = self
+            .known_type(&target_type)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let v = self.sort_level(&Typed {
+            value: target_type.clone(),
+            type_: sort,
+        })?;
+        let motive = Expr::lam(
+            Name::from_components(["_a"]),
+            alpha.clone(),
+            abstracted,
+            BinderInfo::Default,
+        );
+        let proof = self.selector_congruence(
+            &Typed {
+                value: equation,
+                type_: equality::equation(u, alpha, pattern, replacement),
+            },
+            &target_type,
+            &v,
+            &motive,
+        )?;
+        Ok((next, proof.value))
+    }
+
+    /// `rw [f]` for a definition `f`: its equation theorems in order, the first that
+    /// rewrites the goal (`withRWRulesSeq`, vendored Lean/Elab/Tactic/Rewrite.lean:84-100).
+    /// Each is tried from the same state, which a failed attempt leaves untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::source) fn rewrite_with_equations<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        declaration: &Name,
+        equations: &[Name],
+        reverse: bool,
+        remaining: VecDeque<RewriteRule<'a>>,
+        close: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        for equation in equations {
+            self.tick()?;
+            let mut trial = self.rewrite_trial();
+            let mut trial_proof = proof.clone();
+            let attempt = trial.constant(equation).and_then(|rule| {
+                trial.rewrite_proof_term(
+                    &mut trial_proof,
+                    goal.clone(),
+                    rule,
+                    reverse,
+                    remaining.clone(),
+                    close,
+                )
+            });
+            match attempt {
+                Ok(()) => {
+                    *self = trial;
+                    *proof = trial_proof;
+                    return Ok(());
+                }
+                Err(problem)
+                    if backtrack::recoverable(&problem) || Self::rewrite_nonmatch(&problem) =>
+                {
+                    self.charge_rewrite_trial(&trial);
+                }
+                Err(problem) => return Err(problem),
+            }
+        }
+        Err(error(TacticError::RewriteEquations {
+            declaration: declaration.clone(),
+            hint: equations.len() != 1,
+        }))
+    }
+
+    /// Build one ordinary conversion/equality transport. The caller owns the
+    /// continuation and must close introduced binders only after its child.
+    /// `kabstract` abstracts every instance of the occurrence as `rw` does
+    /// ([`Self::rewrite_kabstract`]); otherwise only its exact copies.
+    fn rewrite_transport(
+        &mut self,
+        goal: &ProofGoal,
+        rule: Typed,
+        occurrence: &Expr,
+        reverse: bool,
+        kabstract: bool,
+    ) -> Result<(ProofGoal, Expr), NatDefinitionElabError> {
+        let rule_type = self.whnf(&rule.type_)?;
+        let (u, alpha, from, to) =
+            equality_target(&rule_type).ok_or_else(|| error(TacticError::ExpectedEquality))?;
+        let target = self.instantiate(&goal.target)?;
+        let from = self.instantiate(&from)?;
+        let to = self.instantiate(&to)?;
+        let alpha = self.instantiate(&alpha)?;
+        let rule_value = self.instantiate(&rule.value)?;
+        let pattern = occurrence;
+        let replacement = if reverse { &from } else { &to };
+        if pattern.has_expr_mvar()
+            || pattern.has_loose_bvars()
+            || !self.rewrite_levels_known(pattern, &target)?
+        {
+            return Err(error(TacticError::ExpectedEquality));
+        }
+        let marker = FVarId(self.fresh_name()?);
+        let (template, matched) = if kabstract {
+            self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?
+        } else {
+            self.rewrite_template(&target, pattern, &Expr::fvar(marker.clone()))?
+        };
+        if !matched {
+            return Err(error(TacticError::RewriteNoMatch));
+        }
+        let abstracted = template
+            .abstract_fvar(&marker, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let next_target = self.substitute(&abstracted, replacement)?;
+        let universe = self
+            .known_type(&target)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let universe = self.whnf(&universe)?;
+        let ExprNode::Sort { level: v } = universe.node() else {
+            return Err(failure(SourceInferenceError::ExpectedType));
+        };
+        let (child, next_goal) = self.proof_goal(next_target)?;
+        // Retain the original rule even for definitionally equal endpoints.
+        // Its arguments must reach final admission before beta/zeta reduction
+        // can erase them, including answers to otherwise unused side goals.
+        let eq_domain = app(
+            Expr::const_(Name::from_components(["Eq"]), vec![u.clone()]),
+            [alpha.clone(), from.clone(), Expr::fvar(marker.clone())],
+        );
+        // Forward: Eq.rec (fun z _ => T z -> T a) id h : T b -> T a.
+        // Backward: Eq.rec (fun z _ => T z) child h : T b.
+        // Both directions retain the actual equality proof.
+        let (motive_body, minor) = if reverse {
+            (template, child.clone())
+        } else {
+            (
+                Expr::forall_e(
+                    Name::anonymous(),
+                    template,
+                    target.clone(),
+                    BinderInfo::Default,
+                ),
+                Expr::lam(
+                    Name::anonymous(),
+                    target,
+                    Expr::bvar(0).expect("fixed identity binder"),
+                    BinderInfo::Default,
+                ),
+            )
+        };
+        let motive_body = Expr::lam(
+            Name::from_components(["t"]),
+            eq_domain,
+            motive_body,
+            BinderInfo::Default,
+        )
+        .abstract_fvar(&marker, 0)
+        .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let motive = Expr::lam(marker.0, alpha.clone(), motive_body, BinderInfo::Default);
+        let transport = app(
+            Expr::const_(Name::from_components(["Eq", "rec"]), vec![v.clone(), u]),
+            [alpha, from, motive, minor, to, rule_value],
+        );
+        let value = if reverse {
+            transport
+        } else {
+            Expr::app(transport, child)
+        };
+        Ok((next_goal, value))
+    }
+
+    /// `rw`'s abstraction of `occurrence` in `target`, as the pin's `kabstract` (vendored
+    /// Lean/Meta/KAbstract.lean:30-60) abstracts its instantiated pattern: a local only
+    /// where it occurs; otherwise, outside-in, every subterm without loose bound variables
+    /// that has the occurrence's head symbol and argument count and is its exact copy or
+    /// agrees with it at reducible transparency with offset constraints (`Rewrite.Config`).
+    /// An abstracted subterm's own subterms are not visited.
+    fn rewrite_kabstract(
+        &mut self,
+        target: &Expr,
+        occurrence: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        if matches!(occurrence.node(), ExprNode::FVar { .. }) {
+            return self.rewrite_template(target, occurrence, replacement);
+        }
+        let key = self.rewrite_head_key(occurrence)?;
+        let mut done = HashMap::<usize, (Expr, bool)>::new();
+        let mut work = vec![(target, false)];
+        while let Some((term, exit)) = work.pop() {
+            let identity = term.allocation_identity();
+            if done.contains_key(&identity) {
+                continue;
+            }
+            self.tick()?;
+            if !exit {
+                if !term.has_loose_bvars()
+                    && self.rewrite_head_key(term)? == key
+                    && self.rewrite_instance(term, occurrence)?
+                {
+                    done.insert(identity, (replacement.clone(), true));
+                    continue;
+                }
+                work.push((term, true));
+                work.extend(
+                    children(term)
+                        .into_iter()
+                        .flatten()
+                        .map(|child| (child, false)),
+                );
+                continue;
+            }
+            let changed = children(term)
+                .into_iter()
+                .flatten()
+                .any(|e| done[&e.allocation_identity()].1);
+            let value = if changed {
+                rebuild(term, |e: &Expr| {
+                    done.get(&e.allocation_identity())
+                        .expect("postorder child")
+                        .0
+                        .clone()
+                })
+            } else {
+                term.clone()
+            };
+            done.insert(identity, (value, changed));
+        }
+        Ok(done
+            .remove(&target.allocation_identity())
+            .expect("finished rewrite root"))
+    }
+
+    /// Whether `term` is an instance of the ground `occurrence` for `rw`: an exact copy,
+    /// or, both free of holes, equal at reducible transparency with the pin's offset
+    /// constraints, assigning nothing.
+    fn rewrite_instance(
+        &mut self,
+        term: &Expr,
+        occurrence: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if self.rewrite_same(term, occurrence)? {
+            return Ok(true);
+        }
+        if [term, occurrence]
+            .iter()
+            .any(|e| e.has_expr_mvar() || e.has_level_mvar())
+        {
+            return Ok(false);
+        }
+        let mut budget = UnificationBudget::new(self.kernel);
+        budget.offset_constraints = true;
+        budget.max_assignments = 0;
+        self.proof_types_match_with_budget(term, occurrence, budget)
+    }
+
+    /// Whether every universe metavariable of `pattern` is one `target` already has. A
+    /// declaration whose universe is still being inferred (an auto-bound `A` of `Type _`)
+    /// elaborates its tactic blocks over its own universe metavariables, as the pin's does, and
+    /// generalizes them when it is finished; a rewrite may carry those. A metavariable a rule
+    /// introduced and the match left open is a universe nothing determined.
+    pub(super) fn rewrite_levels_known(
+        &mut self,
+        pattern: &Expr,
+        target: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !pattern.has_level_mvar() {
+            return Ok(true);
+        }
+        let target = self.instantiate(target)?;
+        Ok(level_mvars(pattern).is_subset(&level_mvars(&target)))
+    }
+
+    /// Allocation-memoized replacement of exact elaborated occurrences. The
+    /// rule has no loose bvars, so no binder-dependent lift of it is required.
+    pub(super) fn rewrite_template(
+        &mut self,
+        target: &Expr,
+        pattern: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        self.transform_subterms(target, |context, term| {
+            Ok(context
+                .rewrite_same(term, pattern)?
+                .then(|| replacement.clone()))
+        })
+    }
+
+    /// Replace matching subterms outside-in, without revisiting a replacement.
+    /// The rule must be independent of binder depth. Unchanged subgraphs are shared.
+    pub(in crate::source) fn transform_subterms(
+        &mut self,
+        target: &Expr,
+        mut replace: impl FnMut(&mut Self, &Expr) -> Result<Option<Expr>, NatDefinitionElabError>,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let mut done = HashMap::<usize, (Expr, bool)>::new();
+        let mut work = vec![(target, false)];
+        while let Some((term, exit)) = work.pop() {
+            let key = term.allocation_identity();
+            if done.contains_key(&key) {
+                continue;
+            }
+            self.tick()?;
+            if !exit {
+                if let Some(value) = replace(self, term)? {
+                    done.insert(key, (value, true));
+                    continue;
+                }
+                work.push((term, true));
+                work.extend(
+                    children(term)
+                        .into_iter()
+                        .flatten()
+                        .map(|child| (child, false)),
+                );
+                continue;
+            }
+            let child = |e: &Expr| {
+                done.get(&e.allocation_identity())
+                    .expect("postorder child")
+                    .0
+                    .clone()
+            };
+            let changed = children(term)
+                .into_iter()
+                .flatten()
+                .any(|e| done[&e.allocation_identity()].1);
+            let value = if !changed {
+                term.clone()
+            } else {
+                rebuild(term, child)
+            };
+            done.insert(key, (value, changed));
+        }
+        Ok(done
+            .remove(&target.allocation_identity())
+            .expect("finished rewrite root"))
+    }
+
+    /// A sufficient syntactic match, with pair memoization and metered visits;
+    /// no recursive Expr equality over an exponentially shared input graph.
+    pub(super) fn rewrite_same(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut work = vec![(left, right)];
+        let mut seen = HashSet::new();
+        while let Some((a, b)) = work.pop() {
+            if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
+                continue;
+            }
+            self.tick()?;
+            if a.allocation_identity() == b.allocation_identity() {
+                continue;
+            }
+            if a.hash() != b.hash() {
+                return Ok(false);
+            }
+            match (a.node(), b.node()) {
+                (ExprNode::BVar { idx: a }, ExprNode::BVar { idx: b }) if a == b => {}
+                (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) if a == b => {}
+                (ExprNode::MVar { id: a }, ExprNode::MVar { id: b }) if a == b => {}
+                (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
+                (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => {
+                    if !self.rewrite_levels_same(a, b)? {
+                        return Ok(false);
+                    }
+                }
+                (
+                    ExprNode::Const { name: a, levels: x },
+                    ExprNode::Const { name: b, levels: y },
+                ) if a == b && x.len() == y.len() => {
+                    for (a, b) in x.iter().zip(y) {
+                        if !self.rewrite_levels_same(a, b)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
+                    work.push((a, c));
+                    work.push((b, d));
+                }
+                (
+                    ExprNode::Lam {
+                        binder_type: a,
+                        body: b,
+                        ..
+                    },
+                    ExprNode::Lam {
+                        binder_type: c,
+                        body: d,
+                        ..
+                    },
+                )
+                | (
+                    ExprNode::ForallE {
+                        binder_type: a,
+                        body: b,
+                        ..
+                    },
+                    ExprNode::ForallE {
+                        binder_type: c,
+                        body: d,
+                        ..
+                    },
+                ) => {
+                    work.push((a, c));
+                    work.push((b, d));
+                }
+                (
+                    ExprNode::LetE {
+                        type_: a,
+                        value: b,
+                        body: c,
+                        ..
+                    },
+                    ExprNode::LetE {
+                        type_: d,
+                        value: e,
+                        body: f,
+                        ..
+                    },
+                ) => {
+                    work.push((a, d));
+                    work.push((b, e));
+                    work.push((c, f));
+                }
+                (ExprNode::MData { data: a, expr: x }, ExprNode::MData { data: b, expr: y })
+                    if a == b =>
+                {
+                    work.push((x, y))
+                }
+                (
+                    ExprNode::Proj {
+                        struct_name: a,
+                        idx: i,
+                        expr: x,
+                    },
+                    ExprNode::Proj {
+                        struct_name: b,
+                        idx: j,
+                        expr: y,
+                    },
+                ) if a == b && i == j => work.push((x, y)),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+    fn rewrite_levels_same(
+        &mut self,
+        left: &Level,
+        right: &Level,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut work = vec![(left, right)];
+        let mut seen = HashSet::new();
+        while let Some((a, b)) = work.pop() {
+            if !seen.insert((std::ptr::from_ref(a), std::ptr::from_ref(b))) {
+                continue;
+            }
+            self.tick()?;
+            match (a.view(), b.view()) {
+                (LevelView::Zero, LevelView::Zero) => {}
+                (LevelView::Param(a), LevelView::Param(b)) if a == b => {}
+                (LevelView::MVar(a), LevelView::MVar(b)) if a == b => {}
+                (LevelView::Succ(a), LevelView::Succ(b)) => work.push((a, b)),
+                (LevelView::Max(a, b), LevelView::Max(c, d))
+                | (LevelView::IMax(a, b), LevelView::IMax(c, d)) => {
+                    work.push((a, c));
+                    work.push((b, d));
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+fn app<const N: usize>(head: Expr, args: [Expr; N]) -> Expr {
+    args.into_iter().fold(head, Expr::app)
+}
+
+/// `term` with each child replaced by `child(it)`.
+fn rebuild(term: &Expr, child: impl Fn(&Expr) -> Expr) -> Expr {
+    match term.node() {
+        ExprNode::App { f, a } => Expr::app(child(f), child(a)),
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Expr::lam(
+            binder_name.clone(),
+            child(binder_type),
+            child(body),
+            *binder_info,
+        ),
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Expr::forall_e(
+            binder_name.clone(),
+            child(binder_type),
+            child(body),
+            *binder_info,
+        ),
+        ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            body,
+            non_dep,
+        } => Expr::let_e(
+            decl_name.clone(),
+            child(type_),
+            child(value),
+            child(body),
+            *non_dep,
+        ),
+        ExprNode::MData { data, expr } => Expr::mdata(data.clone(), child(expr)),
+        ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } => Expr::proj(struct_name.clone(), *idx, child(expr)),
+        _ => term.clone(),
+    }
+}
+
+/// The operand positions of a Nat arithmetic class term, read by shape as the
+/// pin's `evalNat` and Nat simprocs read it. `arguments` is innermost-first, as
+/// the walk collects it:
+/// - `OfNat.ofNat Nat n _` gives `n`;
+/// - a heterogeneous operator at `Nat Nat Nat` gives both operands;
+/// - `Nat.succ n` gives `n`.
+///
+/// The instance is not inspected. K1 decides the equation through whichever
+/// instance the term carries, so a nonstandard one makes the check fail.
+fn nat_arithmetic_operands(name: &Name, arguments: &[Expr]) -> Option<&'static [usize]> {
+    let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+    const OPERATORS: [[&str; 2]; 11] = [
+        ["HAdd", "hAdd"],
+        ["HSub", "hSub"],
+        ["HMul", "hMul"],
+        ["HDiv", "hDiv"],
+        ["HMod", "hMod"],
+        ["HPow", "hPow"],
+        ["HAnd", "hAnd"],
+        ["HOr", "hOr"],
+        ["HXor", "hXor"],
+        ["HShiftLeft", "hShiftLeft"],
+        ["HShiftRight", "hShiftRight"],
+    ];
+    if name == &Name::from_components(["OfNat", "ofNat"])
+        && arguments.len() == 3
+        && arguments[2] == nat
+    {
+        Some(&[1])
+    } else if OPERATORS
+        .iter()
+        .any(|operator| name == &Name::from_components(*operator))
+        && arguments.len() == 6
+        && arguments[3..].iter().all(|type_| type_ == &nat)
+    {
+        Some(&[0, 1])
+    } else if name == &Name::from_components(["Nat", "succ"]) && arguments.len() == 1 {
+        Some(&[0])
+    } else {
+        None
+    }
+}
+fn children(expr: &Expr) -> [Option<&Expr>; 3] {
+    match expr.node() {
+        ExprNode::App { f, a } => [Some(f), Some(a), None],
+        ExprNode::Lam {
+            binder_type, body, ..
+        }
+        | ExprNode::ForallE {
+            binder_type, body, ..
+        } => [Some(binder_type), Some(body), None],
+        ExprNode::LetE {
+            type_, value, body, ..
+        } => [Some(type_), Some(value), Some(body)],
+        ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => [Some(expr), None, None],
+        _ => [None, None, None],
+    }
+}
+
+/// The universe metavariables `expr` mentions, assigned or not.
+pub(super) fn level_mvars(expr: &Expr) -> HashSet<LMVarId> {
+    let mut found = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut exprs = vec![expr];
+    while let Some(expr) = exprs.pop() {
+        if !expr.has_level_mvar() || !seen.insert(expr.allocation_identity()) {
+            continue;
+        }
+        let mut levels: Vec<&Level> = Vec::new();
+        match expr.node() {
+            ExprNode::Sort { level } => levels.push(level),
+            ExprNode::Const { levels: args, .. } => levels.extend(args.iter()),
+            ExprNode::App { f, a } => exprs.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => exprs.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => exprs.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => exprs.push(expr),
+            _ => {}
+        }
+        while let Some(level) = levels.pop() {
+            match level.view() {
+                LevelView::MVar(id) => {
+                    found.insert(id.clone());
+                }
+                LevelView::Succ(inner) => levels.push(inner),
+                LevelView::Max(a, b) | LevelView::IMax(a, b) => levels.extend([a, b]),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_rewrite_templates_remain_shared_and_fit_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let mut ctx = Context::new(&Environment::new(), Budget::for_stack_bytes(64 * 1024));
+                let x = Expr::fvar(FVarId(Name::from_components(["x"])));
+                let y = Expr::fvar(FVarId(Name::from_components(["y"])));
+                let mut target = x.clone();
+                for _ in 0..60 {
+                    target = Expr::app(target.clone(), target);
+                }
+                let (mut output, changed) = ctx.rewrite_template(&target, &x, &y).unwrap();
+                assert!(changed);
+                for _ in 0..60 {
+                    let ExprNode::App { f, a } = output.node() else {
+                        panic!("shared application");
+                    };
+                    assert_eq!(f.allocation_identity(), a.allocation_identity());
+                    output = f.clone();
+                }
+                assert_eq!(output, y);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    fn rewrite_matching_respects_work_limits() {
+        let mut ctx = Context::new(&Environment::new(), Budget::for_stack_bytes(1024 * 1024));
+        ctx.txn.budget.max_heartbeats = 1;
+        let x = Expr::fvar(FVarId(Name::from_components(["x"])));
+        let y = Expr::fvar(FVarId(Name::from_components(["y"])));
+        assert!(
+            ctx.rewrite_template(&Expr::app(x.clone(), x.clone()), &x, &y)
+                .is_err()
+        );
+        assert!(ctx.txn.mvars.is_empty());
+    }
+}

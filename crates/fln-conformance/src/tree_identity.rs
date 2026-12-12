@@ -245,6 +245,11 @@ impl NeedleDrift {
 /// Checked in **both** directions: an entry that no longer diverges is refused as stale.
 pub const DECLARED_NEEDLE_DIVERGENCE: &[(&str, &str)] = &[
     (
+        "crates/fln-admission/build.rs",
+        "the authority-digest build script reads Cargo's invoking manifest directory at run \
+         time; its var/expect pair names the variable twice but embeds no compile-time root",
+    ),
+    (
         "crates/fln-checker/tests/string_reduce.rs",
         "the KR-314 independence census reads the invoking checker source at run time so a \
          shared target cannot bake another checkout's production reducer into the check \
@@ -453,7 +458,7 @@ impl ResidueBreach {
 /// **`tools/structure-guard` is converted, and its rows are gone from this table rather
 /// than zeroed.** That was the population blocked on *one line*: the crate is `kind=tool`
 /// in `ci/WORKSPACE_GRAPH.txt`, `FLN-STRUCT-007` exempts tool crates from the layering law
-/// outright (`checks.rs:1863`, `(CrateKind::Tool, _) => {}`), and `DEP_SECTIONS`
+/// outright (`checks.rs:2335`, `(CrateKind::Tool, _) => {}`), and `DEP_SECTIONS`
 /// (`manifest.rs:45`) counts `dev-dependencies`, so the edge needed a dev-dependency plus
 /// one acknowledgement row and nothing else. Deleting the rows rather than setting them to
 /// zero is the repairer's obligation stated three paragraphs up: a retained row keeps its
@@ -1160,6 +1165,11 @@ mod tests {
         let paths = String::from_utf8(listed.stdout).expect("tracked paths are UTF-8");
         let sources = paths
             .lines()
+            // Third-party registry crates vendored under `vendor/cargo/` for offline
+            // suite builds (checksum-pinned in `ci/CLOSURE_ALLOWLIST.txt`, audited by
+            // `structure-guard` FLN-STRUCT-018/019) are not FrankenLean workspace
+            // sources; every other tracked `.rs` file remains in scope.
+            .filter(|path| !path.starts_with("vendor/cargo/"))
             .filter_map(|path| {
                 std::fs::read_to_string(root.join(path))
                     .ok()

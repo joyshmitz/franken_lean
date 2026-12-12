@@ -37,6 +37,13 @@ use fln_core::name::{LeafView, Name};
 use std::collections::VecDeque;
 use std::fmt;
 
+mod branch;
+mod constructor_case;
+mod empty_case;
+pub use branch::{BoolCaseBinding, CallableBindings, NatCaseBinding};
+pub use constructor_case::ConstructorCaseBinding;
+pub use empty_case::EmptyCaseBinding;
+
 /// Explicit ceilings for the core-expression ingress.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IngressLimits {
@@ -117,6 +124,11 @@ pub enum IngressError {
         resource: IngressResource,
         requested: usize,
     },
+    /// A bounded metadata reader exhausted capacity without an individual
+    /// resource count. Preserve its nonanswer without fabricating counters.
+    MetadataResourceExhausted {
+        kind: &'static str,
+    },
     OpenFreeVariable,
     UnresolvedMetavariable,
     LooseBoundVariables {
@@ -133,8 +145,20 @@ pub enum IngressError {
     UnsupportedNode {
         kind: &'static str,
     },
+    /// Runtime preparation reached a dependency declared noncomputable.
+    NoncomputableDependency {
+        name: Name,
+    },
+    /// A constant no runtime catalog binds. The name is carried so a refusal says which
+    /// constant it is; `name_hash` is its observable `Name.hash`.
     UnknownConstant {
+        name: Name,
         name_hash: u64,
+    },
+    /// Catalog discovery found the definition, but its parameter/result
+    /// types do not have a supported ground runtime calling convention.
+    UnsupportedCallableSignature {
+        name: Name,
     },
     CheckSystemUniverseArity {
         name_hash: u64,
@@ -279,7 +303,10 @@ pub enum IngressError {
         first: usize,
         second: usize,
     },
+    /// No catalog binds this structure's field. `structure` is carried so a refusal says
+    /// which; `name_hash` is its observable `Name.hash`.
     UnknownProjection {
+        structure: Name,
         name_hash: u64,
         field: u64,
     },
@@ -436,6 +463,12 @@ impl fmt::Display for IngressError {
                 "core Expr ingress could not reserve {requested} {}",
                 resource.token()
             ),
+            Self::MetadataResourceExhausted { kind } => {
+                write!(
+                    formatter,
+                    "core Expr ingress metadata resource exhausted: {kind}"
+                )
+            }
             Self::OpenFreeVariable => {
                 formatter.write_str("core Expr ingress requires no free variables")
             }
@@ -466,9 +499,20 @@ impl fmt::Display for IngressError {
                     "core Expr node {kind} is outside the executable subset"
                 )
             }
-            Self::UnknownConstant { name_hash } => write!(
+            Self::NoncomputableDependency { name } => write!(
                 formatter,
-                "core Expr constant with observable name hash {name_hash} is not in the runtime catalogs"
+                "noncomputable runtime dependency `{}`",
+                name.to_display_string()
+            ),
+            Self::UnknownConstant { name, name_hash } => write!(
+                formatter,
+                "core Expr constant `{}` (observable name hash {name_hash}) is not in the runtime catalogs",
+                name.to_display_string()
+            ),
+            Self::UnsupportedCallableSignature { name } => write!(
+                formatter,
+                "definition `{}` has no supported ground runtime signature for its parameter/result types",
+                name.to_display_string()
             ),
             Self::CheckSystemUniverseArity {
                 name_hash,
@@ -685,9 +729,14 @@ impl fmt::Display for IngressError {
                 formatter,
                 "constructor catalog bindings {first} and {second} duplicate projection structure name hash {name_hash}"
             ),
-            Self::UnknownProjection { name_hash, field } => write!(
+            Self::UnknownProjection {
+                structure,
+                name_hash,
+                field,
+            } => write!(
                 formatter,
-                "structure projection with observable name hash {name_hash} and field {field} is absent"
+                "structure projection `{}` field {field} (observable name hash {name_hash}) is absent",
+                structure.to_display_string()
             ),
             Self::ProjectionOperandType {
                 name_hash,
@@ -919,7 +968,9 @@ impl IngressError {
     /// source-shape refusal. Nested FIR validation is classified the same way.
     pub fn is_resource_exhaustion(&self) -> bool {
         match self {
-            Self::ResourceLimit { .. } | Self::AllocationFailure { .. } => true,
+            Self::ResourceLimit { .. }
+            | Self::AllocationFailure { .. }
+            | Self::MetadataResourceExhausted { .. } => true,
             Self::FirValidation(error) => error.is_resource_exhaustion(),
             _ => false,
         }
@@ -1086,6 +1137,20 @@ pub struct LambdaBinding {
     pub recursion: LambdaRecursion,
 }
 
+/// An untrusted callable interface, even when this program constructs no value
+/// with that signature. Higher-order parameters need these interfaces before a
+/// concrete callback is available. Closure ids in its value types refer to the
+/// final sorted, deduplicated table, exactly as in [`LambdaBinding`]. All
+/// nonempty parameter suffixes are retained for partial application. No body,
+/// executable authority, or ownership exemption is granted by an interface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosureSignature {
+    pub parameters: Vec<fir::ValueType>,
+    pub parameter_ownership: Vec<crate::flbc::ArgumentOwnership>,
+    pub result: fir::ValueType,
+    pub result_ownership: crate::flbc::CallableResultOwnership,
+}
+
 /// A core-expression checkpoint that has already passed FIR validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngressedProgram {
@@ -1159,7 +1224,15 @@ struct PreparedFunction<'a> {
     parameter_ownership: Vec<crate::flbc::ArgumentOwnership>,
     result: fir::ValueType,
     result_ownership: crate::flbc::CallableResultOwnership,
-    body: &'a Expr,
+    body: PreparedFunctionBody<'a>,
+}
+
+enum PreparedFunctionBody<'a> {
+    Expression(&'a Expr),
+    BoolCase,
+    NatCase,
+    ConstructorCase(Vec<fir::ConstructorId>),
+    EmptyCase,
 }
 
 struct PreparedLambda<'a> {
@@ -1483,6 +1556,39 @@ fn coerce_abi_boundary(
         _ => return Ok(None),
     };
     emit_binding(bindings, parameter_count, expected, operation, limits).map(Some)
+}
+
+/// A source local denotes a reusable value, even when its current ABI use
+/// transfers ownership. Give an owned call operand a separate reference when
+/// the original register still belongs to the lexical context. FLBC's ordinary
+/// Copy semantics retain that reference; its initialization/ownership validators
+/// remain unchanged. Unique arguments require their own exclusivity proof and
+/// are deliberately not made shared here.
+fn retain_source_arguments(
+    arguments: &mut [CompiledValue],
+    ownership: &[crate::flbc::ArgumentOwnership],
+    context: &CompiledContext,
+    bindings: &mut Vec<fir::Binding>,
+    parameter_count: usize,
+    limits: IngressLimits,
+) -> Result<(), IngressError> {
+    for (argument, disposition) in arguments.iter_mut().zip(ownership) {
+        if *disposition == crate::flbc::ArgumentOwnership::Owned
+            && context
+                .iter()
+                .flatten()
+                .any(|local| local.id == argument.id)
+        {
+            *argument = emit_binding(
+                bindings,
+                parameter_count,
+                argument.ty,
+                fir::Operation::Alias(argument.id),
+                limits,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_literal(
@@ -2050,6 +2156,7 @@ fn lambda_spine(lambda: &Expr) -> Option<(usize, &Expr)> {
 fn prepare_lambdas<'a>(
     catalog: &mut PreparedCatalog<'a>,
     bindings: &'a [LambdaBinding],
+    interfaces: &[ClosureSignature],
     limits: IngressLimits,
 ) -> Result<(), IngressError> {
     charge(
@@ -2259,8 +2366,66 @@ fn prepare_lambdas<'a>(
         group_start = group_end;
     }
 
-    for lambda in &catalog.lambdas {
-        for suffix_start in 0..lambda.parameters.len() {
+    charge_fir(
+        fir::ValidationResource::ClosureTypes,
+        interfaces.len(),
+        limits.fir.max_closure_types,
+    )?;
+    // Explicit interfaces are still untrusted compiler input. Refuse malformed
+    // envelopes before slicing ownership arrays, then subject the complete
+    // deduplicated table and every actual call to the ordinary FIR validator.
+    for (index, interface) in interfaces.iter().enumerate() {
+        if interface.parameters.is_empty() {
+            return Err(IngressError::UnsupportedNode {
+                kind: "empty closure interface",
+            });
+        }
+        if interface.parameters.len() != interface.parameter_ownership.len() {
+            return Err(IngressError::FunctionOwnershipArity {
+                binding: index,
+                parameters: interface.parameters.len(),
+                ownership: interface.parameter_ownership.len(),
+            });
+        }
+    }
+    let mut signature_cells = 0usize;
+    for (parameters, parameter_ownership, result, result_ownership) in catalog
+        .lambdas
+        .iter()
+        .map(|lambda| {
+            (
+                &lambda.parameters,
+                &lambda.parameter_ownership,
+                lambda.result,
+                lambda.result_ownership,
+            )
+        })
+        .chain(interfaces.iter().map(|interface| {
+            (
+                &interface.parameters,
+                &interface.parameter_ownership,
+                interface.result,
+                interface.result_ownership,
+            )
+        }))
+    {
+        charge(
+            IngressResource::ContextDepth,
+            parameters.len(),
+            limits.max_context_depth,
+        )?;
+        for suffix_start in 0..parameters.len() {
+            signature_cells = signature_cells.saturating_add(
+                parameters
+                    .len()
+                    .saturating_sub(suffix_start)
+                    .saturating_mul(2),
+            );
+            charge_fir(
+                fir::ValidationResource::Operands,
+                signature_cells,
+                limits.fir.max_operands,
+            )?;
             let observed = catalog.closure_types.len().saturating_add(1);
             charge_fir(
                 fir::ValidationResource::ClosureTypes,
@@ -2276,12 +2441,12 @@ fn prepare_lambdas<'a>(
                 })?;
             catalog.closure_types.push(fir::ClosureTypeDecl {
                 id: fir::ClosureTypeId::new(0),
-                parameters: clone_types(&lambda.parameters[suffix_start..])?,
+                parameters: clone_types(&parameters[suffix_start..])?,
                 parameter_ownership: clone_argument_ownership(
-                    &lambda.parameter_ownership[suffix_start..],
+                    &parameter_ownership[suffix_start..],
                 )?,
-                result: lambda.result,
-                result_ownership: lambda.result_ownership,
+                result,
+                result_ownership,
             });
         }
     }
@@ -2377,17 +2542,31 @@ fn prepare_catalog<'a>(
     scalar_constructors: &[ScalarConstructorBinding],
     intrinsics: &[IntrinsicBinding],
     constructors: &[ConstructorBinding],
-    functions: &'a [FunctionBinding],
-    lambdas: &'a [LambdaBinding],
+    callables: CallableBindings<'a>,
+    interfaces: &[ClosureSignature],
     limits: IngressLimits,
 ) -> Result<PreparedCatalog<'a>, IngressError> {
+    let CallableBindings {
+        functions,
+        lambdas,
+        bool_cases,
+        nat_cases,
+        constructor_cases,
+        empty_cases,
+    } = callables;
     let constructor_count = scalar_constructors.len().saturating_add(constructors.len());
     charge_fir(
         fir::ValidationResource::Constructors,
         constructor_count,
         limits.fir.max_constructors,
     )?;
-    let function_count = functions.len().saturating_add(1);
+    let function_count = functions
+        .len()
+        .saturating_add(bool_cases.len())
+        .saturating_add(nat_cases.len())
+        .saturating_add(constructor_cases.len())
+        .saturating_add(empty_cases.len())
+        .saturating_add(1);
     charge_fir(
         fir::ValidationResource::Functions,
         function_count,
@@ -2471,9 +2650,38 @@ fn prepare_catalog<'a>(
             parameter_ownership: clone_argument_ownership(&binding.parameter_ownership)?,
             result: binding.result,
             result_ownership: binding.result_ownership,
-            body: &binding.body,
+            body: PreparedFunctionBody::Expression(&binding.body),
         });
     }
+
+    prepare_lambdas(&mut catalog, lambdas, interfaces, limits)?;
+    branch::prepare(&mut catalog, bool_cases, functions.len(), limits)?;
+    branch::prepare_nat(
+        &mut catalog,
+        nat_cases,
+        functions.len().saturating_add(bool_cases.len()),
+        limits,
+    )?;
+    constructor_case::prepare(
+        &mut catalog,
+        constructor_cases,
+        functions
+            .len()
+            .saturating_add(bool_cases.len())
+            .saturating_add(nat_cases.len()),
+        limits,
+    )?;
+
+    empty_case::prepare(
+        &mut catalog,
+        empty_cases,
+        functions
+            .len()
+            .saturating_add(bool_cases.len())
+            .saturating_add(nat_cases.len())
+            .saturating_add(constructor_cases.len()),
+        limits,
+    )?;
 
     catalog
         .functions
@@ -2528,8 +2736,6 @@ fn prepare_catalog<'a>(
             });
         }
     }
-    prepare_lambdas(&mut catalog, lambdas, limits)?;
-
     Ok(catalog)
 }
 
@@ -2649,7 +2855,10 @@ fn resolve_call<'a>(
             arguments,
         });
     }
-    Err(IngressError::UnknownConstant { name_hash })
+    Err(IngressError::UnknownConstant {
+        name: name.clone(),
+        name_hash,
+    })
 }
 
 fn malformed(phase: &'static str, expected: usize, observed: usize) -> IngressError {
@@ -3821,12 +4030,14 @@ fn lower_body<'a>(
                         idx,
                         expr,
                     } => {
-                        let projection = catalog.resolve_projection(struct_name, *idx).ok_or(
-                            IngressError::UnknownProjection {
-                                name_hash: struct_name.hash(),
-                                field: *idx,
-                            },
-                        )?;
+                        let projection =
+                            catalog
+                                .resolve_projection(struct_name, *idx)
+                                .ok_or_else(|| IngressError::UnknownProjection {
+                                    structure: struct_name.clone(),
+                                    name_hash: struct_name.hash(),
+                                    field: *idx,
+                                })?;
                         work.projection_calls = work.projection_calls.saturating_add(1);
                         try_push(
                             &mut tasks,
@@ -4036,6 +4247,24 @@ fn lower_body<'a>(
                     };
                     arguments[argument] = coerced;
                 }
+                let ownership = match target {
+                    CallTarget::Intrinsic(index) => catalog.entries[index]
+                        .declaration
+                        .argument_ownership
+                        .as_slice(),
+                    CallTarget::Function(index) => {
+                        catalog.functions[index].parameter_ownership.as_slice()
+                    }
+                    _ => &[],
+                };
+                retain_source_arguments(
+                    &mut arguments,
+                    ownership,
+                    &context,
+                    &mut bindings,
+                    parameter_count,
+                    limits,
+                )?;
                 let mut argument_ids = Vec::new();
                 argument_ids
                     .try_reserve_exact(argument_count)
@@ -4227,6 +4456,14 @@ fn lower_body<'a>(
                         });
                     }
                 };
+                retain_source_arguments(
+                    &mut arguments,
+                    &argument_ownership,
+                    &context,
+                    &mut bindings,
+                    parameter_count,
+                    limits,
+                )?;
                 let mut argument_ids = Vec::new();
                 argument_ids
                     .try_reserve_exact(argument_count)
@@ -4413,16 +4650,21 @@ const fn default_callable_result_ownership(
     result: fir::ValueType,
 ) -> crate::flbc::CallableResultOwnership {
     match result {
-        fir::ValueType::Unit | fir::ValueType::Bool => crate::flbc::CallableResultOwnership::Scalar,
+        fir::ValueType::Unit | fir::ValueType::Bool | fir::ValueType::UInt32 => {
+            crate::flbc::CallableResultOwnership::Scalar
+        }
         fir::ValueType::Nat => crate::flbc::CallableResultOwnership::OwnedOrScalar,
+        fir::ValueType::Abi => crate::flbc::CallableResultOwnership::Erased,
         fir::ValueType::String
+        | fir::ValueType::Float
+        | fir::ValueType::Float32
+        | fir::ValueType::UInt64
         | fir::ValueType::Constructor
         | fir::ValueType::Array
         | fir::ValueType::Ref
         | fir::ValueType::Thunk
         | fir::ValueType::Task
-        | fir::ValueType::Closure(_)
-        | fir::ValueType::Abi => crate::flbc::CallableResultOwnership::Owned,
+        | fir::ValueType::Closure(_) => crate::flbc::CallableResultOwnership::Owned,
     }
 }
 
@@ -4488,6 +4730,85 @@ pub fn lower_closed_expr_with_scalar_constructors_and_lambdas<'a>(
     lambdas: &'a [LambdaBinding],
     limits: IngressLimits,
 ) -> Result<IngressedProgram, IngressError> {
+    lower_closed_expr_with_control_flow(
+        source,
+        scalar_constructors,
+        intrinsics,
+        constructors,
+        CallableBindings {
+            functions,
+            lambdas,
+            bool_cases: &[],
+            nat_cases: &[],
+            constructor_cases: &[],
+            empty_cases: &[],
+        },
+        limits,
+    )
+}
+
+/// Lower ordinary expression catalogs plus explicit lazy Boolean case functions.
+/// The selected branch is a closure invocation in a separate FIR basic block;
+/// neither branch body executes while its closure is constructed.
+pub fn lower_closed_expr_with_control_flow<'a>(
+    source: &'a Expr,
+    scalar_constructors: &[ScalarConstructorBinding],
+    intrinsics: &[IntrinsicBinding],
+    constructors: &[ConstructorBinding],
+    callables: CallableBindings<'a>,
+    limits: IngressLimits,
+) -> Result<IngressedProgram, IngressError> {
+    lower_closed_expr_with_closure_interfaces(
+        source,
+        scalar_constructors,
+        intrinsics,
+        constructors,
+        callables,
+        &[],
+        limits,
+    )
+}
+
+/// Lower typed higher-order callables with explicit closure interfaces. The
+/// interfaces join the lambda-derived signature table, never replace it, and
+/// all generated FIR/FLBC must pass the same independent validators.
+pub fn lower_closed_expr_with_closure_interfaces<'a>(
+    source: &'a Expr,
+    scalar_constructors: &[ScalarConstructorBinding],
+    intrinsics: &[IntrinsicBinding],
+    constructors: &[ConstructorBinding],
+    callables: CallableBindings<'a>,
+    interfaces: &[ClosureSignature],
+    limits: IngressLimits,
+) -> Result<IngressedProgram, IngressError> {
+    lower_closed_expr_at_result(
+        source,
+        scalar_constructors,
+        intrinsics,
+        constructors,
+        callables,
+        interfaces,
+        None,
+        limits,
+    )
+}
+
+/// [`lower_closed_expr_with_closure_interfaces`] with the root's declared
+/// result class. A root that produces an [`fir::ValueType::Abi`] value, such as
+/// a field read from a boxed polymorphic slot, receives the same explicit unbox
+/// that a function body receives at its declared result boundary. A root of
+/// any other class is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_closed_expr_at_result<'a>(
+    source: &'a Expr,
+    scalar_constructors: &[ScalarConstructorBinding],
+    intrinsics: &[IntrinsicBinding],
+    constructors: &[ConstructorBinding],
+    callables: CallableBindings<'a>,
+    interfaces: &[ClosureSignature],
+    expected_result: Option<fir::ValueType>,
+    limits: IngressLimits,
+) -> Result<IngressedProgram, IngressError> {
     if source.has_fvar() {
         return Err(IngressError::OpenFreeVariable);
     }
@@ -4504,8 +4825,8 @@ pub fn lower_closed_expr_with_scalar_constructors_and_lambdas<'a>(
         scalar_constructors,
         intrinsics,
         constructors,
-        functions,
-        lambdas,
+        callables,
+        interfaces,
         limits,
     )?;
     let mut closure_build = ClosureBuild::new(&catalog)?;
@@ -4552,7 +4873,7 @@ pub fn lower_closed_expr_with_scalar_constructors_and_lambdas<'a>(
             parameter_count: 0,
             bindings: Vec::new(),
         },
-        None,
+        expected_result,
         &catalog,
         limits,
         &mut work,
@@ -4567,9 +4888,31 @@ pub fn lower_closed_expr_with_scalar_constructors_and_lambdas<'a>(
         entry_body,
     )?);
     for function in &catalog.functions {
+        let PreparedFunctionBody::Expression(expression) = &function.body else {
+            let (lowered, values) = match &function.body {
+                PreparedFunctionBody::ConstructorCase(constructors) => (
+                    constructor_case::assemble(function, constructors, limits)?,
+                    constructors.len().saturating_mul(2).saturating_add(1),
+                ),
+                PreparedFunctionBody::BoolCase | PreparedFunctionBody::NatCase => {
+                    (branch::assemble(function)?, 2)
+                }
+                PreparedFunctionBody::EmptyCase => (empty_case::assemble(function, limits)?, 1),
+                PreparedFunctionBody::Expression(_) => unreachable!("handled expression body"),
+            };
+            work.generated_values = work.generated_values.saturating_add(values);
+            charge_fir(
+                fir::ValidationResource::Values,
+                work.function_parameters
+                    .saturating_add(work.generated_values),
+                limits.fir.max_values,
+            )?;
+            fir_functions.push(lowered);
+            continue;
+        };
         let context = parameter_context(&function.parameters, limits)?;
         let body = lower_body(
-            function.body,
+            expression,
             LowerBodySeed {
                 context,
                 parameter_count: function.parameters.len(),
@@ -4764,9 +5107,20 @@ mod tests {
             resource: fir::ValidationResource::Functions,
             requested: 1,
         });
-        let shape = IngressError::UnknownConstant { name_hash: 0 };
+        let metadata = IngressError::MetadataResourceExhausted {
+            kind: "extern attribute journal capacity",
+        };
+        let shape = IngressError::UnknownConstant {
+            name: Name::anonymous(),
+            name_hash: 0,
+        };
         assert!(direct.is_resource_exhaustion());
         assert!(nested.is_resource_exhaustion());
+        assert!(metadata.is_resource_exhaustion());
+        assert_eq!(
+            metadata.to_string(),
+            "core Expr ingress metadata resource exhausted: extern attribute journal capacity"
+        );
         assert!(!shape.is_resource_exhaustion());
     }
 
@@ -5104,7 +5458,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "function f0 params=[] ownership=[] result=nat result_ownership=owned-or-scalar\n",
                 " block b0\n",
                 "  v0:nat = nat 40\n",
@@ -5164,7 +5518,10 @@ mod tests {
                 &Expr::const_(Name::anonymous(), Vec::new()),
                 IngressLimits::default()
             ),
-            Err(IngressError::UnknownConstant { name_hash: 1723 })
+            Err(IngressError::UnknownConstant {
+                name: Name::anonymous(),
+                name_hash: 1723,
+            })
         );
         assert_eq!(
             lower_closed_expr(&Expr::app(nat(0), nat(1)), IngressLimits::default()),
@@ -5233,7 +5590,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "function f0 params=[] ownership=[] result=unit result_ownership=scalar\n",
                 " block b0\n",
                 "  v0:unit = check_system 10:4c616b652e4275696c64\n",
@@ -5403,6 +5760,7 @@ mod tests {
         assert_eq!(
             lower_closed_expr(&projection, IngressLimits::default()),
             Err(IngressError::UnknownProjection {
+                structure: Name::anonymous(),
                 name_hash: Name::anonymous().hash(),
                 field: 0,
             })
@@ -5449,7 +5807,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "intrinsic i0 row=14:65787465726e3a4e61742e616464 args=[nat,nat] ownership=[borrowed,borrowed] result=nat result_ownership=owned effect=pure\n",
                 "intrinsic i1 row=20:65787465726e3a537472696e672e617070656e64 args=[string,string] ownership=[owned,borrowed] result=string result_ownership=owned effect=pure\n",
                 "function f0 params=[] ownership=[] result=nat result_ownership=owned-or-scalar\n",
@@ -5462,6 +5820,87 @@ mod tests {
                 "  return v4\n",
             )
         );
+    }
+
+    #[test]
+    fn consuming_intrinsics_retain_source_values_used_by_later_calls() {
+        let suffix = Expr::bvar(0).unwrap();
+        let append = || direct_call(&["String", "append"], [suffix.clone(), suffix.clone()]);
+        let source = Expr::let_e(
+            Name::from_components(["suffix"]),
+            Expr::const_(Name::from_components(["String"]), Vec::new()),
+            string("abc"),
+            direct_call(&["String", "append"], [append(), append()]),
+            false,
+        );
+        let ingress =
+            lower_closed_expr_with_intrinsics(&source, &pure_catalog(), IngressLimits::default())
+                .expect("ordinary shared source value is valid FIR");
+        let lowered = fir::lower_to_flbc(ingress.fir())
+            .expect("an owned intrinsic argument must not consume the retained source binding");
+        let encoded = encode_canonical(&lowered, CodecLimits::default()).unwrap();
+        crate::flbc::decode_canonical(&encoded, CodecLimits::default())
+            .expect("persisted bytecode preserves independent initialization validation");
+    }
+
+    #[test]
+    fn repeated_owned_arguments_to_functions_and_closures_have_distinct_references() {
+        let body = direct_call(
+            &["String", "append"],
+            [Expr::bvar(1).unwrap(), Expr::bvar(0).unwrap()],
+        );
+        let mut join = function_binding(
+            &["User", "join"],
+            vec![fir::ValueType::String; 2],
+            fir::ValueType::String,
+            body.clone(),
+        );
+        join.parameter_ownership = vec![crate::flbc::ArgumentOwnership::Owned; 2];
+        let closure = named_lambda("first", named_lambda("second", body));
+        let mut annotation = lambda_binding(
+            &closure,
+            vec![fir::ValueType::String; 2],
+            fir::ValueType::String,
+        );
+        annotation.parameter_ownership = join.parameter_ownership.clone();
+        let shared = Expr::bvar(0).unwrap();
+        let direct = direct_call(&["User", "join"], [shared.clone(), shared.clone()]);
+        let applied = Expr::app(Expr::app(closure, shared.clone()), shared);
+
+        for (call, annotations) in [(direct, Vec::new()), (applied, vec![annotation])] {
+            let source = Expr::let_e(
+                Name::from_components(["shared"]),
+                ignored_type(),
+                string("abc"),
+                call,
+                false,
+            );
+            let ingress = lower_closed_expr_with_lambdas(
+                &source,
+                &[string_append_binding()],
+                &[],
+                std::slice::from_ref(&join),
+                &annotations,
+                IngressLimits::default(),
+            )
+            .expect("both owned arguments retain the same source binding independently");
+            let lowered = fir::lower_to_flbc(ingress.fir())
+                .expect("call operands no longer alias the same consumed register");
+            assert_eq!(
+                lowered.functions()[0]
+                    .code
+                    .iter()
+                    .filter(|instruction| {
+                        matches!(instruction, crate::flbc::Instruction::Copy { .. })
+                    })
+                    .count(),
+                2,
+                "the call receives one retained reference for each owned argument",
+            );
+            let encoded = encode_canonical(&lowered, CodecLimits::default()).unwrap();
+            crate::flbc::decode_canonical(&encoded, CodecLimits::default())
+                .expect("independent ownership validation survives canonical replay");
+        }
     }
 
     #[test]
@@ -5507,7 +5946,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "constructor c0 tag=7 fields=[nat,string] scalar_bytes=2:abcd\n",
                 "constructor c1 tag=3 fields=[] scalar_bytes=0:\n",
                 "function f0 params=[] ownership=[] result=ctor result_ownership=owned\n",
@@ -5570,8 +6009,18 @@ mod tests {
         let source = Expr::const_(name.clone(), Vec::new());
         assert!(matches!(
             lower_closed_expr(&source, IngressLimits::default()),
-            Err(IngressError::UnknownConstant { name_hash }) if name_hash == name.hash()
+            Err(IngressError::UnknownConstant { name: unknown, name_hash })
+                if name_hash == name.hash() && unknown == name
         ));
+        // The refusal names the constant, so a reader can tell which one is missing.
+        let refused = lower_closed_expr(&source, IngressLimits::default())
+            .expect_err("Bool.true is in no catalog here");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("core Expr constant `Bool.true` ("),
+            "{refused}"
+        );
 
         let binding = scalar_bool_constructor(&["Bool", "true"], true);
         let applied = Expr::app(source.clone(), nat(0));
@@ -5788,7 +6237,7 @@ mod tests {
         let too_many_fields = constructor_binding(
             &["User", "TooWide"],
             0,
-            vec![fir::ValueType::Abi; abi::MAX_CTOR_FIELDS],
+            vec![fir::ValueType::Abi; abi::MAX_CTOR_NUM_OBJS + 1],
             Vec::new(),
         );
         assert!(matches!(
@@ -5804,7 +6253,7 @@ mod tests {
                     constructor,
                     count,
                 }
-            )) if constructor == fir::ConstructorId::new(0) && count == abi::MAX_CTOR_FIELDS
+            )) if constructor == fir::ConstructorId::new(0) && count == abi::MAX_CTOR_NUM_OBJS + 1
         ));
     }
 
@@ -5914,7 +6363,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "constructor c0 tag=7 fields=[nat,string] scalar_bytes=2:abcd\n",
                 "projection p0 constructor=c0 field=0\n",
                 "projection p1 constructor=c0 field=1\n",
@@ -5988,9 +6437,25 @@ mod tests {
                 IngressLimits::default(),
             ),
             Err(IngressError::UnknownProjection {
+                structure: unknown_name.clone(),
                 name_hash: unknown_name.hash(),
                 field: 0,
             })
+        );
+        assert_eq!(
+            lower_closed_expr_with_catalogs(
+                &Expr::proj(unknown_name.clone(), 0, nat(0)),
+                &[],
+                std::slice::from_ref(&pair),
+                &[],
+                IngressLimits::default(),
+            )
+            .map_err(|error| error.to_string()),
+            Err(
+                "structure projection `User.Missing` field 0 (observable name hash ".to_owned()
+                    + &unknown_name.hash().to_string()
+                    + ") is absent"
+            )
         );
         assert_eq!(
             lower_closed_expr_with_catalogs(
@@ -6001,6 +6466,7 @@ mod tests {
                 IngressLimits::default(),
             ),
             Err(IngressError::UnknownProjection {
+                structure: Name::from_components(["User", "Pair"]),
                 name_hash: projection_name_hash,
                 field: 2,
             })
@@ -6168,7 +6634,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "intrinsic i0 row=14:65787465726e3a4e61742e616464 args=[nat,nat] ownership=[borrowed,borrowed] result=nat result_ownership=owned effect=pure\n",
                 "function f0 params=[] ownership=[] result=nat result_ownership=owned-or-scalar\n",
                 " block b0\n",
@@ -6436,7 +6902,7 @@ mod tests {
         assert!(text.contains(
             "function f1 params=[string,string] ownership=[owned,borrowed] result=string"
         ));
-        assert!(text.contains("v2:string = intrinsic i0 [v0,v1]"));
+        assert!(text.contains("v2:string = alias v0\n  v3:string = intrinsic i0 [v2,v1]"));
         assert!(text.contains("v2:string = call f1 [v0,v1]"));
         let lowered = fir::lower_to_flbc(ingress.fir()).expect("owned direct call lowers");
         assert_eq!(
@@ -6448,7 +6914,7 @@ mod tests {
         );
         assert!(matches!(
             &lowered.functions()[0].code[2],
-            crate::flbc::Instruction::Call {
+            crate::flbc::Instruction::TailCall {
                 function,
                 argument_ownership,
                 ..
@@ -6747,7 +7213,7 @@ mod tests {
                 generated_closure_types: 1,
                 generated_functions: 2,
                 function_parameters: 2,
-                generated_values: 5,
+                generated_values: 6,
                 literal_bytes: 6,
                 maximum_context_depth: 2,
             }
@@ -6755,7 +7221,7 @@ mod tests {
         assert_eq!(
             ingress.fir().canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "closure_type s0 params=[string] ownership=[borrowed] result=string result_ownership=owned\n",
                 "intrinsic i0 row=20:65787465726e3a537472696e672e617070656e64 args=[string,string] ownership=[owned,borrowed] result=string result_ownership=owned effect=pure\n",
                 "function f0 params=[] ownership=[] result=string result_ownership=owned\n",
@@ -6767,8 +7233,9 @@ mod tests {
                 "  return v3\n",
                 "function f1 params=[string,string] ownership=[borrowed,borrowed] result=string result_ownership=owned\n",
                 " block b0\n",
-                "  v2:string = intrinsic i0 [v1,v0]\n",
-                "  return v2\n",
+                "  v2:string = alias v1\n",
+                "  v3:string = intrinsic i0 [v2,v0]\n",
+                "  return v3\n",
             )
         );
         let lowered = fir::lower_to_flbc(ingress.fir()).expect("checked closure lowering");
@@ -6782,7 +7249,7 @@ mod tests {
         ));
         assert!(matches!(
             &lowered.functions()[0].code[3],
-            crate::flbc::Instruction::Apply { args, .. } if args.len() == 1
+            crate::flbc::Instruction::TailApply { args, .. } if args.len() == 1
         ));
     }
 
@@ -6835,7 +7302,7 @@ mod tests {
         assert_eq!(ingress.work().elided_capture_slots, 1);
         assert_eq!(ingress.work().function_parameters, 2);
         assert_eq!(ingress.work().maximum_context_depth, 4);
-        assert_eq!(ingress.work().generated_values, 7);
+        assert_eq!(ingress.work().generated_values, 8);
         assert!(ingress.fir().canonical_text().contains(
             "function f1 params=[string,string] ownership=[borrowed,borrowed] result=string",
         ));
@@ -6843,7 +7310,7 @@ mod tests {
             ingress
                 .fir()
                 .canonical_text()
-                .contains("v3:string = intrinsic i0 [v1,v0]")
+                .contains("v3:string = alias v1\n  v4:string = intrinsic i0 [v3,v0]")
         );
 
         let lowered = fir::lower_to_flbc(ingress.fir()).expect("checked minimal-capture lowering");
@@ -6904,7 +7371,7 @@ mod tests {
         assert_eq!(ingress.work().generated_closure_types, 2);
         assert_eq!(ingress.work().generated_functions, 3);
         assert_eq!(ingress.work().function_parameters, 4);
-        assert_eq!(ingress.work().generated_values, 8);
+        assert_eq!(ingress.work().generated_values, 9);
         assert_eq!(ingress.work().maximum_context_depth, 3);
 
         let lowered = fir::lower_to_flbc(ingress.fir()).expect("checked nested-closure lowering");
@@ -7801,11 +8268,12 @@ mod tests {
             .iter()
             .flat_map(|function| &function.code)
             .filter_map(|instruction| match instruction {
-                crate::flbc::Instruction::Apply { args, .. } => Some(args.len()),
+                crate::flbc::Instruction::Apply { args, .. } => Some((false, args.len())),
+                crate::flbc::Instruction::TailApply { args, .. } => Some((true, args.len())),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(partial_widths, [1, 1]);
+        assert_eq!(partial_widths, [(false, 1), (true, 1)]);
 
         std::thread::scope(|scope| {
             let mut joins = Vec::new();
@@ -7879,7 +8347,7 @@ mod tests {
             .iter()
             .flat_map(|function| &function.code)
             .filter_map(|instruction| match instruction {
-                crate::flbc::Instruction::Apply { args, .. } => Some(args.len()),
+                crate::flbc::Instruction::TailApply { args, .. } => Some(args.len()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -7888,8 +8356,15 @@ mod tests {
 
     #[test]
     fn an_elided_source_slot_is_a_typed_refusal_if_capture_analysis_and_lowering_disagree() {
-        let catalog = prepare_catalog(&[], &[], &[], &[], &[], IngressLimits::default())
-            .expect("empty catalog is canonical");
+        let catalog = prepare_catalog(
+            &[],
+            &[],
+            &[],
+            CallableBindings::default(),
+            &[],
+            IngressLimits::default(),
+        )
+        .expect("empty catalog is canonical");
         let mut closure_build = ClosureBuild::new(&catalog).expect("empty closure worklist");
         let context = vec![
             None,
@@ -8052,6 +8527,7 @@ mod tests {
                 IngressLimits::default(),
             ),
             Err(IngressError::UnknownConstant {
+                name: unknown_name.clone(),
                 name_hash: unknown_name.hash(),
             })
         );

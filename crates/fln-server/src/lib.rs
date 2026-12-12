@@ -13,9 +13,14 @@
 //! `didOpen`/Full-sync `didChange`/`didSave`/`didClose`. Latest source text is
 //! retained under explicit document/byte limits and monotone client versions so
 //! textless saves can re-check the newest valid snapshot; malformed transitions
-//! invalidate stale retained source and close clears push diagnostics. Cursor-aware
-//! goals, hover/completion/definition semantics, Lean RPC sessions, and persistent
-//! elaboration/import state remain outside this bounded server slice.
+//! invalidate stale retained source and close clears push diagnostics.
+//! `$/lean/plainGoal`, `$/lean/plainTermGoal`, `textDocument/hover`,
+//! `textDocument/definition`, `textDocument/completion` and
+//! `textDocument/documentSymbol` use typed read-only queries through
+//! `dispatch::semantic`, with checked proof states and explicit declaration outlines.
+//! Lean RPC uses bounded document-local sessions for interactive goals, term
+//! goals, diagnostics and presentation matching; other procedures are refused.
+//! Persistent elaboration/import state remains outside this server adapter.
 
 #![forbid(unsafe_code)]
 

@@ -7,6 +7,8 @@ license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 publish = false
 
 [dependencies]
+fln-admission = { path = "../fln-admission" }
+fln-anvil = { path = "../fln-anvil" }
 fln-comp = { path = "../fln-comp" }
 fln-checker = { path = "../fln-checker" }
 fln-core = { path = "../fln-core" }
@@ -16,6 +18,11 @@ fln-hash = { path = "../fln-hash" }
 fln-kernel = { path = "../fln-kernel" }
 fln-olean = { path = "../fln-olean" }
 fln-parse = { path = "../fln-parse" }
+fln-rt = { path = "../fln-rt" }
 fln-server = { path = "../fln-server" }
+fln-syntax = { path = "../fln-syntax" }
 fln-verdict = { path = "../fln-verdict" }
 fln-vm = { path = "../fln-vm" }
+
+[dev-dependencies]
+fln-libm = { path = "../fln-libm" }

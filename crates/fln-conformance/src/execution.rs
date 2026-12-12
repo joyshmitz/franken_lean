@@ -82,10 +82,51 @@ pub fn code_only(source: &str) -> String {
         .join("\n")
 }
 
+/// The two names for the root elan installs toolchains under: its default directory and
+/// the environment variable that relocates it.
+pub const ELAN_ROOTS: &[&str] = &[".elan", "ELAN_HOME"];
+
+/// The directory under an elan root that holds every installed toolchain, the pin among them.
+pub const ELAN_TOOLCHAINS_SEGMENT: &str = "toolchains";
+
 /// Can this source text reach the pinned Reference?
 pub fn reaches_the_pinned_reference(source: &str) -> bool {
     let code = code_only(source);
     PIN_COORDINATES.iter().any(|needle| code.contains(needle))
+        || reaches_the_elan_layout_in_pieces(&code)
+}
+
+/// Does this code name an elan root and the `toolchains` segment as separate path pieces?
+///
+/// **The escape this closes (bead `franken_lean-z8j.1.22`).** `.elan/toolchains` is a
+/// contiguous needle, so a locator that builds the same path a segment at a time —
+/// `PathBuf::from(home).join(".elan")` and later `.join("toolchains")`, or
+/// `${ELAN_HOME:-$HOME/.elan}` then `"$ELAN_ROOT/toolchains/…"` — consulted the pin while
+/// matching no coordinate. Measured 2026-10-05, three Rust surfaces and one lane did exactly
+/// that: the z8j.1.5 differential rig (`crates/fln-cli/tests/source_reference_differential.rs`),
+/// `crates/fln-cli/tests/cli_personalities_and_verbs.rs`, the CLI's own locator in
+/// `crates/fln-cli/src/lib.rs`, and `scripts/e2e/hygiene_no_mock_e2e.sh`. No rig is named
+/// here: the rule is about the layout, so the next locator spelled this way is caught too.
+///
+/// Both pieces must appear as whole path segments: bounded on each side by a character that
+/// cannot continue a file name (`/`, a quote, a brace, whitespace…), so `foo.elan` or
+/// `rust_toolchains` match nothing. The order and distance between them do not matter,
+/// because a path built in pieces puts arbitrary code between them.
+pub fn reaches_the_elan_layout_in_pieces(code: &str) -> bool {
+    ELAN_ROOTS.iter().any(|root| names_path_segment(code, root))
+        && names_path_segment(code, ELAN_TOOLCHAINS_SEGMENT)
+}
+
+/// Whether `segment` occurs in `code` as a whole path segment.
+fn names_path_segment(code: &str, segment: &str) -> bool {
+    let continues_a_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    code.match_indices(segment).any(|(at, _)| {
+        let before = code.get(..at).and_then(|head| head.chars().next_back());
+        let after = code
+            .get(at + segment.len()..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(continues_a_name) && !after.is_some_and(continues_a_name)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +235,109 @@ pub fn test_functions(source: &str) -> Vec<String> {
             })
             .unwrap_or_else(|| NO_FUNCTION.to_string());
         found.push(name);
+    }
+    found
+}
+
+/// A file module declared by an integration target's root: `mod <name>;`, optionally under
+/// `#[path = "<path>"]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileModule {
+    pub name: String,
+    /// The `#[path]` attribute's value, relative to the declaring file's directory.
+    pub path: Option<String>,
+}
+
+/// Every **file** module an integration target's root declares at its top level, so a test in
+/// `tests/admit/k_like.rs` can be resolved at the path libtest runs it under, `k_like::<fn>`.
+///
+/// Before this existed, `crates/fln-checker/tests/admit.rs`'s sixteen `#[path = "admit/…"]`
+/// submodules were invisible to the citation check. Every `test:fln-checker::admit::<sub>::<fn>`
+/// citation was reported unbound, although `cargo test -p fln-checker --test admit -- --exact
+/// <sub>::<fn>` runs exactly that function.
+///
+/// The same rules as [`test_functions`] apply, for the same reason: a false *positive* binds a
+/// citation that denotes nothing.
+/// - The declaration must begin at **column zero**. Planted fixture source in a string literal
+///   is usually indented, and an item nested in an inline `mod` is not a root child.
+/// - The item must end in `;`. An inline `mod x { … }` has no file to read.
+/// - `#[cfg(test)]` is true for both library and integration test binaries. Other `#[cfg…]`
+///   attributes are **not returned**, because this scan does not decide their configuration.
+///   Leaving them out costs a loud unbound finding; indexing them could bind a function the
+///   binary does not contain.
+pub fn file_module_declarations(source: &str) -> Vec<FileModule> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let mut item = *line;
+        if item.starts_with(char::is_whitespace) {
+            continue;
+        }
+        loop {
+            let stripped = ["pub(crate) ", "pub "]
+                .iter()
+                .find_map(|modifier| item.strip_prefix(modifier));
+            match stripped {
+                Some(next) => item = next.trim_start(),
+                None => break,
+            }
+        }
+        let Some(rest) = item.strip_prefix("mod ") else {
+            continue;
+        };
+        let Some(name) = rest.trim_end().strip_suffix(';') else {
+            continue;
+        };
+        if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        // The attributes directly above the item, nearest first.
+        let attributes: Vec<&str> = lines[..index]
+            .iter()
+            .rev()
+            .map(|above| above.trim())
+            .take_while(|above| above.starts_with("#["))
+            .collect();
+        if attributes
+            .iter()
+            .any(|attribute| attribute.starts_with("#[cfg") && *attribute != "#[cfg(test)]")
+        {
+            continue;
+        }
+        let path_attributes: Vec<_> = attributes
+            .iter()
+            .filter(|attribute| attribute.starts_with("#[path"))
+            .collect();
+        let path = match path_attributes.as_slice() {
+            [] => None,
+            [attribute] => {
+                // Only ordinary, unescaped, one-line string literals are modeled. A raw,
+                // escaped or malformed attribute must not silently become the default path.
+                let Some(value) = attribute
+                    .strip_prefix("#[path")
+                    .and_then(|value| value.trim_start().strip_prefix('='))
+                    .and_then(|value| value.trim().strip_suffix(']'))
+                else {
+                    continue;
+                };
+                let Some(path) = value
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                else {
+                    continue;
+                };
+                if path.is_empty() || path.contains(['"', '\\']) {
+                    continue;
+                }
+                Some(path.to_string())
+            }
+            _ => continue,
+        };
+        found.push(FileModule {
+            name: name.to_string(),
+            path,
+        });
     }
     found
 }
@@ -367,8 +511,56 @@ pub fn feature_gated_modules(source: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Every `#[cfg(…)]` attribute naming a feature that [`feature_gated_modules`] does **not**
-/// decide — `all(…)`, `any(…)`, `not(…)`, or any nesting.
+fn strip_line_comment_outside_strings(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn contains_cargo_feature_predicate(line: &str) -> bool {
+    let code = strip_line_comment_outside_strings(line);
+    let bytes = code.as_bytes();
+    let needle = b"feature";
+    let mut offset = 0;
+    while let Some(pos) = code[offset..].find("feature") {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Every `#[cfg(…)]` attribute naming a Cargo `feature` that [`feature_gated_modules`] does
+/// **not** decide — `all(…)`, `any(…)`, `not(…)`, or any nesting.
+///
+/// Host/CPU predicates such as `unix` or `target_feature = "avx2"` are not Cargo features and
+/// are deliberately excluded (they depend on the target/host, not manifest `[features]`).
 ///
 /// Measured at `c0f2ace5`: zero in member `src/` trees, so the simple form is exact today. The
 /// one `not(feature = …)` in this workspace sits in an integration test and carries the opposite
@@ -381,7 +573,7 @@ pub fn unmodelled_feature_cfgs(source: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|line| {
             line.starts_with("#[cfg(")
-                && line.contains("feature")
+                && contains_cargo_feature_predicate(line)
                 && !line.starts_with("#[cfg(feature")
         })
         .map(str::to_string)
@@ -436,10 +628,8 @@ pub fn test_function_citation(artifact: &str) -> Option<(&str, &str, &str)> {
 /// `src/lib.rs` → `""`; `src/foo.rs` → `"foo"`; `src/foo/mod.rs` → `"foo"`;
 /// `src/foo/bar.rs` → `"foo::bar"`. `src/main.rs` is a binary target and yields `None`.
 ///
-/// **Sound here because nothing overrides the layout**: measured at `29852ec1`, no source file
-/// in the workspace carries a `#[path` attribute, so a file's module path is its directory
-/// path. That precondition is checked by the caller, in the loud direction — a `#[path`
-/// appearing makes this incomplete and must refuse rather than mis-resolve.
+/// This describes the physical layout only. Callers must resolve declared `#[path]` module
+/// aliases before using the result as a logical module path, and refuse unsupported aliases.
 ///
 /// This is a **prefix**, not the whole libtest name: inner `mod tests { … }` nesting appends
 /// further components this does not model. Callers must therefore treat it as a *necessary*
@@ -447,7 +637,7 @@ pub fn test_function_citation(artifact: &str) -> Option<(&str, &str, &str)> {
 pub fn module_path_prefix(relative_path: &str) -> Option<String> {
     let (_, tail) = relative_path.rsplit_once("/src/")?;
     let tail = tail.strip_suffix(".rs")?;
-    if tail == "main" {
+    if tail == "main" || tail.starts_with("bin/") {
         return None;
     }
     let mut parts: Vec<&str> = tail.split('/').collect();
@@ -1442,6 +1632,56 @@ fn discussion_only() {\n\
     }
 
     #[test]
+    fn file_module_declarations_includes_test_cfg_but_not_unknown_cfg_or_inline_children() {
+        // The shapes `crates/fln-checker/tests/admit.rs`, `mutual_inductives.rs` and
+        // `lsp_proof_modules.rs` use, plus every shape that must NOT bind a citation.
+        let source = concat!(
+            "#[path = \"admit/k_like.rs\"]\nmod k_like;\n",
+            "#[allow(dead_code)]\n#[path = \"support/mutual.rs\"]\nmod fixtures;\n",
+            "mod common;\n",
+            "pub(crate) mod shared;\n",
+            "#[cfg(feature = \"dev-only\")]\nmod gated;\n",
+            "#[cfg(test)]\n#[path = \"x/cfg_test.rs\"]\nmod cfg_test;\n",
+            "#[path = r\"raw.rs\"]\nmod raw_path;\n",
+            "#[path = \"escaped\\\\path.rs\"]\nmod escaped_path;\n",
+            "#[path = \"unfinished.rs]\nmod malformed_path;\n",
+            "#[path = \"one.rs\"]\n#[path = \"two.rs\"]\nmod duplicate_path;\n",
+            "mod inline {\n    mod nested;\n}\n",
+            "const PLANTED: &str = \"\n    mod planted;\n\";\n",
+            "// mod commented;\n",
+            "fn not_a_module() {}\n",
+        );
+        // Equality, not membership, for `feature_gated_modules`' measured reason: a mutant that
+        // stops requiring column zero adds `nested` and `planted`, which no membership check of
+        // the wanted names would notice.
+        assert_eq!(
+            file_module_declarations(source),
+            vec![
+                FileModule {
+                    name: "k_like".to_string(),
+                    path: Some("admit/k_like.rs".to_string()),
+                },
+                FileModule {
+                    name: "fixtures".to_string(),
+                    path: Some("support/mutual.rs".to_string()),
+                },
+                FileModule {
+                    name: "common".to_string(),
+                    path: None,
+                },
+                FileModule {
+                    name: "shared".to_string(),
+                    path: None,
+                },
+                FileModule {
+                    name: "cfg_test".to_string(),
+                    path: Some("x/cfg_test.rs".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn test_functions_counts_the_attribute_and_never_the_token() {
         // Every shape that actually occurs in this workspace, in one fixture: a module doc
         // that discusses the attribute, a doctest that contains it, and a mutation campaign's
@@ -1544,6 +1784,7 @@ fn discussion_only() {\n\
         );
         // A binary target is not part of the lib target's test namespace.
         assert_eq!(module_path_prefix("crates/x/src/main.rs"), None);
+        assert_eq!(module_path_prefix("crates/x/src/bin/foo.rs"), None);
         assert_eq!(module_path_prefix("crates/x/tests/foo.rs"), None);
     }
 
@@ -1653,10 +1894,13 @@ fn discussion_only() {\n\
             "#[cfg(all(feature = \"combined\", unix))]\npub mod combined;\n",
             "#[cfg(not(feature = \"inverted\"))]\npub mod inverted;\n",
             "#[cfg(any(feature = \"either\", feature = \"or\"))]\npub mod either;\n",
+            "#[cfg(all(target_feature = \"avx2\", feature = \"simd\"))]\npub mod combined_simd;\n",
+            "#[cfg(target_feature = \"avx2\")]\nfn avx2_only() {}\n",
+            "#[cfg(unix)] // host-only feature note\npub mod host_only_comment;\n",
             "#[cfg(unix)]\npub mod host_only;\n",
         );
         let unmodelled = unmodelled_feature_cfgs(source);
-        for shape in ["combined", "inverted", "either"] {
+        for shape in ["combined", "inverted", "either", "simd"] {
             assert!(
                 unmodelled.iter().any(|attribute| attribute.contains(shape)),
                 "{shape} must be refused rather than guessed: {unmodelled:?}"
@@ -1669,12 +1913,14 @@ fn discussion_only() {\n\
                 .any(|attribute| attribute.contains("\"plain\"")),
             "{unmodelled:?}"
         );
-        // A host `#[cfg]` names no feature at all. It IS a property of a run rather than of the
-        // source layout — the half of residue item 4 that stays undecidable.
+        // Host/CPU `#[cfg]` predicates (`unix`, `target_feature`) name no Cargo feature at all.
+        // They are properties of a run/target rather than of the manifest `[features]` layout.
         assert!(
             !unmodelled
                 .iter()
-                .any(|attribute| attribute == "#[cfg(unix)]"),
+                .any(|attribute| attribute == "#[cfg(unix)]"
+                    || attribute == "#[cfg(unix)] // host-only feature note"
+                    || attribute == "#[cfg(target_feature = \"avx2\")]"),
             "{unmodelled:?}"
         );
     }

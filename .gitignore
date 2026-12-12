@@ -4,6 +4,7 @@
 target-*/
 target_*/
 crates/*/target/
+tools/**/target/
 a.out
 
 # FrankenLean on-disk state — never commit. Ledger CAS stores, frankensqlite
@@ -168,3 +169,8 @@ __pycache__/
 
 # RCH worker scratch (artifact-publication trees, cargo caches).
 .rch-tmp/
+
+# Vendored crates for offline closed-universe builds (fln-otk7): preserve
+# vendored source files whose names match `core` / `core.*` or `*.log`.
+!/vendor/cargo/
+!/vendor/cargo/**

@@ -17,6 +17,9 @@ use fln_rt::abi;
 use std::collections::VecDeque;
 use std::fmt;
 
+mod optimize;
+pub use optimize::optimize;
+
 /// The only FIR schema accepted by this prototype.
 ///
 /// Version 6 makes semantic boxing boundaries explicit while preserving the
@@ -28,8 +31,16 @@ use std::fmt;
 /// function, closure signature, and dynamic application; version 13 represents
 /// each `Lean.Core.checkSystem` call as an explicit effect checkpoint; version
 /// 14 carries computed module-name values into that checkpoint; version 15
-/// carries canonical arbitrary-precision Nat literal limbs through lowering.
-pub const FIR_SCHEMA_VERSION: u16 = 15;
+/// carries canonical arbitrary-precision Nat literal limbs through lowering;
+/// version 16 adds exact constructor-shape tests for native case dispatch;
+/// version 17 distinguishes Float, Float32, UInt32 and UInt64 scalar types;
+/// version 18 adds an erased callable result contract restricted to ABI values;
+/// version 19 projects object fields whose constructor layout is known at runtime;
+/// version 20 supports immutable packed integer construction and projection;
+/// version 21 adds exact tagged-scalar tests over borrowed ABI values;
+/// version 22 checks complete constructor allocation layouts over ABI values;
+/// version 23 adds tag-independent complete constructor-shape tests.
+pub const FIR_SCHEMA_VERSION: u16 = 23;
 
 /// Explicit ceilings for FIR validation work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,6 +227,10 @@ pub enum ValueType {
     Bool,
     Nat,
     String,
+    Float,
+    Float32,
+    UInt32,
+    UInt64,
     Constructor,
     Array,
     Ref,
@@ -232,6 +247,10 @@ impl ValueType {
             Self::Bool => "bool",
             Self::Nat => "nat",
             Self::String => "string",
+            Self::Float => "float",
+            Self::Float32 => "float32",
+            Self::UInt32 => "uint32",
+            Self::UInt64 => "uint64",
             Self::Constructor => "ctor",
             Self::Array => "array",
             Self::Ref => "ref",
@@ -244,7 +263,7 @@ impl ValueType {
 
     const fn admits_callable_result(self, ownership: flbc::CallableResultOwnership) -> bool {
         match self {
-            Self::Unit | Self::Bool => {
+            Self::Unit | Self::Bool | Self::UInt32 => {
                 matches!(ownership, flbc::CallableResultOwnership::Scalar)
             }
             Self::Nat => matches!(
@@ -252,8 +271,14 @@ impl ValueType {
                 flbc::CallableResultOwnership::Scalar
                     | flbc::CallableResultOwnership::OwnedOrScalar
             ),
+            // An ABI signature may retain a concrete ownership refinement or
+            // explicitly transfer an erased value. Concrete types below do
+            // not admit Erased, so erasure cannot hide their return checks.
             Self::Abi => true,
             Self::String
+            | Self::Float
+            | Self::Float32
+            | Self::UInt64
             | Self::Constructor
             | Self::Array
             | Self::Ref
@@ -403,9 +428,56 @@ pub enum Operation {
         constructor: ConstructorId,
         fields: Vec<ValueId>,
     },
+    /// Allocate the declared constructor with an immutable scalar template and
+    /// checked integer initializers. Inputs are borrowed and the result is owned.
+    CtorPacked {
+        constructor: ConstructorId,
+        fields: Vec<ValueId>,
+        scalars: Vec<flbc::PackedScalar<ValueId>>,
+    },
+    /// Borrowed constructor discrimination; false on another tag or shape.
+    CtorTest {
+        constructor: ConstructorId,
+        value: ValueId,
+    },
+    /// Total borrowed discrimination of a constructor's tag, object slots and
+    /// complete aligned allocation size. Unlike `CtorTest`, this accepts an
+    /// erased ABI value and checks the scalar extent as well.
+    CtorLayoutTest {
+        constructor: ConstructorId,
+        value: ValueId,
+    },
+    /// Total borrowed discrimination of an erased constructor's object slots
+    /// and aligned allocation size, independent of its tag. This produces no
+    /// constructor or tag witness for projections or subsequent matches.
+    CtorShapeTest {
+        value: ValueId,
+        expected_fields: u16,
+        expected_scalar_bytes: u16,
+    },
+    /// Total tagged-scalar discrimination. Heap values are a nonmatch, without
+    /// a numeric conversion, allocation, or assumption about their layout.
+    ScalarTagTest {
+        value: ValueId,
+        tag: u64,
+    },
     Project {
         projection: ProjectionId,
         value: ValueId,
+    },
+    /// Read an object field from an erased constructor value. The VM checks
+    /// the actual object kind and field count before retaining the child.
+    /// Both operand and result remain in the erased ABI value domain.
+    ProjectObject {
+        value: ValueId,
+        field: u16,
+    },
+    /// Read packed integer bytes from an erased constructor. The VM checks its
+    /// actual layout before reading; the byte offset includes its object slots.
+    ProjectScalar {
+        value: ValueId,
+        offset: u16,
+        kind: flbc::ScalarKind,
     },
     Array {
         items: Vec<ValueId>,
@@ -448,13 +520,17 @@ pub enum Operation {
 struct OperationReads<'a> {
     first: Option<ValueId>,
     rest: std::slice::Iter<'a, ValueId>,
+    scalars: std::slice::Iter<'a, flbc::PackedScalar<ValueId>>,
 }
 
 impl Iterator for OperationReads<'_> {
     type Item = ValueId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.first.take().or_else(|| self.rest.next().copied())
+        self.first
+            .take()
+            .or_else(|| self.rest.next().copied())
+            .or_else(|| self.scalars.next().map(|scalar| scalar.value))
     }
 }
 
@@ -470,34 +546,54 @@ impl Operation {
             | Self::CheckSystem { .. } => OperationReads {
                 first: None,
                 rest: empty,
+                scalars: [].iter(),
             },
             Self::Alias(value)
             | Self::Box(value)
             | Self::Unbox { value, .. }
             | Self::Project { value, .. }
+            | Self::ProjectObject { value, .. }
+            | Self::ProjectScalar { value, .. }
+            | Self::CtorTest { value, .. }
+            | Self::CtorLayoutTest { value, .. }
+            | Self::CtorShapeTest { value, .. }
+            | Self::ScalarTagTest { value, .. }
             | Self::CheckSystemValue { module_name: value } => OperationReads {
                 first: Some(*value),
                 rest: empty,
+                scalars: [].iter(),
             },
             Self::Ctor { fields, .. } => OperationReads {
                 first: None,
                 rest: fields.iter(),
+                scalars: [].iter(),
+            },
+            Self::CtorPacked {
+                fields, scalars, ..
+            } => OperationReads {
+                first: None,
+                rest: fields.iter(),
+                scalars: scalars.iter(),
             },
             Self::Array { items } => OperationReads {
                 first: None,
                 rest: items.iter(),
+                scalars: [].iter(),
             },
             Self::Intrinsic { args, .. } | Self::Call { args, .. } => OperationReads {
                 first: None,
                 rest: args.iter(),
+                scalars: [].iter(),
             },
             Self::Closure { captures, .. } => OperationReads {
                 first: None,
                 rest: captures.iter(),
+                scalars: [].iter(),
             },
             Self::Apply { closure, args, .. } => OperationReads {
                 first: Some(*closure),
                 rest: args.iter(),
+                scalars: [].iter(),
             },
         }
     }
@@ -1164,16 +1260,71 @@ pub enum ValidationError {
         expected: ValueType,
         actual: ValueType,
     },
+    PackedScalarOperandType {
+        function: FunctionId,
+        block: BlockId,
+        scalar: usize,
+        actual: ValueType,
+    },
+    PackedScalarLayout {
+        function: FunctionId,
+        block: BlockId,
+        constructor: ConstructorId,
+        scalar: usize,
+        offset: u16,
+    },
     MissingProjection {
         function: FunctionId,
         block: BlockId,
         projection: ProjectionId,
+    },
+    ConstructorTestOperandType {
+        function: FunctionId,
+        block: BlockId,
+        actual: ValueType,
+    },
+    ConstructorLayoutTestOperandType {
+        function: FunctionId,
+        block: BlockId,
+        actual: ValueType,
+    },
+    ConstructorShapeTestLayoutOutOfRange {
+        function: FunctionId,
+        block: BlockId,
+        expected_fields: u16,
+        expected_scalar_bytes: u16,
+    },
+    ScalarTagTestOperandType {
+        function: FunctionId,
+        block: BlockId,
+        actual: ValueType,
     },
     ProjectionOperandType {
         function: FunctionId,
         block: BlockId,
         projection: ProjectionId,
         actual: ValueType,
+    },
+    ObjectProjectionOperandType {
+        function: FunctionId,
+        block: BlockId,
+        actual: ValueType,
+    },
+    ObjectProjectionFieldOutOfRange {
+        function: FunctionId,
+        block: BlockId,
+        field: u16,
+    },
+    ScalarProjectionOperandType {
+        function: FunctionId,
+        block: BlockId,
+        actual: ValueType,
+    },
+    ScalarProjectionOffsetOutOfRange {
+        function: FunctionId,
+        block: BlockId,
+        offset: u16,
+        kind: flbc::ScalarKind,
     },
     JumpOutOfBounds {
         function: FunctionId,
@@ -1881,6 +2032,30 @@ impl fmt::Display for ValidationError {
                 block.get(),
                 constructor.get()
             ),
+            Self::PackedScalarOperandType {
+                function,
+                block,
+                scalar,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} packed scalar {scalar} expects Abi, got {actual:?}",
+                function.get(),
+                block.get()
+            ),
+            Self::PackedScalarLayout {
+                function,
+                block,
+                constructor,
+                scalar,
+                offset,
+            } => write!(
+                formatter,
+                "function {} block {} constructor {} scalar {scalar} at byte {offset} is out of bounds, overlapping or unordered",
+                function.get(),
+                block.get(),
+                constructor.get()
+            ),
             Self::MissingProjection {
                 function,
                 block,
@@ -1891,6 +2066,47 @@ impl fmt::Display for ValidationError {
                 function.get(),
                 block.get(),
                 projection.get()
+            ),
+            Self::ConstructorTestOperandType {
+                function,
+                block,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} constructor test received {actual:?}",
+                function.get(),
+                block.get()
+            ),
+            Self::ConstructorLayoutTestOperandType {
+                function,
+                block,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} constructor layout test expects Abi, got {actual:?}",
+                function.get(),
+                block.get()
+            ),
+            Self::ConstructorShapeTestLayoutOutOfRange {
+                function,
+                block,
+                expected_fields,
+                expected_scalar_bytes,
+            } => write!(
+                formatter,
+                "function f{} block b{} constructor shape test exceeds the ABI layout limits: {expected_fields} object slots, {expected_scalar_bytes} scalar bytes",
+                function.get(),
+                block.get()
+            ),
+            Self::ScalarTagTestOperandType {
+                function,
+                block,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} scalar tag test expects Abi, got {actual:?}",
+                function.get(),
+                block.get()
             ),
             Self::ProjectionOperandType {
                 function,
@@ -1903,6 +2119,47 @@ impl fmt::Display for ValidationError {
                 function.get(),
                 block.get(),
                 projection.get()
+            ),
+            Self::ObjectProjectionOperandType {
+                function,
+                block,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} object projection expects Abi, got {actual:?}",
+                function.get(),
+                block.get()
+            ),
+            Self::ObjectProjectionFieldOutOfRange {
+                function,
+                block,
+                field,
+            } => write!(
+                formatter,
+                "function {} block {} object projection field {field} exceeds the ABI constructor limit",
+                function.get(),
+                block.get()
+            ),
+            Self::ScalarProjectionOperandType {
+                function,
+                block,
+                actual,
+            } => write!(
+                formatter,
+                "function {} block {} scalar projection expects Abi, got {actual:?}",
+                function.get(),
+                block.get()
+            ),
+            Self::ScalarProjectionOffsetOutOfRange {
+                function,
+                block,
+                offset,
+                kind,
+            } => write!(
+                formatter,
+                "function {} block {} {kind:?} projection at byte {offset} exceeds the ABI constructor limit",
+                function.get(),
+                block.get()
             ),
             Self::JumpOutOfBounds {
                 function,
@@ -2197,13 +2454,13 @@ fn validate_constructors(constructors: &[ConstructorDecl]) -> Result<(), Validat
                 tag: constructor.tag,
             });
         }
-        if constructor.fields.len() >= abi::MAX_CTOR_FIELDS {
+        if constructor.fields.len() > abi::MAX_CTOR_NUM_OBJS {
             return Err(ValidationError::TooManyConstructorFields {
                 constructor: constructor.id,
                 count: constructor.fields.len(),
             });
         }
-        if constructor.static_scalar_bytes.len() >= abi::MAX_CTOR_SCALARS_SIZE {
+        if constructor.static_scalar_bytes.len() > abi::MAX_CTOR_SCALARS_SIZE {
             return Err(ValidationError::TooManyConstructorScalarBytes {
                 constructor: constructor.id,
                 count: constructor.static_scalar_bytes.len(),
@@ -2470,7 +2727,7 @@ fn validate_intrinsics(intrinsics: &[IntrinsicDecl]) -> Result<(), ValidationErr
                 seen: intrinsic.id,
             });
         }
-        if !valid_extern_row(&intrinsic.row) {
+        if !valid_extern_row(&intrinsic.row) && !valid_mirror_row(&intrinsic.row) {
             return Err(ValidationError::InvalidIntrinsicRow {
                 intrinsic: intrinsic.id,
                 row_bytes: intrinsic.row.len(),
@@ -2704,6 +2961,11 @@ fn infer_operation_type(
         Operation::Ctor {
             constructor,
             fields,
+        }
+        | Operation::CtorPacked {
+            constructor,
+            fields,
+            ..
         } => {
             let Some(declaration) = constructor
                 .index()
@@ -2738,7 +3000,100 @@ fn infer_operation_type(
                     });
                 }
             }
+            if let Operation::CtorPacked { scalars, .. } = operation {
+                if let Some((scalar, offset)) = flbc::invalid_packed_scalar(
+                    fields.len(),
+                    declaration.static_scalar_bytes.len(),
+                    scalars,
+                ) {
+                    return Err(ValidationError::PackedScalarLayout {
+                        function: function.id,
+                        block: block.id,
+                        constructor: *constructor,
+                        scalar,
+                        offset,
+                    });
+                }
+                for (scalar, operand) in scalars.iter().enumerate() {
+                    let actual = value_type(function, block, value_types, operand.value)?;
+                    if actual != ValueType::Abi {
+                        return Err(ValidationError::PackedScalarOperandType {
+                            function: function.id,
+                            block: block.id,
+                            scalar,
+                            actual,
+                        });
+                    }
+                }
+            }
             Ok(ValueType::Constructor)
+        }
+        Operation::CtorTest { constructor, value }
+        | Operation::CtorLayoutTest { constructor, value } => {
+            if constructor
+                .index()
+                .and_then(|i| program.constructors.get(i))
+                .is_none()
+            {
+                return Err(ValidationError::MissingConstructor {
+                    function: function.id,
+                    block: block.id,
+                    constructor: *constructor,
+                });
+            }
+            let actual = value_type(function, block, value_types, *value)?;
+            if matches!(operation, Operation::CtorLayoutTest { .. }) {
+                if actual != ValueType::Abi {
+                    return Err(ValidationError::ConstructorLayoutTestOperandType {
+                        function: function.id,
+                        block: block.id,
+                        actual,
+                    });
+                }
+            } else if actual != ValueType::Constructor {
+                return Err(ValidationError::ConstructorTestOperandType {
+                    function: function.id,
+                    block: block.id,
+                    actual,
+                });
+            }
+            Ok(ValueType::Bool)
+        }
+        Operation::CtorShapeTest {
+            value,
+            expected_fields,
+            expected_scalar_bytes,
+        } => {
+            let actual = value_type(function, block, value_types, *value)?;
+            if actual != ValueType::Abi {
+                return Err(ValidationError::ConstructorLayoutTestOperandType {
+                    function: function.id,
+                    block: block.id,
+                    actual,
+                });
+            }
+            if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS
+                || usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE
+            {
+                return Err(ValidationError::ConstructorShapeTestLayoutOutOfRange {
+                    function: function.id,
+                    block: block.id,
+                    expected_fields: *expected_fields,
+                    expected_scalar_bytes: *expected_scalar_bytes,
+                });
+            }
+            Ok(ValueType::Bool)
+        }
+        Operation::ScalarTagTest { value, .. } => {
+            let actual = value_type(function, block, value_types, *value)?;
+            if actual != ValueType::Abi {
+                return Err(ValidationError::ScalarTagTestOperandType {
+                    function: function.id,
+                    block: block.id,
+                    actual,
+                });
+            }
+            Ok(ValueType::Bool)
         }
         Operation::Project { projection, value } => {
             let Some(declaration) = projection
@@ -2778,6 +3133,47 @@ fn infer_operation_type(
                     field: declaration.field,
                     field_count: constructor.fields.len(),
                 })
+        }
+        Operation::ProjectObject { value, field } => {
+            let actual = value_type(function, block, value_types, *value)?;
+            if actual != ValueType::Abi {
+                return Err(ValidationError::ObjectProjectionOperandType {
+                    function: function.id,
+                    block: block.id,
+                    actual,
+                });
+            }
+            if usize::from(*field) >= abi::MAX_CTOR_NUM_OBJS {
+                return Err(ValidationError::ObjectProjectionFieldOutOfRange {
+                    function: function.id,
+                    block: block.id,
+                    field: *field,
+                });
+            }
+            Ok(ValueType::Abi)
+        }
+        Operation::ProjectScalar {
+            value,
+            offset,
+            kind,
+        } => {
+            let actual = value_type(function, block, value_types, *value)?;
+            if actual != ValueType::Abi {
+                return Err(ValidationError::ScalarProjectionOperandType {
+                    function: function.id,
+                    block: block.id,
+                    actual,
+                });
+            }
+            if !flbc::scalar_projection_in_range(*offset, *kind) {
+                return Err(ValidationError::ScalarProjectionOffsetOutOfRange {
+                    function: function.id,
+                    block: block.id,
+                    offset: *offset,
+                    kind: *kind,
+                });
+            }
+            Ok(ValueType::Abi)
         }
         Operation::Array { items } => {
             for value in items {
@@ -3292,8 +3688,19 @@ fn value_type(
 /// This checks only FIR syntax. Binding the id to the generated extern contract
 /// remains a source-ingress obligation.
 pub fn valid_extern_row(row: &str) -> bool {
+    valid_native_row_name(row, "extern:")
+}
+
+/// Native definitions have their own namespace, separate from extern census
+/// rows. This validates the envelope only; Golem binds the exact Mirror id and
+/// its generated argument/result ownership before executing an implementation.
+pub(crate) fn valid_mirror_row(row: &str) -> bool {
+    valid_native_row_name(row, "mirror:")
+}
+
+fn valid_native_row_name(row: &str, prefix: &str) -> bool {
     row.len() <= 4_096
-        && row.strip_prefix("extern:").is_some_and(|name| {
+        && row.strip_prefix(prefix).is_some_and(|name| {
             !name.is_empty()
                 && !name
                     .chars()
@@ -3411,8 +3818,9 @@ impl LoweringError {
 }
 
 /// Deterministically lower validated target-neutral FIR to independently
-/// validated FLBC. Failure publishes no FLBC wrapper and never falls back
-/// across stages.
+/// validated FLBC. Calls returned directly with the same ownership contract
+/// become terminal calls, before independent ownership insertion. Failure
+/// publishes no FLBC wrapper and never falls back across stages.
 pub fn lower_to_flbc(program: &ValidatedProgram) -> Result<flbc::ValidatedProgram, LoweringError> {
     let mut functions = Vec::new();
     functions
@@ -3468,12 +3876,17 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
             field: "instruction count",
             observed: usize::MAX,
         })?;
-    let instruction_count = lowered_binding_count
-        .checked_add(function.blocks.len())
-        .ok_or(LoweringError::WidthOverflow {
+    let terminator_count = function
+        .blocks
+        .iter()
+        .filter(|block| !has_tail_call(program, function, block))
+        .count();
+    let instruction_count = lowered_binding_count.checked_add(terminator_count).ok_or(
+        LoweringError::WidthOverflow {
             field: "instruction count",
             observed: usize::MAX,
-        })?;
+        },
+    )?;
     let arity =
         u16::try_from(function.parameters.len()).map_err(|_| LoweringError::WidthOverflow {
             field: "arity",
@@ -3507,10 +3920,12 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
                 },
             )?;
         }
-        offset = offset.checked_add(1).ok_or(LoweringError::WidthOverflow {
-            field: "program counter",
-            observed: usize::MAX,
-        })?;
+        if !has_tail_call(program, function, block) {
+            offset = offset.checked_add(1).ok_or(LoweringError::WidthOverflow {
+                field: "program counter",
+                observed: usize::MAX,
+            })?;
+        }
     }
 
     let mut code = Vec::new();
@@ -3520,10 +3935,26 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
             requested: instruction_count,
         })?;
     for block in &function.blocks {
-        for binding in &block.bindings {
+        let tail = has_tail_call(program, function, block);
+        let ordinary_bindings = if tail {
+            &block.bindings[..block.bindings.len() - 1]
+        } else {
+            &block.bindings[..]
+        };
+        for binding in ordinary_bindings {
             lower_binding(program, binding, &mut code)?;
         }
-        code.push(lower_terminator(&block.terminator, &block_starts)?);
+        if tail {
+            let binding = block
+                .bindings
+                .last()
+                .ok_or(LoweringError::InternalInvariant {
+                    reason: "tail call binding disappeared",
+                })?;
+            code.push(lower_tail_call(program, binding)?);
+        } else {
+            code.push(lower_terminator(&block.terminator, &block_starts)?);
+        }
     }
 
     Ok(flbc::Function {
@@ -3534,6 +3965,65 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
         register_count,
         code,
     })
+}
+
+/// A call is terminal only when its result is returned unchanged and with the
+/// caller's result ownership contract. Do this before the ownership pass: that
+/// pass then proves transfers and retirement against the terminal instruction,
+/// including borrowed aliases that must remain live until argument capture.
+fn has_tail_call(program: &Program, function: &Function, block: &Block) -> bool {
+    let Some(binding) = block.bindings.last() else {
+        return false;
+    };
+    if !matches!(block.terminator, Terminator::Return { value } if value == binding.id) {
+        return false;
+    }
+    let result_ownership = match &binding.operation {
+        Operation::Call { function, .. } => function
+            .index()
+            .and_then(|index| program.functions.get(index))
+            .map(|callee| callee.result_ownership),
+        Operation::Apply {
+            result_ownership, ..
+        } => Some(*result_ownership),
+        _ => None,
+    };
+    result_ownership == Some(function.result_ownership)
+}
+
+fn lower_tail_call(
+    program: &Program,
+    binding: &Binding,
+) -> Result<flbc::Instruction, LoweringError> {
+    match lower_single_binding(program, binding)? {
+        flbc::Instruction::Call {
+            function,
+            args,
+            argument_ownership,
+            result_ownership,
+            ..
+        } => Ok(flbc::Instruction::TailCall {
+            function,
+            args,
+            argument_ownership,
+            result_ownership,
+        }),
+        flbc::Instruction::Apply {
+            closure,
+            args,
+            argument_ownership,
+            result_ownership,
+            ..
+        } => Ok(flbc::Instruction::TailApply {
+            closure,
+            args,
+            argument_ownership,
+            result_ownership,
+        }),
+        _ => Err(LoweringError::InternalInvariant {
+            reason: "terminal binding stopped being a call",
+        }),
+    }
 }
 
 const fn lowered_binding_width(binding: &Binding) -> usize {
@@ -3615,6 +4105,101 @@ fn lower_single_binding(
                 )?,
             })
         }
+        Operation::CtorPacked {
+            constructor,
+            fields,
+            scalars,
+        } => {
+            let declaration = constructor
+                .index()
+                .and_then(|index| program.constructors.get(index))
+                .ok_or(LoweringError::InternalInvariant {
+                    reason: "validated packed constructor id disappeared",
+                })?;
+            let mut lowered_scalars = Vec::new();
+            lowered_scalars
+                .try_reserve_exact(scalars.len())
+                .map_err(|_| LoweringError::AllocationFailure {
+                    table: "packed scalar operands",
+                    requested: scalars.len(),
+                })?;
+            for scalar in scalars {
+                lowered_scalars.push(flbc::PackedScalar {
+                    offset: scalar.offset,
+                    kind: scalar.kind,
+                    value: lower_register(scalar.value)?,
+                });
+            }
+            Ok(flbc::Instruction::CtorPacked {
+                dst,
+                tag: declaration.tag,
+                fields: lower_registers(fields)?,
+                scalar_bytes: clone_bytes(
+                    &declaration.static_scalar_bytes,
+                    "constructor scalar bytes",
+                )?,
+                scalars: lowered_scalars,
+            })
+        }
+        Operation::CtorTest { constructor, value } => {
+            let constructor = constructor
+                .index()
+                .and_then(|i| program.constructors.get(i))
+                .ok_or(LoweringError::InternalInvariant {
+                    reason: "validated constructor test disappeared",
+                })?;
+            let expected_fields = u16::try_from(constructor.fields.len()).map_err(|_| {
+                LoweringError::WidthOverflow {
+                    field: "constructor test field count",
+                    observed: constructor.fields.len(),
+                }
+            })?;
+            Ok(flbc::Instruction::CtorTest {
+                dst,
+                src: lower_register(*value)?,
+                expected_tag: constructor.tag,
+                expected_fields,
+            })
+        }
+        Operation::CtorLayoutTest { constructor, value } => {
+            let declaration = constructor
+                .index()
+                .and_then(|i| program.constructors.get(i))
+                .ok_or(LoweringError::InternalInvariant {
+                    reason: "validated constructor layout test disappeared",
+                })?;
+            Ok(flbc::Instruction::CtorLayoutTest {
+                dst,
+                src: lower_register(*value)?,
+                expected_tag: declaration.tag,
+                expected_fields: u16::try_from(declaration.fields.len()).map_err(|_| {
+                    LoweringError::WidthOverflow {
+                        field: "constructor layout object slots",
+                        observed: declaration.fields.len(),
+                    }
+                })?,
+                expected_scalar_bytes: u16::try_from(declaration.static_scalar_bytes.len())
+                    .map_err(|_| LoweringError::WidthOverflow {
+                        field: "constructor layout scalar bytes",
+                        observed: declaration.static_scalar_bytes.len(),
+                    })?,
+            })
+        }
+        Operation::CtorShapeTest {
+            value,
+            expected_fields,
+            expected_scalar_bytes,
+        } => Ok(flbc::Instruction::CtorShapeTest {
+            dst,
+            src: lower_register(*value)?,
+            expected_fields: *expected_fields,
+            expected_scalar_bytes: *expected_scalar_bytes,
+        }),
+        Operation::ScalarTagTest { value, tag } => Ok(flbc::Instruction::ScalarTagTest {
+            dst,
+            src: lower_register(*value)?,
+            expected_tag: *tag,
+        }),
         Operation::Project { projection, value } => {
             let projection = projection
                 .index()
@@ -3643,6 +4228,21 @@ fn lower_single_binding(
                 field: projection.field,
             })
         }
+        Operation::ProjectObject { value, field } => Ok(flbc::Instruction::CtorFieldDynamic {
+            dst,
+            src: lower_register(*value)?,
+            field: *field,
+        }),
+        Operation::ProjectScalar {
+            value,
+            offset,
+            kind,
+        } => Ok(flbc::Instruction::CtorScalar {
+            dst,
+            src: lower_register(*value)?,
+            offset: *offset,
+            kind: *kind,
+        }),
         Operation::Array { items } => Ok(flbc::Instruction::Array {
             dst,
             items: lower_registers(items)?,
@@ -3898,8 +4498,67 @@ fn write_operation(output: &mut impl fmt::Write, operation: &Operation) -> fmt::
             write!(output, "ctor c{} fields=", constructor.get())?;
             write_values(output, fields)
         }
+        Operation::CtorPacked {
+            constructor,
+            fields,
+            scalars,
+        } => {
+            write!(output, "ctor-packed c{} fields=", constructor.get())?;
+            write_values(output, fields)?;
+            output.write_str(" scalars=[")?;
+            for (index, scalar) in scalars.iter().enumerate() {
+                if index != 0 {
+                    output.write_char(',')?;
+                }
+                write!(
+                    output,
+                    "{}:{:?}:v{}",
+                    scalar.offset,
+                    scalar.kind,
+                    scalar.value.get()
+                )?;
+            }
+            output.write_char(']')
+        }
+        Operation::CtorTest { constructor, value } => {
+            write!(output, "ctor-test c{} v{}", constructor.get(), value.get())
+        }
+        Operation::CtorLayoutTest { constructor, value } => {
+            write!(
+                output,
+                "ctor-layout-test c{} v{}",
+                constructor.get(),
+                value.get()
+            )
+        }
+        Operation::CtorShapeTest {
+            value,
+            expected_fields,
+            expected_scalar_bytes,
+        } => write!(
+            output,
+            "ctor-shape-test v{} fields={expected_fields} scalar-bytes={expected_scalar_bytes}",
+            value.get()
+        ),
+        Operation::ScalarTagTest { value, tag } => {
+            write!(output, "scalar-tag-test v{} tag={tag}", value.get())
+        }
         Operation::Project { projection, value } => {
             write!(output, "project p{} v{}", projection.get(), value.get())
+        }
+        Operation::ProjectObject { value, field } => {
+            write!(output, "project-object v{} field={field}", value.get())
+        }
+        Operation::ProjectScalar {
+            value,
+            offset,
+            kind,
+        } => {
+            write!(
+                output,
+                "project-scalar v{} offset={offset} kind={kind:?}",
+                value.get()
+            )
         }
         Operation::Array { items } => {
             output.write_str("array ")?;
@@ -4149,6 +4808,90 @@ mod tests {
                 ],
             }],
         )
+    }
+
+    #[test]
+    fn native_mirror_rows_lower_and_replay_without_becoming_extern_rows() {
+        let row = "mirror:Lean.Name.mkStr1";
+        assert!(!valid_extern_row(row));
+        assert!(valid_mirror_row(row));
+        let program = Program::new(
+            f(0),
+            Vec::new(),
+            Vec::new(),
+            vec![IntrinsicDecl {
+                id: i(0),
+                row: row.to_owned(),
+                arguments: vec![ValueType::String],
+                argument_ownership: vec![flbc::ArgumentOwnership::Owned],
+                result: ValueType::Abi,
+                result_ownership: flbc::ResultOwnership::RawObject,
+                effect: EffectClass::Pure,
+            }],
+            vec![Function {
+                id: f(0),
+                parameters: Vec::new(),
+                parameter_ownership: Vec::new(),
+                result: ValueType::Abi,
+                result_ownership: flbc::CallableResultOwnership::Erased,
+                blocks: vec![Block {
+                    id: b(0),
+                    bindings: vec![
+                        Binding {
+                            id: v(0),
+                            ty: ValueType::String,
+                            operation: Operation::String("one.component".to_owned()),
+                        },
+                        Binding {
+                            id: v(1),
+                            ty: ValueType::Abi,
+                            operation: Operation::Intrinsic {
+                                intrinsic: i(0),
+                                args: vec![v(0)],
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Return { value: v(1) },
+                }],
+            }],
+        );
+        let validated = validate(program.clone(), ValidationLimits::default()).unwrap();
+        let lowered = lower_to_flbc(&validated).unwrap();
+        let bytes = flbc::encode_canonical(&lowered, flbc::CodecLimits::default()).unwrap();
+        let replay = flbc::decode_canonical(&bytes, flbc::CodecLimits::default()).unwrap();
+        assert_eq!(
+            flbc::encode_canonical(&replay, flbc::CodecLimits::default()).unwrap(),
+            bytes
+        );
+        assert!(matches!(
+            &replay.functions()[0].code[1],
+            flbc::Instruction::Intrinsic { row: actual, .. } if actual == row
+        ));
+        for invalid in [
+            "mirror:".to_owned(),
+            "mirror:Lean Name".to_owned(),
+            "mirror:Lean.\0Name".to_owned(),
+            "mirror:Lean.\u{2003}Name".to_owned(),
+            "native:Lean.Name.mkStr1".to_owned(),
+            format!("mirror:{}", "x".repeat(4_090)),
+        ] {
+            let mut bad_fir = program.clone();
+            bad_fir.intrinsics[0].row = invalid.clone();
+            assert!(matches!(
+                validate(bad_fir, ValidationLimits::default()),
+                Err(ValidationError::InvalidIntrinsicRow { .. })
+            ));
+            let mut bad_flbc = flbc::Program::new(replay.entry(), replay.functions().to_vec());
+            let flbc::Instruction::Intrinsic { row, .. } = &mut bad_flbc.functions[0].code[1]
+            else {
+                panic!("retained Mirror intrinsic");
+            };
+            *row = invalid;
+            assert!(matches!(
+                flbc::validate(bad_flbc),
+                Err(flbc::ValidationError::InvalidExternRow { .. })
+            ));
+        }
     }
 
     fn boxing_program() -> Program {
@@ -4440,7 +5183,7 @@ mod tests {
             .expect("the complete operation fixture is valid");
         let lowered = lower_to_flbc(&validated).expect("mandatory lowering succeeds");
         assert_eq!(lowered.functions().len(), 3);
-        assert_eq!(lowered.functions()[0].code.len(), 14);
+        assert_eq!(lowered.functions()[0].code.len(), 13);
         assert_eq!(lowered.functions()[1].code.len(), 3);
         assert_eq!(lowered.functions()[2].code.len(), 2);
         assert!(matches!(
@@ -4487,7 +5230,7 @@ mod tests {
         ));
         assert!(matches!(
             &lowered.functions()[0].code[12],
-            flbc::Instruction::Apply { args, .. } if args.len() == 1
+            flbc::Instruction::TailApply { args, .. } if args.len() == 1
         ));
 
         let check_system = validate(check_system_program(), ValidationLimits::default())
@@ -4604,6 +5347,69 @@ mod tests {
         assert!(matches!(
             lowered_panic.functions()[0].code[1],
             flbc::Instruction::Panic { message } if message == flbc::Register::new(0)
+        ));
+    }
+
+    #[test]
+    fn terminal_calls_rebase_branch_targets_and_preserve_result_contracts() {
+        let mut program = branch_program();
+        program.functions[0].blocks[1].bindings[0].operation = Operation::Call {
+            function: f(1),
+            args: vec![v(0)],
+        };
+        program.functions[0].blocks[2].bindings[0].operation = Operation::Call {
+            function: f(1),
+            args: vec![v(1)],
+        };
+        program.functions.push(Function {
+            id: f(1),
+            parameters: vec![ValueType::Nat],
+            parameter_ownership: vec![flbc::ArgumentOwnership::Borrowed],
+            result: ValueType::Nat,
+            result_ownership: flbc::CallableResultOwnership::Scalar,
+            blocks: vec![Block {
+                id: b(0),
+                bindings: Vec::new(),
+                terminator: Terminator::Return { value: v(0) },
+            }],
+        });
+        let validated = validate(program.clone(), ValidationLimits::default()).unwrap();
+        let lowered = lower_to_flbc(&validated).unwrap();
+        let code = &lowered.functions()[0].code;
+        assert_eq!(code.len(), 6);
+        assert!(matches!(
+            code[3],
+            flbc::Instruction::JumpIfZero { zero, nonzero, .. }
+                if zero == flbc::Pc::new(4) && nonzero == flbc::Pc::new(5)
+        ));
+        for instruction in &code[4..] {
+            assert!(matches!(
+                instruction,
+                flbc::Instruction::TailCall {
+                    function,
+                    argument_ownership,
+                    result_ownership: flbc::CallableResultOwnership::Scalar,
+                    ..
+                } if *function == flbc::FunctionId::new(1)
+                    && argument_ownership == &[flbc::ArgumentOwnership::Borrowed]
+            ));
+        }
+        lower_to_flbc_with_ownership(&validated, flbc::OwnershipLimits::default())
+            .expect("tail branches must satisfy independent ownership validation");
+
+        // Equal value types do not justify changing a callable's result
+        // ownership. Keep the ordinary call/return adaptation in this case.
+        program.functions[0].result_ownership = flbc::CallableResultOwnership::OwnedOrScalar;
+        let validated = validate(program, ValidationLimits::default()).unwrap();
+        let lowered = lower_to_flbc(&validated).unwrap();
+        assert_eq!(lowered.functions()[0].code.len(), 8);
+        assert!(matches!(
+            lowered.functions()[0].code[4],
+            flbc::Instruction::Call { .. }
+        ));
+        assert!(matches!(
+            lowered.functions()[0].code[5],
+            flbc::Instruction::Return { .. }
         ));
     }
 
@@ -4734,13 +5540,69 @@ mod tests {
     }
 
     #[test]
+    fn erased_callable_results_require_an_explicit_abi_type() {
+        let mut erased = boxing_program();
+        erased.functions[0].result = ValueType::Abi;
+        erased.functions[0].result_ownership = flbc::CallableResultOwnership::Erased;
+        erased.functions[0].blocks[0].bindings.pop();
+        erased.functions[0].blocks[0].terminator = Terminator::Return { value: v(1) };
+        let accepted = validate(erased, ValidationLimits::default())
+            .expect("an explicitly boxed return transfers its erased ABI value");
+        let lowered = lower_to_flbc(&accepted).expect("erased ownership survives lowering");
+        assert_eq!(
+            lowered.functions()[0].result_ownership,
+            flbc::CallableResultOwnership::Erased
+        );
+
+        for result in [
+            ValueType::Unit,
+            ValueType::Bool,
+            ValueType::Nat,
+            ValueType::String,
+            ValueType::Float,
+            ValueType::Float32,
+            ValueType::UInt32,
+            ValueType::UInt64,
+            ValueType::Constructor,
+            ValueType::Array,
+            ValueType::Ref,
+            ValueType::Thunk,
+            ValueType::Task,
+            ValueType::Closure(s(0)),
+        ] {
+            let mut concrete = all_operations_program();
+            concrete.functions[0].result = result;
+            concrete.functions[0].result_ownership = flbc::CallableResultOwnership::Erased;
+            assert_eq!(
+                validate(concrete, ValidationLimits::default()),
+                Err(ValidationError::FunctionResultOwnership {
+                    function: f(0),
+                    result,
+                    ownership: flbc::CallableResultOwnership::Erased,
+                }),
+                "a concrete result must retain its own return contract"
+            );
+        }
+        let mut concrete_closure = all_operations_program();
+        concrete_closure.closure_types[0].result_ownership = flbc::CallableResultOwnership::Erased;
+        assert_eq!(
+            validate(concrete_closure, ValidationLimits::default()),
+            Err(ValidationError::ClosureTypeResultOwnership {
+                closure_type: s(0),
+                result: ValueType::Nat,
+                ownership: flbc::CallableResultOwnership::Erased,
+            })
+        );
+    }
+
+    #[test]
     fn explicit_abi_boxing_is_canonical_and_lowers_without_conversion() {
         let validated = validate(boxing_program(), ValidationLimits::default())
             .expect("one explicit ABI round trip is valid");
         assert_eq!(
             validated.canonical_text(),
             concat!(
-                "fir/15 entry=f0\n",
+                "fir/23 entry=f0\n",
                 "function f0 params=[] ownership=[] result=nat result_ownership=scalar\n",
                 " block b0\n",
                 "  v0:nat = nat 41\n",
@@ -5145,22 +6007,23 @@ mod tests {
         ));
 
         let mut too_many_fields = all_operations_program();
-        too_many_fields.constructors[0].fields = vec![ValueType::Abi; abi::MAX_CTOR_FIELDS];
+        too_many_fields.constructors[0].fields = vec![ValueType::Abi; abi::MAX_CTOR_NUM_OBJS + 1];
         assert_eq!(
             validate(too_many_fields, ValidationLimits::default()),
             Err(ValidationError::TooManyConstructorFields {
                 constructor: c(0),
-                count: abi::MAX_CTOR_FIELDS,
+                count: abi::MAX_CTOR_NUM_OBJS + 1,
             })
         );
 
         let mut too_many_scalars = all_operations_program();
-        too_many_scalars.constructors[0].static_scalar_bytes = vec![0; abi::MAX_CTOR_SCALARS_SIZE];
+        too_many_scalars.constructors[0].static_scalar_bytes =
+            vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1];
         assert_eq!(
             validate(too_many_scalars, ValidationLimits::default()),
             Err(ValidationError::TooManyConstructorScalarBytes {
                 constructor: c(0),
-                count: abi::MAX_CTOR_SCALARS_SIZE,
+                count: abi::MAX_CTOR_SCALARS_SIZE + 1,
             })
         );
 
@@ -5272,6 +6135,403 @@ mod tests {
                 inferred: ValueType::String,
                 ..
             }) if value == v(8)
+        ));
+    }
+
+    fn object_projection_program(field: u16) -> Program {
+        Program::new(
+            f(0),
+            vec![ConstructorDecl {
+                id: c(0),
+                tag: 7,
+                fields: vec![ValueType::String],
+                static_scalar_bytes: Vec::new(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![Function {
+                id: f(0),
+                parameters: Vec::new(),
+                parameter_ownership: Vec::new(),
+                result: ValueType::Abi,
+                result_ownership: flbc::CallableResultOwnership::Erased,
+                blocks: vec![Block {
+                    id: b(0),
+                    bindings: vec![
+                        Binding {
+                            id: v(0),
+                            ty: ValueType::String,
+                            operation: Operation::String("field λ 🦀".to_string()),
+                        },
+                        Binding {
+                            id: v(1),
+                            ty: ValueType::Constructor,
+                            operation: Operation::Ctor {
+                                constructor: c(0),
+                                fields: vec![v(0)],
+                            },
+                        },
+                        Binding {
+                            id: v(2),
+                            ty: ValueType::Abi,
+                            operation: Operation::Box(v(1)),
+                        },
+                        Binding {
+                            id: v(3),
+                            ty: ValueType::Abi,
+                            operation: Operation::Alias(v(2)),
+                        },
+                        Binding {
+                            id: v(4),
+                            ty: ValueType::Abi,
+                            operation: Operation::ProjectObject { value: v(3), field },
+                        },
+                    ],
+                    terminator: Terminator::Return { value: v(4) },
+                }],
+            }],
+        )
+    }
+
+    #[test]
+    fn object_projection_lowers_and_survives_optimization_with_erased_types() {
+        let checked = validate(object_projection_program(0), ValidationLimits::default())
+            .expect("erased object projection validates");
+        assert!(
+            checked
+                .canonical_text()
+                .contains("project-object v3 field=0")
+        );
+        for source in [
+            checked.clone(),
+            optimize(&checked, ValidationLimits::default()).expect("rewrite projection operands"),
+        ] {
+            let lowered = lower_to_flbc(&source).expect("lower dynamic projection");
+            assert!(
+                lowered.functions()[0]
+                    .code
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        flbc::Instruction::CtorFieldDynamic { field: 0, .. }
+                    ))
+            );
+            let bytes = encode_canonical(&lowered, CodecLimits::default()).expect("encode");
+            assert_eq!(
+                flbc::decode_canonical(&bytes, CodecLimits::default()).expect("decode"),
+                lowered
+            );
+        }
+    }
+
+    #[test]
+    fn object_projection_checks_input_output_index_and_initialization() {
+        let mut wrong_input = object_projection_program(0);
+        wrong_input.functions[0].blocks[0].bindings[4].operation = Operation::ProjectObject {
+            value: v(0),
+            field: 0,
+        };
+        assert!(matches!(
+            validate(wrong_input, ValidationLimits::default()),
+            Err(ValidationError::ObjectProjectionOperandType {
+                actual: ValueType::String,
+                ..
+            })
+        ));
+        let mut wrong_output = object_projection_program(0);
+        wrong_output.functions[0].blocks[0].bindings[4].ty = ValueType::String;
+        assert!(matches!(
+            validate(wrong_output, ValidationLimits::default()),
+            Err(ValidationError::BindingType {
+                declared: ValueType::String,
+                inferred: ValueType::Abi,
+                ..
+            })
+        ));
+        let max_field = u16::try_from(abi::MAX_CTOR_NUM_OBJS - 1).expect("ABI index fits u16");
+        validate(
+            object_projection_program(max_field),
+            ValidationLimits::default(),
+        )
+        .expect("last possible object index remains representable");
+        assert!(matches!(
+            validate(object_projection_program(max_field + 1), ValidationLimits::default()),
+            Err(ValidationError::ObjectProjectionFieldOutOfRange { field, .. })
+                if field == max_field + 1
+        ));
+        let mut uninitialized = object_projection_program(0);
+        uninitialized.functions[0].blocks[0].bindings[4].operation = Operation::ProjectObject {
+            value: v(4),
+            field: 0,
+        };
+        assert!(matches!(
+            validate(uninitialized, ValidationLimits::default()),
+            Err(ValidationError::ReadBeforeDefinition { value, .. }) if value == v(4)
+        ));
+    }
+
+    fn packed_scalar_program(kind: flbc::ScalarKind) -> Program {
+        let offset = u16::try_from(std::mem::size_of::<usize>() + 1).unwrap();
+        Program::new(
+            f(0),
+            vec![ConstructorDecl {
+                id: c(0),
+                tag: 7,
+                fields: vec![ValueType::String],
+                static_scalar_bytes: vec![0xa5; 16],
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![Function {
+                id: f(0),
+                parameters: Vec::new(),
+                parameter_ownership: Vec::new(),
+                result: ValueType::Abi,
+                result_ownership: flbc::CallableResultOwnership::Erased,
+                blocks: vec![Block {
+                    id: b(0),
+                    bindings: vec![
+                        Binding {
+                            id: v(0),
+                            ty: ValueType::String,
+                            operation: Operation::String("retained object field".to_owned()),
+                        },
+                        Binding {
+                            id: v(1),
+                            ty: ValueType::Nat,
+                            operation: Operation::Nat(42),
+                        },
+                        Binding {
+                            id: v(2),
+                            ty: ValueType::Abi,
+                            operation: Operation::Box(v(1)),
+                        },
+                        Binding {
+                            id: v(3),
+                            ty: ValueType::Abi,
+                            operation: Operation::Alias(v(2)),
+                        },
+                        Binding {
+                            id: v(4),
+                            ty: ValueType::Constructor,
+                            operation: Operation::CtorPacked {
+                                constructor: c(0),
+                                fields: vec![v(0)],
+                                scalars: vec![flbc::PackedScalar {
+                                    offset,
+                                    kind,
+                                    value: v(3),
+                                }],
+                            },
+                        },
+                        Binding {
+                            id: v(5),
+                            ty: ValueType::Abi,
+                            operation: Operation::Box(v(4)),
+                        },
+                        Binding {
+                            id: v(6),
+                            ty: ValueType::Abi,
+                            operation: Operation::Alias(v(5)),
+                        },
+                        Binding {
+                            id: v(7),
+                            ty: ValueType::Abi,
+                            operation: Operation::ProjectScalar {
+                                value: v(6),
+                                offset,
+                                kind,
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Return { value: v(7) },
+                }],
+            }],
+        )
+    }
+
+    #[test]
+    fn packed_integer_operations_lower_and_keep_aliases_in_optimizer_scope() {
+        for kind in [
+            flbc::ScalarKind::UInt8,
+            flbc::ScalarKind::UInt16,
+            flbc::ScalarKind::UInt32,
+            flbc::ScalarKind::UInt64,
+            flbc::ScalarKind::USize,
+        ] {
+            let checked = validate(packed_scalar_program(kind), ValidationLimits::default())
+                .expect("mixed object and unaligned scalar layout validates");
+            assert!(checked.canonical_text().contains("ctor-packed c0"));
+            assert!(checked.canonical_text().contains("project-scalar v6"));
+            for source in [
+                checked.clone(),
+                optimize(&checked, ValidationLimits::default()).expect("packed alias rewriting"),
+            ] {
+                let lowered =
+                    lower_to_flbc_with_ownership(&source, flbc::OwnershipLimits::default())
+                        .expect("packed inputs are read before ownership retirement");
+                assert!(lowered.program().functions()[0].code.iter().any(|instruction| {
+                    matches!(instruction, flbc::Instruction::CtorPacked { scalars, scalar_bytes, .. }
+                        if scalars.len() == 1 && scalars[0].kind == kind && scalar_bytes == &[0xa5; 16])
+                }));
+                assert!(lowered.program().functions()[0].code.iter().any(|instruction| {
+                    matches!(instruction, flbc::Instruction::CtorScalar { kind: actual, .. } if *actual == kind)
+                }));
+                let bytes = encode_canonical(lowered.program(), CodecLimits::default()).unwrap();
+                assert_eq!(
+                    flbc::decode_canonical(&bytes, CodecLimits::default()).unwrap(),
+                    *lowered.program()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_integer_validation_refuses_bad_layout_types_and_uninitialized_values() {
+        let kind = flbc::ScalarKind::UInt64;
+        for offset in [0, std::mem::size_of::<usize>() as u16 + 15] {
+            let mut source = packed_scalar_program(kind);
+            let Operation::CtorPacked { scalars, .. } =
+                &mut source.functions[0].blocks[0].bindings[4].operation
+            else {
+                panic!("packed construction");
+            };
+            scalars[0].offset = offset;
+            assert!(matches!(
+                validate(source, ValidationLimits::default()),
+                Err(ValidationError::PackedScalarLayout { scalar: 0, .. })
+            ));
+        }
+        let mut overlapping = packed_scalar_program(kind);
+        let Operation::CtorPacked { scalars, .. } =
+            &mut overlapping.functions[0].blocks[0].bindings[4].operation
+        else {
+            panic!("packed construction");
+        };
+        scalars.push(scalars[0]);
+        assert!(matches!(
+            validate(overlapping, ValidationLimits::default()),
+            Err(ValidationError::PackedScalarLayout { scalar: 1, .. })
+        ));
+
+        let mut wrong_scalar = packed_scalar_program(kind);
+        let Operation::CtorPacked { scalars, .. } =
+            &mut wrong_scalar.functions[0].blocks[0].bindings[4].operation
+        else {
+            panic!("packed construction");
+        };
+        scalars[0].value = v(1);
+        assert!(matches!(
+            validate(wrong_scalar, ValidationLimits::default()),
+            Err(ValidationError::PackedScalarOperandType {
+                actual: ValueType::Nat,
+                ..
+            })
+        ));
+
+        let mut unread = packed_scalar_program(kind);
+        let Operation::CtorPacked { scalars, .. } =
+            &mut unread.functions[0].blocks[0].bindings[4].operation
+        else {
+            panic!("packed construction");
+        };
+        scalars[0].value = v(5);
+        assert!(matches!(validate(unread, ValidationLimits::default()),
+            Err(ValidationError::ReadBeforeDefinition { value, .. }) if value == v(5)));
+
+        let mut wrong_receiver = packed_scalar_program(kind);
+        let Operation::ProjectScalar { value, .. } =
+            &mut wrong_receiver.functions[0].blocks[0].bindings[7].operation
+        else {
+            panic!("scalar projection");
+        };
+        *value = v(4);
+        assert!(matches!(
+            validate(wrong_receiver, ValidationLimits::default()),
+            Err(ValidationError::ScalarProjectionOperandType {
+                actual: ValueType::Constructor,
+                ..
+            })
+        ));
+
+        let mut wrong_offset = packed_scalar_program(kind);
+        let Operation::ProjectScalar { offset, .. } =
+            &mut wrong_offset.functions[0].blocks[0].bindings[7].operation
+        else {
+            panic!("scalar projection");
+        };
+        *offset = u16::MAX;
+        assert!(matches!(
+            validate(wrong_offset, ValidationLimits::default()),
+            Err(ValidationError::ScalarProjectionOffsetOutOfRange {
+                offset: u16::MAX,
+                ..
+            })
+        ));
+
+        let mut wrong_result = packed_scalar_program(kind);
+        wrong_result.functions[0].blocks[0].bindings[7].ty = ValueType::UInt64;
+        assert!(matches!(
+            validate(wrong_result, ValidationLimits::default()),
+            Err(ValidationError::BindingType {
+                inferred: ValueType::Abi,
+                declared: ValueType::UInt64,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn packed_scalar_operands_are_metered_and_checked_work_is_not_eliminated() {
+        let mut source = packed_scalar_program(flbc::ScalarKind::UInt32);
+        source.functions[0].blocks[0].bindings.push(Binding {
+            id: v(8),
+            ty: ValueType::Abi,
+            operation: Operation::Box(v(0)),
+        });
+        source.functions[0].blocks[0].bindings.push(Binding {
+            id: v(9),
+            ty: ValueType::Constructor,
+            operation: Operation::CtorPacked {
+                constructor: c(0),
+                fields: vec![v(0)],
+                scalars: vec![flbc::PackedScalar {
+                    offset: std::mem::size_of::<usize>() as u16,
+                    kind: flbc::ScalarKind::UInt32,
+                    value: v(8),
+                }],
+            },
+        });
+        let checked = validate(source.clone(), ValidationLimits::default()).unwrap();
+        let optimized = optimize(&checked, ValidationLimits::default()).unwrap();
+        assert_eq!(
+            optimized.functions()[0].blocks[0]
+                .bindings
+                .iter()
+                .filter(|binding| matches!(binding.operation, Operation::CtorPacked { .. }))
+                .count(),
+            2,
+            "the unused String-to-integer carrier check can refuse and must still run"
+        );
+        let operands = 1
+            + source.functions[0].blocks[0]
+                .bindings
+                .iter()
+                .map(|binding| binding.operation.operand_count())
+                .sum::<usize>()
+            + 1;
+        assert!(matches!(
+            validate(
+                source,
+                ValidationLimits {
+                    max_operands: operands - 1,
+                    ..ValidationLimits::default()
+                }
+            ),
+            Err(ValidationError::ResourceLimit {
+                resource: ValidationResource::Operands,
+                ..
+            })
         ));
     }
 
@@ -5663,7 +6923,7 @@ mod tests {
         let lowered = lower_to_flbc(&owned_apply).expect("owned Apply lowers to FLBC");
         assert!(matches!(
             &lowered.functions()[0].code[12],
-            flbc::Instruction::Apply {
+            flbc::Instruction::TailApply {
                 closure,
                 args,
                 argument_ownership,

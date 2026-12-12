@@ -219,6 +219,12 @@ CLOSURE_CITATION_PREFIX = "bead-comment"
 UTC_INSTANT_PATTERN = re.compile(
     r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\Z"
 )
+RFC3339_INSTANT_PATTERN = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})\Z"
+)
+TRACKER_TRANSITION_SCHEMA = "fln.tracker-transition/1"
+_UNIX_EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 
 # --- Sealed compiler environment (bead fln-evidence-runner-bootstrap-btk) ----
 # Ambient channels that can alter what the pinned compiler does (cap-lints
@@ -875,6 +881,19 @@ CARTRIDGE_MAX_SEMANTIC_BYTES = 65_536
 CARTRIDGE_MAX_TELEMETRY_BYTES = 8_192
 CARTRIDGE_MAX_EXTRACTED_FILES = 16
 CARTRIDGE_MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+# The consumer suites (`cargo test -p fln-bignum -p fln-unsafe-abi -p fln-rt`, run
+# without -q so cargo names each target) are held target by target to the same
+# targets' `--list` (`judge_cargo_test_full_run`). Pinned exact counts (the literal
+# `88 passed` from 10c5b930) went stale when fln-unsafe-abi's suite grew past 88, and
+# from then on no run could validate. These are FLOORS for the three targets the old
+# literals named; lower one only when its tests are deliberately removed
+# (franken_lean-npl).
+BIGNUM_SUITE_PASS_FLOORS = {
+    "unittests src/lib.rs [fln_bignum]": 18,
+    "tests/properties.rs [properties]": 14,
+    "unittests src/lib.rs [fln_unsafe_abi]": 98,
+}
+BIGNUM_SUITE_MIN_TARGETS = 10
 BIGNUM_SEMANTIC_SCHEMA = "fln.e2e.bignum-semantic/1"
 BIGNUM_TELEMETRY_SCHEMA = "fln.e2e.bignum-telemetry/1"
 BIGNUM_VALIDATION_SCHEMA = "fln.e2e.bignum-validation/1"
@@ -1420,6 +1439,200 @@ ENVIRONMENT_RESOURCE_COLLISION_FIELDS = {
     "final_state",
 }
 
+# ---- libtest full-target accounting (franken_lean-ap6, franken_lean-npl) ---------
+# A lane proves its whole test target ran by joining the run's libtest summary to the
+# same binary's `--list`: every listed test either passed or was ignored, none failed,
+# none was filtered out, and the pass count meets a recorded floor. The expected
+# count is therefore derived from the binary, never hand-kept, so adding a test
+# cannot strand the lane, while a filtered run, a failing test, or a lost test cannot
+# validate.
+LIBTEST_SUMMARY_RE = re.compile(
+    r"^test result: (?P<state>ok|FAILED)\. (?P<passed>\d+) passed; "
+    r"(?P<failed>\d+) failed; (?P<ignored>\d+) ignored; (?P<measured>\d+) measured; "
+    r"(?P<filtered>\d+) filtered out; finished in [0-9]+(?:\.[0-9]+)?s$"
+)
+LIBTEST_RUNNING_RE = re.compile(r"^running (?P<count>\d+) tests?$")
+LIBTEST_LISTING_TRAILER_RE = re.compile(
+    r"^(?P<tests>\d+) tests?, (?P<benchmarks>\d+) benchmarks?$"
+)
+# cargo's per-target headers: `Running <source> (<binary path>)` and
+# `Doc-tests <crate>`. The binary's trailing `-<16 hex>` metadata hash varies with
+# the build, so a target is keyed by its source and binary stem.
+CARGO_TEST_RUNNING_RE = re.compile(
+    r"^\s*Running (?P<source>.+?) \((?P<binary>[^()]+)\)\s*$"
+)
+CARGO_TEST_DOC_RE = re.compile(r"^\s*Doc-tests (?P<crate>\S+)\s*$")
+
+
+def libtest_listed_count(lines: list[str], *, label: str) -> int:
+    """The number of tests a libtest `--list` listing names. Quiet listings
+    (`cargo test -q`) carry only `<name>: test` lines; a default listing ends with
+    `N tests, M benchmarks`, which must agree. A benchmark is refused, because it
+    would be counted under `measured`, not `passed`."""
+    tests = sum(1 for line in lines if line.endswith(": test"))
+    benchmarks = sum(1 for line in lines if line.endswith(": benchmark"))
+    trailers = [
+        match
+        for line in lines
+        if (match := LIBTEST_LISTING_TRAILER_RE.fullmatch(line.strip())) is not None
+    ]
+    if len(trailers) > 1:
+        raise EvidenceError(f"{label}: listing has {len(trailers)} count trailers")
+    if trailers and (
+        int(trailers[0]["tests"]) != tests
+        or int(trailers[0]["benchmarks"]) != benchmarks
+    ):
+        raise EvidenceError(
+            f"{label}: listing trailer {trailers[0].group(0)!r} disagrees with the "
+            f"{tests} test and {benchmarks} benchmark lines it follows"
+        )
+    if benchmarks:
+        raise EvidenceError(f"{label}: listing names {benchmarks} benchmark(s)")
+    return tests
+
+
+def judge_libtest_full_target(
+    summary: str,
+    listed: int,
+    *,
+    label: str,
+    floor: int | None,
+    ignored_listed: int,
+    running: int | None = None,
+) -> dict[str, int]:
+    """Hold one test target's libtest summary to the same binary's listings.
+
+    `listed` is what `--list` names and `ignored_listed` what `--list --ignored`
+    names. Refuses a malformed summary, any failed test, any filtered-out test, any
+    measured benchmark, passed + ignored != listed (part of the target never ran),
+    ignored != ignored_listed (ignored tests were run, or others skipped), a
+    `running N tests` count other than the listing's, and passed below `floor`.
+    """
+    match = LIBTEST_SUMMARY_RE.fullmatch(summary.strip())
+    if match is None:
+        raise EvidenceError(f"{label}: malformed libtest summary {summary.strip()!r}")
+    counts = {
+        key: int(match[key])
+        for key in ("passed", "failed", "ignored", "measured", "filtered")
+    }
+    if match["state"] != "ok" or counts["failed"]:
+        raise EvidenceError(f"{label}: {counts['failed']} test(s) failed")
+    if counts["filtered"]:
+        raise EvidenceError(
+            f"{label}: {counts['filtered']} test(s) filtered out; the whole target "
+            "did not run"
+        )
+    if counts["measured"]:
+        raise EvidenceError(f"{label}: {counts['measured']} benchmark(s) measured")
+    if counts["passed"] + counts["ignored"] != listed:
+        raise EvidenceError(
+            f"{label}: {counts['passed']} passed + {counts['ignored']} ignored != "
+            f"{listed} listed by the binary's --list; the whole target did not run"
+        )
+    if counts["ignored"] != ignored_listed:
+        raise EvidenceError(
+            f"{label}: {counts['ignored']} ignored, but the binary's --list --ignored "
+            f"names {ignored_listed}"
+        )
+    if running is not None and running != listed:
+        raise EvidenceError(
+            f"{label}: the run reports running {running} tests, the binary lists {listed}"
+        )
+    if floor is not None and counts["passed"] < floor:
+        raise EvidenceError(
+            f"{label}: {counts['passed']} passed, below the recorded floor of {floor}"
+        )
+    counts["listed"] = listed
+    counts["ignored_listed"] = ignored_listed
+    return counts
+
+
+def cargo_test_targets(text: str, *, label: str) -> list[tuple[str, list[str]]]:
+    """Split non-quiet `cargo test` output (a run or a `--list`) into its targets,
+    in order, each keyed `<source> [<binary stem>]` or `doc-tests <crate>`. Lines
+    before the first header (compilation) belong to no target."""
+    targets: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        running = CARGO_TEST_RUNNING_RE.fullmatch(line)
+        doc = CARGO_TEST_DOC_RE.fullmatch(line)
+        if running is not None:
+            stem = re.sub(
+                r"-[0-9a-f]{16}$", "", running["binary"].replace("\\", "/").split("/")[-1]
+            )
+            targets.append((f"{running['source']} [{stem}]", []))
+        elif doc is not None:
+            targets.append((f"doc-tests {doc['crate']}", []))
+        elif targets:
+            targets[-1][1].append(line)
+    if not targets:
+        raise EvidenceError(f"{label}: no cargo test target headers")
+    keys = [key for key, _ in targets]
+    if len(set(keys)) != len(keys):
+        raise EvidenceError(f"{label}: a cargo test target appears twice")
+    return targets
+
+
+def judge_cargo_test_full_run(
+    run_text: str,
+    listing_text: str,
+    ignored_listing_text: str,
+    *,
+    label: str,
+    floors: dict[str, int],
+    minimum_targets: int,
+) -> list[dict[str, Any]]:
+    """Hold every target of a non-quiet multi-target `cargo test` run to the same
+    targets' `--list` and `--list --ignored`: identical targets in identical order,
+    and each one judged by `judge_libtest_full_target`. `floors` names the targets
+    whose pass counts are recorded; each must be present."""
+    run_targets = cargo_test_targets(run_text, label=f"{label} run")
+    listed_targets = cargo_test_targets(listing_text, label=f"{label} listing")
+    ignored_targets = cargo_test_targets(
+        ignored_listing_text, label=f"{label} ignored listing"
+    )
+    run_keys = [key for key, _ in run_targets]
+    listed_keys = [key for key, _ in listed_targets]
+    if run_keys != listed_keys or [key for key, _ in ignored_targets] != listed_keys:
+        raise EvidenceError(
+            f"{label}: the run's targets {run_keys} are not the listing's {listed_keys}"
+        )
+    if len(run_keys) < minimum_targets:
+        raise EvidenceError(
+            f"{label}: {len(run_keys)} test targets ran, fewer than {minimum_targets}"
+        )
+    missing = sorted(set(floors) - set(run_keys))
+    if missing:
+        raise EvidenceError(f"{label}: floored target(s) did not run: {missing}")
+    report: list[dict[str, Any]] = []
+    for (key, run_lines), (_, listing_lines), (_, ignored_lines) in zip(
+        run_targets, listed_targets, ignored_targets
+    ):
+        summaries = [line for line in run_lines if line.startswith("test result:")]
+        if len(summaries) != 1:
+            raise EvidenceError(
+                f"{label}: target {key} has {len(summaries)} libtest summaries"
+            )
+        runs = [
+            int(match["count"])
+            for line in run_lines
+            if (match := LIBTEST_RUNNING_RE.fullmatch(line.strip())) is not None
+        ]
+        if len(runs) != 1:
+            raise EvidenceError(f"{label}: target {key} has {len(runs)} `running` lines")
+        counts = judge_libtest_full_target(
+            summaries[0],
+            libtest_listed_count(listing_lines, label=f"{label} {key}"),
+            label=f"{label} {key}",
+            floor=floors.get(key),
+            ignored_listed=libtest_listed_count(
+                ignored_lines, label=f"{label} {key} ignored"
+            ),
+            running=runs[0],
+        )
+        report.append({"target": key, **counts})
+    return report
+
+
 KERNEL_ADMISSION_SCHEMA = "fln.e2e.kernel-admission"
 KERNEL_ADMISSION_FAULT_SCHEMA = "fln.e2e.kernel-admission-fault"
 KERNEL_ADMISSION_VERSION = 2
@@ -1428,10 +1641,18 @@ KERNEL_ADMISSION_TESTS = (
     "prelude_replays_through_the_kernel",
     "admission_fault_matrix_is_typed_and_atomic",
 )
-KERNEL_ADMISSION_TARGET_PASSED = 14
-KERNEL_ADMISSION_TARGET_IGNORED = 3
-KERNEL_ADMISSION_BUDGET_STEPS = 10_000_000
-KERNEL_ADMISSION_BUDGET_DEPTH = 4_096
+# The kernel_replay target's expected test count is not pinned here: it is derived
+# at run time from the same binary's `--list` (see `judge_libtest_full_target`), and
+# the whole target must have run. Pinned counts (14 passed / 3 ignored, from
+# b51f7700) went stale as the target grew, and from then on no run could validate.
+# What stays recorded is a FLOOR, so a silent loss of tests still fails. Lower it
+# only when tests are deliberately removed (franken_lean-ap6).
+KERNEL_ADMISSION_TARGET_PASS_FLOOR = 99
+KERNEL_ADMISSION_BUDGET_STEPS = 500_000_000  # Budget::DEFAULT_STEPS (uvm6)
+# The replay checks under `fln_kernel::verdict::Budget::DEFAULT`, whose depth is
+# `Budget::DEFAULT_DEPTH`: 4,160 since 62a5ff9a (2026-08-19), which raised it from
+# 4,096. Every matrix row of contract-drift run 37353599135 carries 4160.
+KERNEL_ADMISSION_BUDGET_DEPTH = 4_160
 # The pinned Init.Prelude verdict census (beads franken_lean-irm +
 # franken_lean-ap6). Moves only with a deliberate, bead-tracked change.
 KERNEL_ADMISSION_CENSUS = {
@@ -4430,7 +4651,9 @@ def resolve_sealed_toolchain(lock_rows: Mapping[str, Any]) -> dict[str, Any]:
     rustup_home = Path(os.environ.get("RUSTUP_HOME", "") or Path.home() / ".rustup")
     toolchain_root = rustup_home / "toolchains" / f"{lock_rows['rust-nightly']}-{triple}"
     rustc_path = toolchain_root / "bin" / "rustc"
-    cargo_path = toolchain_root / "bin" / "cargo"
+    cargo_path = toolchain_root / "bin" / "cargo-rch-real"
+    if not cargo_path.is_file():
+        cargo_path = toolchain_root / "bin" / "cargo"
     if not rustc_path.is_file() or not cargo_path.is_file():
         raise SealedCompilerRejection(
             "sealed_compiler_toolchain_unresolved",
@@ -4879,6 +5102,7 @@ def bead_tracker_projection(path: Path) -> dict[str, dict[str, Any]]:
     """
     records, _digest = load_ndjson_snapshot(path)
     beads: dict[str, dict[str, Any]] = {}
+    seen_comment_ids: dict[int, tuple[str, int]] = {}
     for number, record in enumerate(records, 1):
         bead_id = record.get("id")
         status = record.get("status")
@@ -4913,11 +5137,19 @@ def bead_tracker_projection(path: Path) -> dict[str, dict[str, Any]]:
                     f"{path}:{number}: bead {bead_id!r} has a comment without an "
                     f"integer id"
                 )
-            if comment_id in comments:
+            if comment_id in seen_comment_ids:
+                first_bead, first_line = seen_comment_ids[comment_id]
+                if first_bead == bead_id:
+                    raise EvidenceError(
+                        f"{path}:{number}: bead {bead_id!r} has duplicate comment id "
+                        f"{comment_id}"
+                    )
                 raise EvidenceError(
                     f"{path}:{number}: bead {bead_id!r} has duplicate comment id "
-                    f"{comment_id}"
+                    f"{comment_id} (already used by bead {first_bead!r} at line "
+                    f"{first_line})"
                 )
+            seen_comment_ids[comment_id] = (bead_id, number)
             comments[comment_id] = comment.get("created_at")
         beads[bead_id] = {
             "status": status,
@@ -4925,6 +5157,286 @@ def bead_tracker_projection(path: Path) -> dict[str, dict[str, Any]]:
             "comments": comments,
         }
     return beads
+
+
+class TrackerParentUnavailable(EvidenceError):
+    """Typed non-answer when a commit parent object is absent (e.g. shallow clone)."""
+
+
+def utc_instant_nanos(label: str, value: Any) -> int:
+    """Parse an RFC3339 instant into UTC epoch nanoseconds for exact ordering.
+
+    Unlike raw string comparison (where `'Z' > '.'` misorders whole-second and
+    fractional instants within the same second), epoch nanoseconds compare
+    chronologically across both whole-second and nanosecond timestamps and
+    timezone offsets.
+    """
+    if not isinstance(value, str):
+        raise EvidenceError(f"{label} is missing")
+    match = RFC3339_INSTANT_PATTERN.match(value)
+    if match is None:
+        raise EvidenceError(f"{label} is not an RFC3339 instant: {value!r}")
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    frac = match.group(7) or ""
+    tz_raw = match.group(8)
+    if tz_raw == "Z":
+        tz = dt.timezone.utc
+    else:
+        sign = 1 if tz_raw[0] == "+" else -1
+        tz_hours = int(tz_raw[1:3])
+        tz_minutes = int(tz_raw[4:6])
+        tz = dt.timezone(dt.timedelta(minutes=sign * (tz_hours * 60 + tz_minutes)))
+    try:
+        parsed = dt.datetime(year, month, day, hour, minute, second, tzinfo=tz)
+    except ValueError as error:
+        raise EvidenceError(f"{label} is not a valid calendar instant: {value!r}") from error
+    epoch_seconds = int((parsed - _UNIX_EPOCH_UTC).total_seconds())
+    nanos = int(frac.ljust(9, "0"))
+    return epoch_seconds * 1_000_000_000 + nanos
+
+
+def _parse_tracker_snapshot_bytes(
+    raw: bytes, label: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Decode a tracker JSONL blob into per-id records and raw lines."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise EvidenceError(f"{label}: invalid UTF-8 in tracker snapshot") from error
+    records: dict[str, dict[str, Any]] = {}
+    raw_lines: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise EvidenceError(f"{label}:{number}: invalid JSON: {error}") from error
+        if not isinstance(record, dict):
+            raise EvidenceError(f"{label}:{number}: tracker line is not a JSON object")
+        bead_id = record.get("id")
+        if isinstance(bead_id, str) and bead_id:
+            records[bead_id] = record
+            raw_lines[bead_id] = line
+    return records, raw_lines
+
+
+def _extract_comment_ids(record: Mapping[str, Any]) -> set[int]:
+    raw_comments = record.get("comments")
+    if not isinstance(raw_comments, list):
+        return set()
+    ids: set[int] = set()
+    for comment in raw_comments:
+        if isinstance(comment, dict):
+            cid = comment.get("id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                ids.add(cid)
+    return ids
+
+
+def validate_tracker_transition(
+    beads_path: Path,
+    parent_paths: Sequence[tuple[str, Path]] = (),
+    *,
+    parent_blobs: Sequence[tuple[str, bytes]] = (),
+) -> dict[str, Any]:
+    """Enforce global comment-id uniqueness and refuse silent stale-lineage reopens.
+
+    Guards against the two corruption modes measured in commit a6520040
+    (bead fln-beads-stale-merge-guard-xzxt):
+    1. Duplicate comment ids anywhere in the tracker (intra-bead or cross-bead),
+       enforced through `bead_tracker_projection` so every validator shares one
+       authority.
+    2. A `closed` -> `open` | `in_progress` transition against any parent
+       snapshot (including `MERGE_HEAD` during a merge) whose `updated_at` did
+       not strictly advance past the parent's `updated_at` and `closed_at`, or
+       which dropped prior comments or added no comment explaining the reopen.
+    """
+    projected = bead_tracker_projection(beads_path)
+    total_comments = sum(len(entry["comments"]) for entry in projected.values())
+    current_records, current_raw = _parse_tracker_snapshot_bytes(
+        beads_path.read_bytes(), str(beads_path)
+    )
+
+    loaded_parents: list[tuple[str, dict[str, dict[str, Any]], dict[str, str]]] = []
+    for label, ppath in parent_paths:
+        prec, praw = _parse_tracker_snapshot_bytes(ppath.read_bytes(), f"{label} ({ppath})")
+        loaded_parents.append((label, prec, praw))
+    for label, pbytes in parent_blobs:
+        prec, praw = _parse_tracker_snapshot_bytes(pbytes, label)
+        loaded_parents.append((label, prec, praw))
+
+    violations: list[str] = []
+    admitted_reopens: list[dict[str, Any]] = []
+    for parent_label, parent_records, _parent_raw in loaded_parents:
+        for bead_id in sorted(parent_records):
+            parent_rec = parent_records[bead_id]
+            if parent_rec.get("status") != "closed":
+                continue
+            cur_rec = current_records.get(bead_id)
+            if cur_rec is None:
+                continue
+            cur_status = cur_rec.get("status")
+            if cur_status not in {"open", "in_progress"}:
+                continue
+
+            bead_reasons: list[str] = []
+            cur_upd_raw = cur_rec.get("updated_at")
+            cur_upd_ns: int | None = None
+            try:
+                cur_upd_ns = utc_instant_nanos(
+                    f"bead {bead_id!r} updated_at", cur_upd_raw
+                )
+            except EvidenceError as error:
+                bead_reasons.append(str(error))
+
+            par_upd_raw = parent_rec.get("updated_at")
+            if cur_upd_ns is not None and isinstance(par_upd_raw, str):
+                try:
+                    par_upd_ns = utc_instant_nanos(
+                        f"{parent_label} bead {bead_id!r} updated_at", par_upd_raw
+                    )
+                except EvidenceError:
+                    par_upd_ns = None
+                if par_upd_ns is not None and cur_upd_ns <= par_upd_ns:
+                    bead_reasons.append(
+                        f"updated_at did not advance ({par_upd_raw!r} -> {cur_upd_raw!r})"
+                    )
+
+            par_closed_raw = parent_rec.get("closed_at")
+            if cur_upd_ns is not None and isinstance(par_closed_raw, str):
+                try:
+                    par_closed_ns = utc_instant_nanos(
+                        f"{parent_label} bead {bead_id!r} closed_at", par_closed_raw
+                    )
+                except EvidenceError:
+                    par_closed_ns = None
+                if par_closed_ns is not None and cur_upd_ns <= par_closed_ns:
+                    bead_reasons.append(
+                        f"updated_at is not after parent closed_at "
+                        f"({par_closed_raw!r} -> {cur_upd_raw!r})"
+                    )
+
+            par_cids = _extract_comment_ids(parent_rec)
+            cur_cids = _extract_comment_ids(cur_rec)
+            dropped = sorted(par_cids - cur_cids)
+            added = sorted(cur_cids - par_cids)
+            if dropped:
+                bead_reasons.append(
+                    f"dropped prior comment id(s) {dropped}"
+                )
+            if not added:
+                bead_reasons.append(
+                    "added no comment explaining the reopen"
+                )
+
+            if bead_reasons:
+                violations.append(
+                    f"bead {bead_id!r} silently reopened closed -> {cur_status} "
+                    f"relative to {parent_label}: {'; '.join(bead_reasons)}"
+                )
+            else:
+                admitted_reopens.append(
+                    {
+                        "added_comment_ids": added,
+                        "bead": bead_id,
+                        "parent": parent_label,
+                        "status": cur_status,
+                        "updated_at": cur_upd_raw,
+                    }
+                )
+
+    if violations:
+        raise EvidenceError(
+            "tracker transition refused (fln-beads-stale-merge-guard-xzxt): "
+            + " | ".join(violations)
+        )
+
+    byte_changed_records = 0
+    semantically_changed_records = 0
+    if loaded_parents:
+        _first_label, first_records, first_raw = loaded_parents[0]
+        all_ids = set(current_records) | set(first_records)
+        for bead_id in all_ids:
+            if current_raw.get(bead_id) != first_raw.get(bead_id):
+                byte_changed_records += 1
+            if current_records.get(bead_id) != first_records.get(bead_id):
+                semantically_changed_records += 1
+
+    return {
+        "schema": TRACKER_TRANSITION_SCHEMA,
+        "valid": True,
+        "beads": len(current_records),
+        "comments": total_comments,
+        "parents_checked": [label for label, _prec, _praw in loaded_parents],
+        "admitted_reopens": admitted_reopens,
+        "byte_changed_records": byte_changed_records,
+        "semantically_changed_records": semantically_changed_records,
+        "reserialization_noise_records": max(
+            0, byte_changed_records - semantically_changed_records
+        ),
+    }
+
+
+def validate_tracker_transition_git_parents(
+    beads_path: Path,
+    repo_root: Path,
+    commit: str,
+    *,
+    tracker_relpath: str = ".beads/issues.jsonl",
+) -> dict[str, Any]:
+    """Validate `beads_path` against every git parent of `commit`."""
+    rev_list = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-list", "--parents", "-n", "1", commit],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if rev_list.returncode != 0:
+        raise TrackerParentUnavailable(
+            f"cannot resolve git parents for {commit!r}: "
+            f"{rev_list.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    parts = rev_list.stdout.decode("ascii", "replace").strip().split()
+    parent_shas = parts[1:] if len(parts) > 1 else []
+    parent_blobs: list[tuple[str, bytes]] = []
+    for idx, sha in enumerate(parent_shas, 1):
+        commit_check = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{sha}^{{commit}}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if commit_check.returncode != 0:
+            raise TrackerParentUnavailable(
+                f"parent commit {sha} of {commit} is unavailable in {repo_root} "
+                f"(shallow checkout? use fetch-depth >= 2)"
+            )
+        blob_check = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", f"{sha}:{tracker_relpath}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if blob_check.returncode != 0:
+            continue
+        blob_read = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "blob", f"{sha}:{tracker_relpath}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if blob_read.returncode != 0:
+            raise TrackerParentUnavailable(
+                f"cannot read {sha}:{tracker_relpath}: "
+                f"{blob_read.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        parent_blobs.append((f"parent#{idx}({sha[:12]})", blob_read.stdout))
+    return validate_tracker_transition(beads_path, parent_blobs=parent_blobs)
 
 
 def utc_second_prefix(label: str, value: Any) -> str:
@@ -11339,13 +11851,36 @@ def validate_bignum_no_mock_evidence(
         suite_path,
         max_bytes=MAX_LOG_BYTES,
     )
-    if (
-        suite_data.count(b"test result: ok.") < 10
-        or b"18 passed; 0 failed" not in suite_data
-        or b"14 passed; 0 failed" not in suite_data
-        or b"88 passed; 0 failed" not in suite_data
-        or b"test result: FAILED." in suite_data
-    ):
+    listing_path = require_within(
+        inner_root / "suite.list",
+        artifact_root,
+        label="bignum consumer suite listing",
+    )
+    listing_data, _listing_bytes, _listing_digest = stable_file_facts(
+        listing_path,
+        max_bytes=MAX_LOG_BYTES,
+    )
+    ignored_listing_path = require_within(
+        inner_root / "suite.ignored.list",
+        artifact_root,
+        label="bignum consumer suite ignored listing",
+    )
+    ignored_listing_data, _ignored_bytes, _ignored_digest = stable_file_facts(
+        ignored_listing_path,
+        max_bytes=MAX_LOG_BYTES,
+    )
+    try:
+        suite_targets = judge_cargo_test_full_run(
+            suite_data.decode("utf-8"),
+            listing_data.decode("utf-8"),
+            ignored_listing_data.decode("utf-8"),
+            label="bignum consumer suites",
+            floors=BIGNUM_SUITE_PASS_FLOORS,
+            minimum_targets=BIGNUM_SUITE_MIN_TARGETS,
+        )
+    except UnicodeDecodeError as error:
+        raise EvidenceError("bignum consumer suite log or listing is not UTF-8") from error
+    if b"test result: FAILED." in suite_data:
         raise EvidenceError("bignum consumer suites did not meet their floors")
 
     c4_run_path = require_within(
@@ -11564,6 +12099,7 @@ def validate_bignum_no_mock_evidence(
         "run_id": expected_run_id,
         "schema": BIGNUM_VALIDATION_SCHEMA,
         "semantic_sha256": semantic_digest,
+        "suite_targets": suite_targets,
         "telemetry_sha256": telemetry_digest,
         "vectors": BIGNUM_VECTOR_COUNT,
         "verdict": "pass",
@@ -14957,6 +15493,10 @@ def validate_kernel_admission(
     artifact_root: Path,
     expected_stdout_artifact: str,
     expected_stderr_artifact: str,
+    test_listing_path: Path,
+    expected_test_listing_artifact: str,
+    ignored_test_listing_path: Path,
+    expected_ignored_test_listing_artifact: str,
     expected_cwd: str | None = None,
     expected_argv: str | None = None,
     expected_cache_state: str | None = None,
@@ -14966,6 +15506,8 @@ def validate_kernel_admission(
     franken_lean-ap6): the {1,8,32} thread matrix must be byte-identical, the
     pinned census exact, every named mutant killed typed, every resource phase
     typed Inconclusive-never-verdict, and the machine/human streams disjoint.
+    The whole kernel_replay target must have run: its summary is held to the same
+    binary's `--list` (`test_listing_path`) and to KERNEL_ADMISSION_TARGET_PASS_FLOOR.
     """
     if phase not in {"positive", "recovery"}:
         raise EvidenceError(f"unsupported kernel-admission phase: {phase!r}")
@@ -15003,11 +15545,35 @@ def validate_kernel_admission(
     stderr_path, stderr_data, stderr_text, stderr_digest, stderr_relative = (
         read_kernel_admission_stream(stderr_path, root, label="stderr")
     )
+    (
+        listing_path,
+        _listing_data,
+        listing_text,
+        listing_digest,
+        listing_relative,
+    ) = read_kernel_admission_stream(test_listing_path, root, label="test listing")
+    (
+        ignored_listing_path,
+        _ignored_listing_data,
+        ignored_listing_text,
+        ignored_listing_digest,
+        ignored_listing_relative,
+    ) = read_kernel_admission_stream(
+        ignored_test_listing_path, root, label="ignored test listing"
+    )
     if stdout_path == stderr_path:
         raise EvidenceError("kernel-admission stdout and stderr are not distinct")
+    if len({stdout_path, stderr_path, listing_path, ignored_listing_path}) != 4:
+        raise EvidenceError("kernel-admission test listings are not distinct artifacts")
     for label, expected, actual in (
         ("stdout", expected_stdout_artifact, stdout_relative),
         ("stderr", expected_stderr_artifact, stderr_relative),
+        ("test listing", expected_test_listing_artifact, listing_relative),
+        (
+            "ignored test listing",
+            expected_ignored_test_listing_artifact,
+            ignored_listing_relative,
+        ),
     ):
         expected_as_path = Path(expected)
         if (
@@ -15044,25 +15610,35 @@ def validate_kernel_admission(
         raise EvidenceError(f"kernel-admission {phase} stdout contains failure material")
     if kernel_admission_failure_material(stderr_text):
         raise EvidenceError(f"kernel-admission {phase} stderr contains failure material")
-    pass_result_lines = [
+    result_lines = [
         line.strip()
         for line in stdout_text.splitlines()
-        if line.strip().startswith("test result: ok.")
+        if line.strip().startswith("test result:")
     ]
-    expected_summary = re.compile(
-        rf"^test result: ok\. {KERNEL_ADMISSION_TARGET_PASSED} passed; "
-        rf"0 failed; {KERNEL_ADMISSION_TARGET_IGNORED} ignored; "
-        r"0 measured; 0 filtered out; finished in .+$"
-    )
-    if (
-        len(pass_result_lines) != 1
-        or expected_summary.fullmatch(pass_result_lines[0]) is None
-    ):
+    running_counts = [
+        int(match["count"])
+        for line in stdout_text.splitlines()
+        if (match := LIBTEST_RUNNING_RE.fullmatch(line.strip())) is not None
+    ]
+    if len(result_lines) != 1 or len(running_counts) != 1:
         raise EvidenceError(
-            f"kernel-admission {phase} log lacks the exact full-target "
-            f"{KERNEL_ADMISSION_TARGET_PASSED}-pass/"
-            f"{KERNEL_ADMISSION_TARGET_IGNORED}-ignore summary"
+            f"kernel-admission {phase} log lacks exactly one full-target libtest "
+            f"summary ({len(result_lines)} summaries, {len(running_counts)} "
+            "`running` lines)"
         )
+    target_tests = judge_libtest_full_target(
+        result_lines[0],
+        libtest_listed_count(
+            listing_text.splitlines(), label=f"kernel-admission {phase} test listing"
+        ),
+        label=f"kernel-admission {phase} full target",
+        floor=KERNEL_ADMISSION_TARGET_PASS_FLOOR,
+        ignored_listed=libtest_listed_count(
+            ignored_listing_text.splitlines(),
+            label=f"kernel-admission {phase} ignored test listing",
+        ),
+        running=running_counts[0],
+    )
 
     matrix_records: list[dict[str, Any]] = []
     fault_records: list[dict[str, Any]] = []
@@ -15508,6 +16084,12 @@ def validate_kernel_admission(
         "stderr_artifact": stderr_relative,
         "stdout_sha256": stdout_digest,
         "stderr_sha256": stderr_digest,
+        "test_listing_artifact": listing_relative,
+        "test_listing_sha256": listing_digest,
+        "ignored_test_listing_artifact": ignored_listing_relative,
+        "ignored_test_listing_sha256": ignored_listing_digest,
+        "target_tests": target_tests,
+        "target_pass_floor": KERNEL_ADMISSION_TARGET_PASS_FLOOR,
     }
 
 
@@ -19155,8 +19737,12 @@ def artifact_role(rel: str) -> str:
 
 # The one location that may hold a retained test input whose artifact kind the
 # bundle publisher forbids.  It is deliberately not under the repository and not
-# under any artifact root: nothing published ever walks it.
-RETAINED_FIXTURE_ROOT = Path("/data/tmp")
+# under any artifact root: nothing published ever walks it.  On the development
+# host that is /data/tmp.  A CI runner has no /data, and hard-coding it made the
+# self-test, and with it stage 1 of every ci.yml run, die on mkdir
+# (bead fln-ci-fixture-root-dev-host-path-8gdb); there /tmp serves, which is
+# likewise outside the repository and every artifact root.
+RETAINED_FIXTURE_ROOT = Path("/data/tmp") if Path("/data/tmp").is_dir() else Path("/tmp")
 
 
 def forbidden_artifact_kind(mode: int) -> str | None:
@@ -20887,6 +21473,60 @@ def cmd_validate_verification_manifest(args: argparse.Namespace) -> int:
     return PASS
 
 
+def cmd_validate_tracker_transition(args: argparse.Namespace) -> int:
+    beads_path = Path(args.beads)
+    explicit_parents: list[tuple[str, Path]] = []
+    for raw_spec in args.parent or ():
+        if "=" in raw_spec:
+            label, raw_path = raw_spec.split("=", 1)
+        else:
+            label, raw_path = raw_spec, raw_spec
+        if not label or not raw_path:
+            print(
+                f"tracker-transition: invalid --parent specification {raw_spec!r}",
+                file=sys.stderr,
+            )
+            return FAIL
+        explicit_parents.append((label, Path(raw_path)))
+
+    try:
+        if args.git_parents_of:
+            repo_root = Path(args.repo) if args.repo else Path(".")
+            report = validate_tracker_transition_git_parents(
+                beads_path, repo_root, args.git_parents_of
+            )
+        else:
+            report = validate_tracker_transition(beads_path, explicit_parents)
+    except TrackerParentUnavailable as error:
+        print(f"tracker-transition: typed absence: {error}", file=sys.stderr)
+        return INCONCLUSIVE
+    except (
+        EvidenceError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+    ) as error:
+        print(f"tracker-transition: {error}", file=sys.stderr)
+        return FAIL
+
+    noise = report.get("reserialization_noise_records", 0)
+    if noise > 0:
+        print(
+            f"tracker-transition: note: {report['byte_changed_records']} records "
+            f"changed bytes vs {report['semantically_changed_records']} semantically "
+            f"({noise} re-serialization-only record(s); consider minimal-diff publishing "
+            f"so real tracker edits remain reviewable)",
+            file=sys.stderr,
+        )
+    if args.output:
+        write_new(Path(args.output), canonical_json(report))
+    else:
+        sys.stdout.buffer.write(canonical_json(report))
+    return PASS
+
+
 def cmd_verify_coverage_granularity_delta(args: argparse.Namespace) -> int:
     manifest = Path(args.manifest)
     root = Path(args.root) if args.root else lexical_absolute(manifest).parent.parent
@@ -21843,6 +22483,14 @@ def cmd_validate_kernel_admission(args: argparse.Namespace) -> int:
     stderr_path = require_within(
         Path(args.stderr_file), artifact_root, label="kernel-admission stderr"
     )
+    listing_path = require_within(
+        Path(args.test_listing), artifact_root, label="kernel-admission test listing"
+    )
+    ignored_listing_path = require_within(
+        Path(args.ignored_test_listing),
+        artifact_root,
+        label="kernel-admission ignored test listing",
+    )
     report = validate_kernel_admission(
         stdout_path,
         stderr_path,
@@ -21852,6 +22500,12 @@ def cmd_validate_kernel_admission(args: argparse.Namespace) -> int:
         artifact_root=artifact_root,
         expected_stdout_artifact=args.expected_stdout_artifact,
         expected_stderr_artifact=args.expected_stderr_artifact,
+        test_listing_path=listing_path,
+        expected_test_listing_artifact=args.expected_test_listing_artifact,
+        ignored_test_listing_path=ignored_listing_path,
+        expected_ignored_test_listing_artifact=(
+            args.expected_ignored_test_listing_artifact
+        ),
         expected_cwd=args.expected_cwd,
         expected_argv=args.expected_argv,
         expected_cache_state=args.expected_cache_state,
@@ -25350,6 +26004,20 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         "duplicate-row",
         lambda records, _beads: records.insert(2, dict(records[1])),
     )
+    reject_verification_case(
+        "intra-bead-duplicate-comment-id",
+        lambda _records, beads: beads[1]["comments"].append(
+            {"id": 41, "created_at": "2026-07-26T21:10:00Z"}
+        ),
+        because=("'rur'", "duplicate comment id 41"),
+    )
+    reject_verification_case(
+        "cross-bead-duplicate-comment-id",
+        lambda _records, beads: beads[2]["comments"].append(
+            {"id": 41, "created_at": "2026-07-26T21:10:00Z"}
+        ),
+        because=("'rur-consumer'", "duplicate comment id 41", "'rur'"),
+    )
 
     duplicate_root = verification_root / "duplicate-key"
     duplicate_root.mkdir()
@@ -25401,7 +26069,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     else:
         raise EvidenceError("truncated verification manifest was accepted")
     require(
-        verification_mutants == 46,
+        verification_mutants == 48,
         "verification manifest mutation matrix is incomplete",
     )
     cases.append(
@@ -25412,6 +26080,159 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             "artifact_classification_checks": len(
                 classification_expectations
             ),
+        }
+    )
+
+    # --- Stale-lineage tracker transition guard (fln-beads-stale-merge-guard-xzxt) ---
+    transition_root = case_dir("tracker-transition-guard")
+    transition_parent_closed = transition_root / "parent-closed.jsonl"
+    transition_parent_stale = transition_root / "parent-stale.jsonl"
+    parent_closed_records = [
+        {
+            "id": "fln-t1",
+            "status": "closed",
+            "updated_at": "2026-10-17T10:00:00.500000000Z",
+            "closed_at": "2026-10-17T10:00:00.500000000Z",
+            "comments": [{"id": 100, "created_at": "2026-10-17T10:00:05Z", "text": "closed"}],
+        },
+        {
+            "id": "fln-t2",
+            "status": "open",
+            "updated_at": "2026-10-17T09:00:00Z",
+            "comments": [{"id": 101, "created_at": "2026-10-17T09:00:00Z", "text": "open"}],
+        },
+    ]
+    parent_stale_records = [
+        {
+            "id": "fln-t1",
+            "status": "open",
+            "updated_at": "2026-10-09T08:00:00Z",
+            "comments": [],
+        },
+        parent_closed_records[1],
+    ]
+    write_new(
+        transition_parent_closed,
+        b"".join(canonical_json(r) for r in parent_closed_records),
+    )
+    write_new(
+        transition_parent_stale,
+        b"".join(canonical_json(r) for r in parent_stale_records),
+    )
+
+    def _run_transition_mutant(
+        name: str,
+        prospective_records: list[dict[str, Any]],
+        parents: Sequence[tuple[str, Path]],
+        because: tuple[str, ...],
+    ) -> None:
+        candidate = transition_root / f"{name}.jsonl"
+        write_new(candidate, b"".join(canonical_json(r) for r in prospective_records))
+        try:
+            validate_tracker_transition(candidate, parents)
+        except EvidenceError as error:
+            missing = [needle for needle in because if needle not in str(error)]
+            if missing:
+                raise EvidenceError(
+                    f"tracker transition mutant {name} refused for wrong reason "
+                    f"(missing {missing!r}): {error}"
+                ) from error
+        else:
+            raise EvidenceError(f"tracker transition mutant survived: {name}")
+
+    # 1. Silent reopen closed -> open with unchanged updated_at
+    m_unchanged = clone_records(parent_closed_records)
+    m_unchanged[0]["status"] = "open"
+    _run_transition_mutant(
+        "silent-reopen-unchanged-updated-at",
+        m_unchanged,
+        [("HEAD", transition_parent_closed)],
+        ("'fln-t1'", "updated_at did not advance", "added no comment"),
+    )
+    # 2. Silent reopen closed -> in_progress with older updated_at
+    m_older = clone_records(parent_closed_records)
+    m_older[0]["status"] = "in_progress"
+    m_older[0]["updated_at"] = "2026-10-17T09:59:59Z"
+    _run_transition_mutant(
+        "silent-reopen-older-updated-at",
+        m_older,
+        [("HEAD", transition_parent_closed)],
+        ("'fln-t1'", "closed -> in_progress", "updated_at did not advance"),
+    )
+    # 3. Reopen advancing updated_at but without adding a comment
+    m_no_comment = clone_records(parent_closed_records)
+    m_no_comment[0]["status"] = "open"
+    m_no_comment[0]["updated_at"] = "2026-10-18T12:00:00Z"
+    _run_transition_mutant(
+        "silent-reopen-no-comment",
+        m_no_comment,
+        [("HEAD", transition_parent_closed)],
+        ("'fln-t1'", "added no comment"),
+    )
+    # 4. Reopen advancing updated_at and adding comment, but dropping prior comment
+    m_dropped = clone_records(parent_closed_records)
+    m_dropped[0]["status"] = "open"
+    m_dropped[0]["updated_at"] = "2026-10-18T12:00:00Z"
+    m_dropped[0]["comments"] = [
+        {"id": 102, "created_at": "2026-10-18T12:00:01Z", "text": "reopen"}
+    ]
+    _run_transition_mutant(
+        "silent-reopen-dropped-prior-comment",
+        m_dropped,
+        [("HEAD", transition_parent_closed)],
+        ("'fln-t1'", "dropped prior comment id(s) [100]"),
+    )
+    # 5. Stale-lineage multi-parent merge (a6520040 shape): HEAD is stale open,
+    # MERGE_HEAD is closed, merge keeps stale open status.
+    _run_transition_mutant(
+        "stale-lineage-merge-against-merge-head",
+        clone_records(parent_stale_records),
+        [("HEAD", transition_parent_stale), ("MERGE_HEAD", transition_parent_closed)],
+        ("'fln-t1'", "MERGE_HEAD", "updated_at did not advance"),
+    )
+    # 6. Cross-bead duplicate comment id
+    m_dup_cid = clone_records(parent_closed_records)
+    m_dup_cid[1]["comments"].append(
+        {"id": 100, "created_at": "2026-10-18T12:00:02Z", "text": "dup"}
+    )
+    _run_transition_mutant(
+        "cross-bead-duplicate-comment-id",
+        m_dup_cid,
+        [("HEAD", transition_parent_closed)],
+        ("duplicate comment id 100", "'fln-t1'"),
+    )
+    # Positive control: legitimate reopen with strictly advanced updated_at + new comment
+    # AND re-serialized unchanged record to verify byte-vs-semantic noise reporting.
+    legit_reopen = clone_records(parent_closed_records)
+    legit_reopen[0]["status"] = "open"
+    legit_reopen[0]["updated_at"] = "2026-10-18T12:00:00Z"
+    legit_reopen[0]["comments"].append(
+        {"id": 102, "created_at": "2026-10-18T12:00:01Z", "text": "reopened with evidence"}
+    )
+    legit_path = transition_root / "legit-reopen.jsonl"
+    # Second record is semantically identical but formatted with spaces (byte noise).
+    write_new(
+        legit_path,
+        canonical_json(legit_reopen[0])
+        + (json.dumps(legit_reopen[1], sort_keys=True) + "\n").encode("utf-8"),
+    )
+    legit_report = validate_tracker_transition(
+        legit_path, [("HEAD", transition_parent_closed)]
+    )
+    require(
+        legit_report["valid"] is True
+        and len(legit_report["admitted_reopens"]) == 1
+        and legit_report["admitted_reopens"][0]["bead"] == "fln-t1"
+        and legit_report["byte_changed_records"] == 2
+        and legit_report["semantically_changed_records"] == 1
+        and legit_report["reserialization_noise_records"] == 1,
+        f"legitimate reopen control produced unexpected report: {legit_report!r}",
+    )
+    cases.append(
+        {
+            "case": "tracker_transition_guard",
+            "ok": True,
+            "mutants_killed": 6,
         }
     )
     cases.extend(
@@ -30237,17 +31058,40 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             clock += 10
         return records
 
-    def admission_pass_log(records: list[dict[str, Any]]) -> bytes:
+    # The fixture target: the floor's worth of passing tests and nine ignored, all
+    # named by the fixture binary's quiet `--list` (one `<name>: test` line each).
+    admission_fixture_passed = KERNEL_ADMISSION_TARGET_PASS_FLOOR
+    admission_fixture_ignored = 9
+    admission_fixture_listed = admission_fixture_passed + admission_fixture_ignored
+
+    def admission_listing(count: int) -> bytes:
+        return "".join(
+            f"fixture_test_{index:03}: test\n" for index in range(count)
+        ).encode("ascii")
+
+    def admission_summary(
+        *,
+        state: str = "ok",
+        passed: int = admission_fixture_passed,
+        failed: int = 0,
+        ignored: int = admission_fixture_ignored,
+        filtered: int = 0,
+    ) -> bytes:
         return (
-            f"running {KERNEL_ADMISSION_TARGET_PASSED + KERNEL_ADMISSION_TARGET_IGNORED} "
-            "tests\n"
-        ).encode() + (
-            b"".join(canonical_json(record) for record in records)
-            + (
-                f"test result: ok. {KERNEL_ADMISSION_TARGET_PASSED} passed; "
-                f"0 failed; {KERNEL_ADMISSION_TARGET_IGNORED} ignored; "
-                "0 measured; 0 filtered out; finished in 0.01s\n"
-            ).encode()
+            f"test result: {state}. {passed} passed; {failed} failed; {ignored} "
+            f"ignored; 0 measured; {filtered} filtered out; finished in 0.01s\n"
+        ).encode("ascii")
+
+    def admission_pass_log(
+        records: list[dict[str, Any]],
+        *,
+        running: int = admission_fixture_listed,
+        summary: bytes | None = None,
+    ) -> bytes:
+        return (
+            f"running {running} tests\n".encode("ascii")
+            + b"".join(canonical_json(record) for record in records)
+            + (admission_summary() if summary is None else summary)
         )
 
     admission_stderr_bytes = (
@@ -30269,6 +31113,12 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         *,
         expected_input_root: str | None = None,
     ) -> dict[str, Any]:
+        # Each case's listings sit beside its stdout, as `<case>.list` and
+        # `<case>.ignored.list`.
+        listing_artifact = stdout_artifact.removesuffix(".out") + ".list"
+        ignored_listing_artifact = (
+            stdout_artifact.removesuffix(".out") + ".ignored.list"
+        )
         return validate_kernel_admission(
             stdout_path,
             stderr_path,
@@ -30278,6 +31128,12 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             artifact_root=admission_validation_root,
             expected_stdout_artifact=stdout_artifact,
             expected_stderr_artifact=stderr_artifact,
+            test_listing_path=admission_validation_root / listing_artifact,
+            expected_test_listing_artifact=listing_artifact,
+            ignored_test_listing_path=(
+                admission_validation_root / ignored_listing_artifact
+            ),
+            expected_ignored_test_listing_artifact=ignored_listing_artifact,
             expected_cwd=admission_cwd,
             expected_argv=admission_argv,
             expected_cache_state=admission_cache_state,
@@ -30290,6 +31146,8 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         *,
         stdout_bytes: bytes | None = None,
         stderr_bytes: bytes | None = None,
+        listing_bytes: bytes | None = None,
+        ignored_listing_bytes: bytes | None = None,
     ) -> tuple[Path, Path, str, str]:
         stdout_artifact = f"{name}.out"
         stderr_artifact = f"{name}.err"
@@ -30309,6 +31167,18 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             stderr_file,
             admission_stderr_bytes if stderr_bytes is None else stderr_bytes,
         )
+        write_new(
+            admission_validation_root / f"{name}.list",
+            admission_listing(admission_fixture_listed)
+            if listing_bytes is None
+            else listing_bytes,
+        )
+        write_new(
+            admission_validation_root / f"{name}.ignored.list",
+            admission_listing(admission_fixture_ignored)
+            if ignored_listing_bytes is None
+            else ignored_listing_bytes,
+        )
         return stdout_file, stderr_file, stdout_artifact, stderr_artifact
 
     def expect_admission_rejection(
@@ -30318,12 +31188,19 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         *,
         stdout_bytes: bytes | None = None,
         stderr_bytes: bytes | None = None,
+        listing_bytes: bytes | None = None,
+        ignored_listing_bytes: bytes | None = None,
         expected_message: str | None = None,
         expected_input_root: str | None = None,
     ) -> None:
         stdout_file, stderr_file, stdout_artifact, stderr_artifact = (
             write_admission_case(
-                name, mutate, stdout_bytes=stdout_bytes, stderr_bytes=stderr_bytes
+                name,
+                mutate,
+                stdout_bytes=stdout_bytes,
+                stderr_bytes=stderr_bytes,
+                listing_bytes=listing_bytes,
+                ignored_listing_bytes=ignored_listing_bytes,
             )
         )
         try:
@@ -30402,27 +31279,266 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             + b"test result: ok. 2 passed; 0 failed; 0 ignored; "
             b"0 measured; 0 filtered out; finished in 0.01s\n"
         ),
+        expected_message="listed by the binary's --list",
+    )
+
+    # The three planted mutants of the full-target join (franken_lean-ap6): a
+    # filtered run, one failing test, and a pass count below the recorded floor.
+    # Each must be refused, for its own reason.
+    filtered_out = "admission_filtered_run.out"
+    filtered_err = "admission_filtered_run.err"
+    expect_admission_rejection(
+        "filtered kernel-admission run",
+        "admission_filtered_run",
+        stdout_bytes=admission_pass_log(
+            admission_records_for(filtered_out, filtered_err),
+            running=admission_fixture_listed - 8,
+            summary=admission_summary(
+                passed=admission_fixture_passed,
+                ignored=admission_fixture_ignored - 8,
+                filtered=8,
+            ),
+        ),
+        expected_message="filtered out; the whole target did not run",
+    )
+    failing_out = "admission_one_failing_test.out"
+    failing_err = "admission_one_failing_test.err"
+    expect_admission_rejection(
+        "kernel-admission run with one failing test",
+        "admission_one_failing_test",
+        stdout_bytes=admission_pass_log(
+            admission_records_for(failing_out, failing_err),
+            summary=admission_summary(
+                state="FAILED", passed=admission_fixture_passed - 1, failed=1
+            ),
+        ),
+        expected_message="failure material",
+    )
+    below_out = "admission_below_floor.out"
+    below_err = "admission_below_floor.err"
+    expect_admission_rejection(
+        "kernel-admission target below its recorded floor",
+        "admission_below_floor",
+        stdout_bytes=admission_pass_log(
+            admission_records_for(below_out, below_err),
+            running=admission_fixture_listed - 2,
+            summary=admission_summary(passed=admission_fixture_passed - 2),
+        ),
+        listing_bytes=admission_listing(admission_fixture_listed - 2),
         expected_message=(
-            f"exact full-target {KERNEL_ADMISSION_TARGET_PASSED}-pass/"
-            f"{KERNEL_ADMISSION_TARGET_IGNORED}-ignore summary"
+            f"below the recorded floor of {KERNEL_ADMISSION_TARGET_PASS_FLOOR}"
         ),
     )
+    # A run that also executed the ignored tests (`--include-ignored`) still has
+    # passed + ignored == listed; the ignored listing is what refuses it.
+    included_out = "admission_included_ignored.out"
+    included_err = "admission_included_ignored.err"
+    expect_admission_rejection(
+        "kernel-admission run that executed its ignored tests",
+        "admission_included_ignored",
+        stdout_bytes=admission_pass_log(
+            admission_records_for(included_out, included_err),
+            summary=admission_summary(passed=admission_fixture_listed, ignored=0),
+        ),
+        expected_message=(
+            f"0 ignored, but the binary's --list --ignored names "
+            f"{admission_fixture_ignored}"
+        ),
+    )
+    # The judge itself, on the summary forms the lane-level cases above cannot
+    # reach (a failure-material scan answers first for a FAILED summary).
+    for summary, listed, message in (
+        (
+            "test result: FAILED. 98 passed; 1 failed; 9 ignored; 0 measured; "
+            "0 filtered out; finished in 0.01s",
+            108,
+            "1 test(s) failed",
+        ),
+        (
+            "test result: ok. 99 passed; 0 failed; 9 ignored; 0 measured; "
+            "0 filtered out; finished in 0.01s",
+            109,
+            "109 listed by the binary's --list",
+        ),
+        (
+            "test result: ok. 99 passed; 0 failed; 9 ignored; 1 measured; "
+            "0 filtered out; finished in 0.01s",
+            108,
+            "benchmark(s) measured",
+        ),
+        ("test result: ok. 99 passed", 108, "malformed libtest summary"),
+    ):
+        try:
+            judge_libtest_full_target(
+                summary,
+                listed,
+                label="self-test",
+                floor=KERNEL_ADMISSION_TARGET_PASS_FLOOR,
+                ignored_listed=9,
+            )
+        except EvidenceError as error:
+            require(message in str(error), f"judge refused {summary!r} as: {error}")
+        else:
+            raise EvidenceError(f"judge accepted {summary!r} over {listed} listed")
+    for listing, message in (
+        (["a: test", "", "2 tests, 0 benchmarks"], "disagrees"),
+        (["a: test", "b: benchmark", "", "1 test, 1 benchmark"], "benchmark(s)"),
+    ):
+        try:
+            libtest_listed_count(listing, label="self-test")
+        except EvidenceError as error:
+            require(message in str(error), f"listing refused as: {error}")
+        else:
+            raise EvidenceError(f"listing {listing!r} was accepted")
+    require(
+        libtest_listed_count(["a: test", "b: test", "", "2 tests, 0 benchmarks"], label="x")
+        == 2
+        and libtest_listed_count(["a: test", "b: test"], label="x") == 2,
+        "a well-formed listing, quiet or not, lost its count",
+    )
+
+    # The bignum lane's multi-target join (franken_lean-npl), in the shape a
+    # non-quiet `cargo test -p fln-bignum -p fln-unsafe-abi -p fln-rt` prints:
+    # cargo's target headers, then each binary's own output.
+    bignum_shape = [
+        ("unittests src/lib.rs", "fln_bignum", 18, 0),
+        ("tests/properties.rs", "properties", 14, 0),
+        ("unittests src/lib.rs", "fln_unsafe_abi", 98, 0),
+    ] + [(f"tests/extra_{index}.rs", f"extra_{index}", 1, 1) for index in range(7)]
+
+    def bignum_header(source: str, stem: str) -> str:
+        return f"     Running {source} (target_local/debug/deps/{stem}-0123456789abcdef)\n"
+
+    def bignum_run(
+        shape: list[tuple[str, str, int, int]],
+        *,
+        override: dict[str, str] | None = None,
+    ) -> str:
+        text = "   Compiling fln-bignum v0.0.0\n"
+        for source, stem, passed, ignored in shape:
+            key = f"{source} [{stem}]"
+            summary = (override or {}).get(
+                key,
+                f"test result: ok. {passed} passed; 0 failed; {ignored} ignored; "
+                "0 measured; 0 filtered out; finished in 0.01s",
+            )
+            text += (
+                bignum_header(source, stem)
+                + f"\nrunning {passed + ignored} tests\n"
+                + "".join(f"test t{index} ... ok\n" for index in range(passed))
+                + f"\n{summary}\n\n"
+            )
+        return text + "   Doc-tests fln_bignum\n\nrunning 0 tests\n\n" + (
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+            "0 filtered out; finished in 0.00s\n"
+        )
+
+    def bignum_listing(
+        shape: list[tuple[str, str, int, int]], *, ignored_only: bool = False
+    ) -> str:
+        text = "   Compiling fln-bignum v0.0.0\n"
+        for source, stem, passed, ignored in shape:
+            count = ignored if ignored_only else passed + ignored
+            text += (
+                bignum_header(source, stem)
+                + "".join(f"t{index}: test\n" for index in range(count))
+                + f"\n{count} tests, 0 benchmarks\n"
+            )
+        return text + "   Doc-tests fln_bignum\n0 tests, 0 benchmarks\n"
+
+    bignum_report = judge_cargo_test_full_run(
+        bignum_run(bignum_shape),
+        bignum_listing(bignum_shape),
+        bignum_listing(bignum_shape, ignored_only=True),
+        label="self-test bignum",
+        floors=BIGNUM_SUITE_PASS_FLOORS,
+        minimum_targets=BIGNUM_SUITE_MIN_TARGETS,
+    )
+    require(
+        len(bignum_report) == len(bignum_shape) + 1
+        and bignum_report[2]["target"] == "unittests src/lib.rs [fln_unsafe_abi]"
+        and bignum_report[2]["passed"] == 98,
+        "the bignum multi-target join lost a target",
+    )
+    abi = "unittests src/lib.rs [fln_unsafe_abi]"
+    below = [row if row[1] != "fln_unsafe_abi" else (row[0], row[1], 97, 0) for row in bignum_shape]
+    for name, run_text, listing_shape, message in (
+        (
+            "filtered bignum target",
+            bignum_run(
+                bignum_shape,
+                override={
+                    abi: "test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; "
+                    "8 filtered out; finished in 0.01s"
+                },
+            ),
+            bignum_shape,
+            "filtered out; the whole target did not run",
+        ),
+        (
+            "bignum target with one failing test",
+            bignum_run(
+                bignum_shape,
+                override={
+                    abi: "test result: FAILED. 97 passed; 1 failed; 0 ignored; "
+                    "0 measured; 0 filtered out; finished in 0.01s"
+                },
+            ),
+            bignum_shape,
+            "1 test(s) failed",
+        ),
+        (
+            "bignum target that executed its ignored test",
+            bignum_run(
+                bignum_shape,
+                override={
+                    "tests/extra_0.rs [extra_0]": "test result: ok. 2 passed; 0 failed; "
+                    "0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+                },
+            ),
+            bignum_shape,
+            "0 ignored, but the binary's --list --ignored names 1",
+        ),
+        (
+            "bignum target below its recorded floor",
+            bignum_run(below),
+            below,
+            "below the recorded floor of 98",
+        ),
+        (
+            "bignum run whose targets are not the listing's",
+            bignum_run(bignum_shape),
+            bignum_shape[:-1],
+            "are not the listing's",
+        ),
+        (
+            "bignum run missing a floored target",
+            bignum_run(bignum_shape[1:]),
+            bignum_shape[1:],
+            "floored target(s) did not run",
+        ),
+    ):
+        try:
+            judge_cargo_test_full_run(
+                run_text,
+                bignum_listing(listing_shape),
+                bignum_listing(listing_shape, ignored_only=True),
+                label="self-test bignum",
+                floors=BIGNUM_SUITE_PASS_FLOORS,
+                minimum_targets=BIGNUM_SUITE_MIN_TARGETS,
+            )
+        except EvidenceError as error:
+            require(message in str(error), f"{name} refused for the wrong reason: {error}")
+        else:
+            raise EvidenceError(f"{name} was accepted")
 
     expect_admission_rejection(
         "malformed kernel-admission row",
         "admission_malformed",
         stdout_bytes=(
-            (
-                f"running "
-                f"{KERNEL_ADMISSION_TARGET_PASSED + KERNEL_ADMISSION_TARGET_IGNORED} "
-                f"tests\n"
-            ).encode("ascii")
+            f"running {admission_fixture_listed} tests\n".encode("ascii")
             + b'{"schema":"' + KERNEL_ADMISSION_SCHEMA.encode() + b'", not-json\n'
-            + (
-                f"test result: ok. {KERNEL_ADMISSION_TARGET_PASSED} passed; "
-                f"0 failed; {KERNEL_ADMISSION_TARGET_IGNORED} ignored; "
-                f"0 measured; 0 filtered out; finished in 0.01s\n"
-            ).encode("ascii")
+            + admission_summary()
         ),
     )
 
@@ -32149,11 +33265,24 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     interpreter_shadow = interpreter_root / "shadow"
     interpreter_shadow.mkdir()
     shadow_marker = interpreter_root / "shadow-imported"
+    (interpreter_shadow / "sitecustomize.py").write_text(
+        "import sys\n"
+        "def _reimport_excepthook(exc_type, exc, tb):\n"
+        "    try:\n"
+        "        import platform\n"
+        "    except BaseException:\n"
+        "        pass\n"
+        "    sys.__excepthook__(exc_type, exc, tb)\n"
+        "sys.excepthook = _reimport_excepthook\n"
+    )
     (interpreter_shadow / "platform.py").write_text(
-        "with open("
+        "import sys\n"
+        "if not getattr(sys, '_fln_shadow_recorded', False):\n"
+        "    sys._fln_shadow_recorded = True\n"
+        "    with open("
         + repr(str(shadow_marker))
         + ", 'ab') as marker:\n"
-        "    marker.write(b'shadow-imported\\n')\n"
+        "        marker.write(b'shadow-imported\\n')\n"
         "raise RuntimeError('planted PYTHONPATH shadow executed')\n"
     )
     interpreter_base_env = {
@@ -32792,6 +33921,31 @@ def build_parser() -> argparse.ArgumentParser:
         func=cmd_validate_verification_manifest
     )
 
+    tracker_transition_parser = subparsers.add_parser(
+        "validate-tracker-transition",
+        help=(
+            "refuse intra/cross-bead duplicate comment ids and silent closed -> "
+            "open/in_progress reopens against parent snapshots "
+            "(bead fln-beads-stale-merge-guard-xzxt)"
+        ),
+    )
+    tracker_transition_parser.add_argument("--beads", required=True)
+    tracker_transition_parser.add_argument(
+        "--parent",
+        action="append",
+        help="parent tracker snapshot as LABEL=PATH (repeatable, e.g. HEAD=... MERGE_HEAD=...)",
+    )
+    tracker_transition_parser.add_argument(
+        "--git-parents-of",
+        help="validate against every git parent of this commit (requires --repo or CWD git repo)",
+    )
+    tracker_transition_parser.add_argument(
+        "--repo",
+        help="git repository root for --git-parents-of (defaults to current working directory)",
+    )
+    tracker_transition_parser.add_argument("--output")
+    tracker_transition_parser.set_defaults(func=cmd_validate_tracker_transition)
+
     granularity_delta_parser = subparsers.add_parser(
         "verify-coverage-granularity-delta",
         help=(
@@ -33175,6 +34329,20 @@ def build_parser() -> argparse.ArgumentParser:
     admission_parser.add_argument("--expected-argv")
     admission_parser.add_argument("--expected-stdout-artifact", required=True)
     admission_parser.add_argument("--expected-stderr-artifact", required=True)
+    admission_parser.add_argument(
+        "--test-listing",
+        required=True,
+        help="the kernel_replay binary's `--list` output, captured by the lane",
+    )
+    admission_parser.add_argument("--expected-test-listing-artifact", required=True)
+    admission_parser.add_argument(
+        "--ignored-test-listing",
+        required=True,
+        help="the kernel_replay binary's `--list --ignored` output",
+    )
+    admission_parser.add_argument(
+        "--expected-ignored-test-listing-artifact", required=True
+    )
     admission_parser.add_argument("--expected-cache-state")
     admission_parser.add_argument("--expected-input-root")
     admission_parser.add_argument("--artifact-root", required=True)

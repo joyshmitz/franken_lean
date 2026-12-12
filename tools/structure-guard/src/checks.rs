@@ -62,10 +62,11 @@
 //! * `FLN-STRUCT-038` `Environment::add_decl` — admission with no kernel check — is
 //!   called from production source in a crate that depends on fln-env. Allowlist is
 //!   empty: a first production caller is the violation (bead `franken_lean-oof9`).
-//! * `FLN-STRUCT-039` `Environment::plan_add_decl` is reachable outside the two
-//!   reviewed fln-kernel call sites. D6 reserves admission to the kernel, and no
-//!   type-level guarantee is available at this boundary because fln-env sits BELOW
-//!   fln-kernel and cannot name it (bead `franken_lean-oof9`).
+//! * `FLN-STRUCT-039` `Environment::plan_add_decl` or `plan_measured_decl` is reachable
+//!   outside the two reviewed fln-kernel call sites and D6's single named carve-out, the
+//!   `reuse-verified` import rebuild (bead `fln-uyuz`). D6 reserves admission to the
+//!   kernel, and no type-level guarantee is available at this boundary because fln-env
+//!   sits BELOW fln-kernel and cannot name it (bead `franken_lean-oof9`).
 //! * `FLN-STRUCT-040` an unsafe boundary crate's root neither enables
 //!   `clippy::undocumented_unsafe_blocks` nor declares, with a bead, that it has not.
 //!   D3 requires a SAFETY note at every unsafe site; that lint decides it and nothing
@@ -78,6 +79,15 @@
 //!   module the evidence bootstrap imports — Python resolves the script directory and
 //!   the cwd before the standard library, so such a file replaces the module that
 //!   computes the digests and decides the verdicts (bead `franken_lean-h40t`).
+//! * `FLN-STRUCT-042` the independent checker's reading-path guard is missing, cannot
+//!   run under plain `cargo test`, or no longer measures the checker's read path
+//!   (bead `franken_lean-z8j.1.14`).
+//! * `FLN-STRUCT-043` production OS subprocess spawning (`std::process::Command`,
+//!   `Command::new`, `std::process::*`, or `ProcessGroupChild::spawn`) appears outside
+//!   the single sanctioned Rule-D2 subprocess capsule (`crates/fln-lake/src/d2_capsule.rs`),
+//!   its process-group primitive (`crates/fln-unsafe-abi/src/process.rs`), the Tribunal /
+//!   benchmark harnesses (`fln-conformance`, `fln-bench`), and reviewed user-command
+//!   carve-outs (`crates/fln-cli/src/lake_build/environment.rs`) (Rule D2, bead `fln-7k0`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -1131,13 +1141,21 @@ fn audit_checker_independence_boundary(text: &str, source_rel: &str, findings: &
 /// recorded positions moved (`admit.rs` 3032 -> 3035, `capability.rs` 182 -> 201). An
 /// allowlist keyed on positions would have gone stale without anything being wrong.
 ///
-/// Two entries is the point. It is small enough to review by eye, and a third file
-/// appearing is a loud failure rather than a quiet spread of the raw surface.
-const PLANNED_ADMISSION_ALLOWLIST: [&str; 2] = [
+/// Two kernel entries is the point. It is small enough to review by eye, and any other
+/// file appearing is a loud failure rather than a quiet spread of the raw surface.
+///
+/// The third entry is D6's single named exception, decided on bead `fln-uyuz` (route 1):
+/// the `reuse-verified` import posture, which rebuilds an `.olean` closure that a council
+/// of the same admission authority admitted earlier from the identical bytes, and keeps it
+/// only if it reaches every logical root that admission reached. It is the only non-kernel
+/// file, two functions in it plan through `plan_measured_decl`, and `recheck` doors
+/// (`check-olean`, its frontier and receipts) never reach it. A fourth entry is a decision.
+const PLANNED_ADMISSION_ALLOWLIST: [&str; 3] = [
     "crates/fln-kernel/src/admit.rs",
     "crates/fln-kernel/src/capability.rs",
+    "crates/fln-admission/src/reuse.rs",
 ];
-
+const ADMISSION_METHODS: [&str; 3] = ["add_decl", "plan_add_decl", "plan_measured_decl"];
 /// Keep declaration admission unreachable outside the kernel, not merely unused
 /// (bead `franken_lean-oof9`).
 ///
@@ -1168,7 +1186,7 @@ const PLANNED_ADMISSION_ALLOWLIST: [&str; 2] = [
 /// See [`ledger::method_call_sites`]. A bare name match is wrong here, not merely
 /// imprecise: `fln-hash`'s unrelated `LogicalRootBuilder::add_decl` shares the name.
 fn audit_declaration_admission_surface(text: &str, source_rel: &str, findings: &mut Vec<Finding>) {
-    for site in ledger::method_call_sites(text, &["add_decl", "plan_add_decl"]) {
+    for site in ledger::method_call_sites(text, &ADMISSION_METHODS) {
         if site.name == "add_decl" {
             // Arity 2 is `fln_hash::LogicalRootBuilder::add_decl(name, digest)`, an
             // unrelated method in a crate that cannot even depend on fln-env. Only the
@@ -1195,14 +1213,42 @@ fn audit_declaration_admission_surface(text: &str, source_rel: &str, findings: &
             code: "FLN-STRUCT-039",
             path: format!("{source_rel}:{}", site.line),
             detail: format!(
-                "`Environment::plan_add_decl` is reachable outside the two reviewed \
-                 kernel call sites{}. The allowlist is {} and a third entry is a \
-                 decision, not an edit.",
+                "`plan_add_decl`/`plan_measured_decl` is reachable outside the two reviewed \
+                 kernel call sites and D6's one named carve-out{}. The allowlist is {} \
+                 and a fourth entry is a decision, not an edit.",
                 unresolved_suffix(site.arity),
                 PLANNED_ADMISSION_ALLOWLIST.join(", ")
             ),
         });
     }
+}
+
+/// Whether `source` is an out-of-line module that its parent declares as exactly
+/// `#[cfg(test)] mod <stem>;`, and so is absent from the release build.
+///
+/// The parent is looked up where Rust looks for it (`dir.rs`, `dir/mod.rs`, or the crate
+/// root when the file sits beside `lib.rs`/`main.rs`); an unreadable or undeclaring parent
+/// keeps the file in scope. A file that some OTHER, non-test declaration also includes via
+/// `#[path]` would be skipped here while shipping in release; no such inclusion exists
+/// today and the shape is not detected.
+fn is_test_only_module_file(source: &Path) -> bool {
+    let (Some(stem), Some(dir)) = (source.file_stem().and_then(OsStr::to_str), source.parent())
+    else {
+        return false;
+    };
+    if matches!(stem, "mod" | "lib" | "main") {
+        return false;
+    }
+    [
+        dir.with_extension("rs"),
+        dir.join("mod.rs"),
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+    ]
+    .iter()
+    .any(|parent| {
+        fs::read_to_string(parent).is_ok_and(|text| ledger::declares_test_only_module(&text, stem))
+    })
 }
 
 /// Name an unresolved call shape in the finding rather than dropping the site.
@@ -1315,6 +1361,279 @@ fn audit_python_import_shadowing(root: &Path, findings: &mut Vec<Finding>) {
                      this file replaces `{stem}` for every trusted invocation that reaches it"
                 ),
             });
+        }
+    }
+}
+
+/// The independent checker's reading-path guard: the test, the function in it, and
+/// the probe binary whose linked functions it reads.
+const CHECKER_READING_GUARD: &str = "crates/fln-conformance/tests/checker_reader_closure.rs";
+const CHECKER_READING_GUARD_FN: &str =
+    "the_checker_reading_path_reaches_nothing_of_the_primary_decoder";
+const CHECKER_READING_PROBE: &str = "crates/fln-conformance/src/bin/checker-reader-probe.rs";
+
+/// What the guard must name in code: the probe it measures, then the read path's root
+/// and the checker's reader, which it requires to be reachable so that an empty scan
+/// fails instead of passing.
+const CHECKER_READING_GUARD_NAMES: [&str; 3] = [
+    "CARGO_BIN_EXE_checker-reader-probe",
+    "fln::independent_reading",
+    "fln_checker::olean::read_constants",
+];
+
+/// Identifiers the guard function's body may not contain: a `return` ends it before
+/// the scan, an environment read is the condition such a skip is written on (the
+/// repository's usual `FLN_FAST` shape), and `exit` ends the test process with the
+/// status the caller chooses. `env!`, which names the probe at compile time, is not
+/// among them.
+const CHECKER_READING_GUARD_SKIPS: [&str; 7] = [
+    "return",
+    "var",
+    "var_os",
+    "vars",
+    "vars_os",
+    "option_env",
+    "exit",
+];
+
+/// Crates whose production `src/**` is excluded from `FLN-STRUCT-043` because they
+/// are the Tribunal oracle sandbox or benchmark runner, not FrankenLean toolchain
+/// runtime crates (Rule D2: "outside the Tribunal sandbox").
+const D2_SPAWN_EXEMPT_CRATES: [&str; 2] = ["fln-conformance", "fln-bench"];
+
+/// The ONLY production files outside Tribunal/benchmark crates permitted to reference
+/// `std::process::Command` / `Command::new` / `ProcessGroupChild::spawn` (Rule D2,
+/// bead `fln-7k0`):
+/// 1. `crates/fln-lake/src/d2_capsule.rs` — the single sanctioned Rule-D2 capsule
+///    (`cc` and `git`), with strict allowlist, env clearing, process-group kill,
+///    TOCTOU hashing, provenance, and atomic output staging.
+/// 2. `crates/fln-unsafe-abi/src/process.rs` — the `ProcessGroupChild` wrapper itself.
+/// 3. `crates/fln-cli/src/lake_build/environment.rs` — user-explicit `lake env <cmd>`
+///    shell execution (not an external toolchain dependency).
+const D2_SUBPROCESS_SPAWN_ALLOWLIST: [&str; 3] = [
+    "crates/fln-lake/src/d2_capsule.rs",
+    "crates/fln-unsafe-abi/src/process.rs",
+    "crates/fln-cli/src/lake_build/environment.rs",
+];
+
+/// Whether `source` itself OR any ancestor module directory under `crate_src` is
+/// declared by its parent module as exact `#[cfg(test)] mod <name>;` (or
+/// `#[cfg(test)] #[path = "<dir>/<name>.rs"] mod <name>;` where the literal
+/// path matches the actual child file verbatim).
+fn is_test_only_module_path(source: &Path, crate_src: &Path) -> bool {
+    let mut cur = source;
+    while cur != crate_src {
+        if is_test_only_module_file(cur) {
+            return true;
+        }
+        if let (Some(stem), Some(dir)) = (cur.file_stem().and_then(OsStr::to_str), cur.parent())
+            && !matches!(stem, "mod" | "lib" | "main")
+            && let Some(dir_name) = dir.file_name().and_then(OsStr::to_str)
+        {
+            let expected_path = format!("{dir_name}/{stem}.rs");
+            let sibling_parent = dir.with_extension("rs");
+            if fs::read_to_string(&sibling_parent).is_ok_and(|text| {
+                ledger::declares_test_only_module_with_path(&text, stem, Some(&expected_path))
+            }) {
+                return true;
+            }
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    false
+}
+
+/// FLN-STRUCT-043 — enforce Rule D2 subprocess spawn confinement across all
+/// non-Tribunal, non-tool production crates in the workspace (bead `fln-7k0`).
+fn audit_d2_subprocess_spawn_confinement(
+    root: &Path,
+    on_disk: &BTreeMap<&str, &DiscoveredCrate>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    for (crate_name, c) in on_disk {
+        if c.rel.starts_with("tools/") || D2_SPAWN_EXEMPT_CRATES.contains(crate_name) {
+            continue;
+        }
+        let src = c.dir.join("src");
+        let mut sources = Vec::new();
+        collect_rs_files(&src, &mut sources)?;
+        for source in sources {
+            let source_rel = source
+                .strip_prefix(root)
+                .unwrap_or(&source)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if D2_SUBPROCESS_SPAWN_ALLOWLIST.contains(&source_rel.as_str()) {
+                continue;
+            }
+            if is_test_only_module_path(&source, &src) {
+                continue;
+            }
+            let Some(text) = read_governed(&source, &source_rel, findings) else {
+                continue;
+            };
+            for site in ledger::process_spawn_sites(&text) {
+                findings.push(Finding {
+                    code: "FLN-STRUCT-043",
+                    path: format!("{source_rel}:{}", site.line),
+                    detail: format!(
+                        "Rule D2 subprocess spawn confinement violation (`{}`): production \
+                         external-tool spawns must route exclusively through \
+                         `crates/fln-lake/src/d2_capsule.rs` (allowlist: {})",
+                        site.shape,
+                        D2_SUBPROCESS_SPAWN_ALLOWLIST.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// FLN-STRUCT-042 — the independent checker's reading-path guard is missing,
+/// cannot run, or no longer measures the read path (bead `franken_lean-z8j.1.14`).
+///
+/// Whether the checker's `.olean` input path can call the primary's decoder is a
+/// call-graph property, and this file cannot measure it. The measurement is
+/// `CHECKER_READING_GUARD`: it reads the functions the linker kept in
+/// `checker-reader-probe`, whose only workspace reference is
+/// `fln::independent_reading`, and refuses any outside the checker's own reader.
+/// What this rule decides is that the measurement still runs and still points at
+/// that path:
+///
+/// * the test file exists, and its guard function is a `#[test]` with no other
+///   attribute but `doc`, so no `ignore`, `should_panic`, `cfg` or `cfg_attr`;
+/// * the file has no inner `cfg` or `cfg_attr`, which could compile it out whole;
+/// * the guard function's own body names the probe, the read path's root and the
+///   reader as code;
+/// * that body has no `return`, no environment read (`var`, `var_os`, `vars`,
+///   `vars_os`, `option_env!`) and no `exit`: the runtime forms of `#[ignore]`;
+/// * the probe refers to `fln::independent_reading` as code.
+///
+/// Comments do not count for any of these. What stays outside a lexical rule: a
+/// skip routed through a helper function, where the body's code is wrapped in a
+/// condition the helper computes, reads as ordinary control flow. The manifest cannot switch the test off
+/// unseen either: `manifest::parse` refuses `[[test]]` tables and `autotests`.
+/// The rule applies wherever `fln-checker` exists, the crate whose independent
+/// reading the guard measures.
+fn audit_checker_reading_guard(root: &Path, findings: &mut Vec<Finding>) {
+    if !root.join("crates/fln-checker").is_dir() {
+        return;
+    }
+    let mut refuse = |path: &str, detail: String| {
+        findings.push(Finding {
+            code: "FLN-STRUCT-042",
+            path: path.to_string(),
+            detail,
+        });
+    };
+    match fs::read_to_string(root.join(CHECKER_READING_GUARD)) {
+        Err(error) => refuse(
+            CHECKER_READING_GUARD,
+            format!(
+                "the independent checker's reading-path guard cannot be read ({error}), so \
+                 nothing measures whether the checker's .olean input path reaches the \
+                 primary's decoder"
+            ),
+        ),
+        Ok(text) => {
+            let definitions = ledger::fn_attribute_names(&text, CHECKER_READING_GUARD_FN);
+            if definitions.is_empty() {
+                refuse(
+                    CHECKER_READING_GUARD,
+                    format!("the guard function `{CHECKER_READING_GUARD_FN}` is not defined"),
+                );
+            }
+            for attributes in &definitions {
+                if !attributes.iter().any(|name| name == "test") {
+                    refuse(
+                        CHECKER_READING_GUARD,
+                        format!(
+                            "`{CHECKER_READING_GUARD_FN}` is not a #[test], so `cargo test` \
+                             never runs it"
+                        ),
+                    );
+                }
+                let others: Vec<&str> = attributes
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !matches!(*name, "test" | "doc"))
+                    .collect();
+                if !others.is_empty() {
+                    refuse(
+                        CHECKER_READING_GUARD,
+                        format!(
+                            "`{CHECKER_READING_GUARD_FN}` carries #[{}], which can stop it \
+                             running or invert its verdict; the guard takes #[test] alone",
+                            others.join("], #[")
+                        ),
+                    );
+                }
+            }
+            let inner: Vec<String> = ledger::inner_attribute_names(&text)
+                .into_iter()
+                .filter(|name| matches!(name.as_str(), "cfg" | "cfg_attr"))
+                .collect();
+            if !inner.is_empty() {
+                refuse(
+                    CHECKER_READING_GUARD,
+                    format!(
+                        "the guard file carries #![{}], which can compile the whole test out",
+                        inner.join("], #![")
+                    ),
+                );
+            }
+            for body in ledger::fn_bodies(&text, CHECKER_READING_GUARD_FN) {
+                let literals = ledger::string_literals(body);
+                for name in CHECKER_READING_GUARD_NAMES {
+                    if !literals.iter().any(|literal| literal == name) {
+                        refuse(
+                            CHECKER_READING_GUARD,
+                            format!(
+                                "the guard function no longer names `{name}` in code, so it \
+                                 may measure another binary or pass on an empty scan"
+                            ),
+                        );
+                    }
+                }
+                let skips = ledger::identifier_sites(body, &CHECKER_READING_GUARD_SKIPS);
+                if !skips.is_empty() {
+                    refuse(
+                        CHECKER_READING_GUARD,
+                        format!(
+                            "`{CHECKER_READING_GUARD_FN}` uses {}, which can end it before the \
+                             scan and pass with nothing measured; the guard runs unconditionally",
+                            skips
+                                .iter()
+                                .map(|site| format!("`{}`", site.name))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    match fs::read_to_string(root.join(CHECKER_READING_PROBE)) {
+        Err(error) => refuse(
+            CHECKER_READING_PROBE,
+            format!(
+                "the checker-reader probe cannot be read ({error}), so the guard has no \
+                 linked binary to measure"
+            ),
+        ),
+        Ok(text) => {
+            if !ledger::path_occurs(&text, &["fln", "independent_reading"]) {
+                refuse(
+                    CHECKER_READING_PROBE,
+                    "the probe does not refer to `fln::independent_reading` in code, so the \
+                     functions the linker keeps in it are not the checker's read path"
+                        .to_string(),
+                );
+            }
         }
     }
 }
@@ -1683,6 +2002,9 @@ fn validate_constitutional_baseline(g: &GraphFile, findings: &mut Vec<Finding>) 
     }
     let allowed_suite: BTreeSet<&str> = BTreeSet::from([
         "asupersync",
+        "franken-decision",
+        "franken-evidence",
+        "franken-kernel",
         "fsqlite",
         "franken_networkx",
         "frankensearch",
@@ -1690,7 +2012,22 @@ fn validate_constitutional_baseline(g: &GraphFile, findings: &mut Vec<Finding>) 
         "franken_markdown",
         "fmd-font",
         "fmd-math",
-        "fastmcp_rust",
+        // The fastmcp_rust repository's packages (plan §21.2 admits the repository). This list
+        // named a package `fastmcp_rust`, which no manifest declares: the repository is
+        // `fastmcp_rust`, its packages are `fastmcp-*`. Admitting the real names changes no
+        // repository's membership. `fastmcp-client` and `fastmcp-console` are locked but never
+        // compiled by FrankenLean: fastmcp-server forwards `legacy-2024-11-05` to them through
+        // weak `dep?/feature` edges, and Cargo records weakly referenced optional packages in the
+        // lockfile.
+        "fastmcp-core",
+        "fastmcp-protocol",
+        "fastmcp-transport",
+        "fastmcp-server",
+        "fastmcp-client",
+        "fastmcp-console",
+        // asupersync's own proc-macro package, in the same pinned repository as asupersync;
+        // fastmcp enables asupersync's `proc-macros` feature.
+        "asupersync-macros",
         "atp",
         "frankentorch",
         "franken_node",
@@ -1748,9 +2085,11 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
     let root_manifest_path = root.join("Cargo.toml");
     let root_manifest_text = fs::read_to_string(&root_manifest_path)
         .map_err(|error| format!("cannot read root Cargo.toml: {error}"))?;
-    match manifest::parse_workspace_members(&root_manifest_text, "Cargo.toml") {
-        Ok(members) => {
-            let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+    // `[patch.crates-io]` entries are admitted by the grammar only; `lockfile::audit` binds each
+    // one to a SUITE.lock crate row and its pinned path, and refuses everything else there.
+    match manifest::parse_root_manifest(&root_manifest_text, "Cargo.toml") {
+        Ok(root_manifest) => {
+            let actual: BTreeSet<&str> = root_manifest.members.iter().map(String::as_str).collect();
             let expected = BTreeSet::from(["crates/*", "tools/*"]);
             if actual != expected {
                 findings.push(Finding {
@@ -2630,6 +2969,9 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
             let Some(text) = read_governed(&source, &source_rel, &mut findings) else {
                 continue;
             };
+            if is_test_only_module_file(&source) {
+                continue;
+            }
             audit_declaration_admission_surface(
                 ledger::release_authority_source(&text),
                 &source_rel,
@@ -2639,6 +2981,8 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
     }
 
     audit_python_import_shadowing(root, &mut findings);
+    audit_checker_reading_guard(root, &mut findings);
+    audit_d2_subprocess_spawn_confinement(root, &on_disk, &mut findings)?;
 
     // ---- line-count covenants ----------------------------------------------------------
     let mut covenants: Vec<CovenantFact> = Vec::new();

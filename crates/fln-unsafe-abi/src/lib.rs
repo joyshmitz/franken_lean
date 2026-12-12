@@ -45,6 +45,9 @@
 //! * mpz arithmetic — the fln-bignum shim (Crucible workstream).
 
 #![deny(unsafe_code)]
+// This crate owns the standard C math symbols. LLVM must call those definitions,
+// rather than replace calls with its platform-libm constants or intrinsics.
+#![no_builtins]
 // D3's SAFETY-note half, now enforced here as it already was in the other two boundary
 // crates (bead franken_lean-d3-safety-note-unenforced-cdbg). The 28 sites this crate
 // carried are written; the waiver that stood here is discharged rather than moved.
@@ -67,7 +70,7 @@ compile_error!(
 );
 
 mod contract;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod door;
 mod export;
 mod fs;
@@ -76,11 +79,14 @@ mod layout;
 mod libm_symbols;
 mod membrane;
 mod object;
+pub mod plugin;
+pub mod process;
 pub mod rc;
 pub mod shadow;
 mod stdio;
 mod tagged;
 mod task_manager;
+pub mod vm_trampoline;
 
 /// Read this runtime thread's allocation-linked heartbeat counter.
 ///
@@ -96,6 +102,19 @@ pub fn allocation_heartbeats() -> u64 {
 /// advance the installed value with wrapping `u64` arithmetic.
 pub fn set_allocation_heartbeats(count: u64) {
     membrane::set_heartbeats(count);
+}
+
+/// Report a nonfatal language panic using the same stderr stream, backtrace,
+/// and process policy as the exported runtime. Fatal runtime policies may exit
+/// or abort; this function never manufactures a language value or proof.
+pub fn report_panic(message: &[u8]) {
+    export::panic_impl(message, false);
+}
+
+/// Write one debugging line to the thread-current Lean stderr stream.
+/// Continuation execution belongs to the caller's execution engine.
+pub fn trace_message(message: &[u8]) {
+    export::dbg_eprintln(message);
 }
 
 #[cfg(test)]

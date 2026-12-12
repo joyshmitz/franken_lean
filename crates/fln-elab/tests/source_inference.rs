@@ -112,7 +112,7 @@ fn nested_calls_share_expected_types_without_sharing_fresh_holes() {
 }
 #[test]
 fn inferred_let_binders_receive_the_instantiated_dependent_result() {
-    let result = accepted("def local : Nat := let x := polyId 9; polyId x", &env());
+    let result = accepted("def loc : Nat := let x := polyId 9; polyId x", &env());
     let ExprNode::LetE { type_, .. } = result.value.node() else {
         panic!("let expected");
     };
@@ -133,21 +133,46 @@ fn expected_result_infers_an_implicit_with_no_explicit_value_argument() {
             is_unsafe: false,
         }),
     );
-    let result = accepted("def picked : Nat := choose", &env);
+    // The axiom isolates expected-type inference, not executable choice.
+    // Preserve that inference test while checking its compilation boundary.
+    assert!(matches!(
+        check_definition_source(b"def picked : Nat := choose", &env, budget()),
+        Err(DefinitionFrontendError::Elaborate(NatDefinitionElabError::Inference(
+            fln_elab::source::SourceInferenceError::NoncomputableDependency(name)
+        ))) if name == n("choose")
+    ));
+    let result = accepted("noncomputable def picked : Nat := choose", &env);
     assert_eq!(
         result.value,
         Expr::app(Expr::const_(n("choose"), vec![]), nat())
     );
 }
 #[test]
-fn wrong_closed_result_still_receives_the_ordinary_kernel_rejection() {
+fn wrong_closed_result_receives_a_concrete_conversion_rejection() {
     let env = env();
-    let result = check_definition_source(b"def bad : Nat := polyId Nat", &env, budget()).unwrap();
+    // `polyId Type : Type 1` under `Type`: the closed conversion query now
+    // preserves its concrete refusal before constructing a bad declaration.
+    // An unsupported equation or resource stop is not this negative answer.
     assert!(matches!(
-        result.outcome,
-        Outcome::Complete(Verdict::Rejected { .. })
+        check_definition_source(b"def bad : Type := polyId Type", &env, budget()),
+        Err(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::ConversionRefused(verdict)
+            )
+        )) if matches!(*verdict, Verdict::Rejected {
+            class: fln_kernel::verdict::RejectClass::NotDefEq, ..
+        })
     ));
-    assert_eq!(check(&env, &result.declaration, budget()), result.outcome);
+    // `polyId Nat : Type` under `Nat` is rigidly not `Nat`: refused while elaborating, as
+    // the pin refuses it (fln-azxg).
+    assert!(matches!(
+        check_definition_source(b"def bad : Nat := polyId Nat", &env, budget()),
+        Err(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::TypeMismatch { .. }
+            )
+        ))
+    ));
 }
 #[test]
 fn unresolved_implicit_is_not_defaulted_or_published() {
@@ -202,4 +227,243 @@ fn query_entry_points_use_the_same_native_inference() {
             Outcome::Complete(Verdict::Accepted { .. })
         ));
     }
+}
+
+#[test]
+fn source_defined_implicit_identity_is_usable_by_the_next_declaration() {
+    let environment = env();
+    let identity = accepted("def identity {a : Type} (x : a) : a := x", &environment);
+    assert!(matches!(
+        identity.base.type_.node(),
+        ExprNode::ForallE {
+            binder_info: BinderInfo::Implicit,
+            ..
+        }
+    ));
+    let environment = publish(&environment, Declaration::Defn(identity));
+    let answer = accepted("def answer := identity 42", &environment);
+    assert_eq!(answer.base.type_, nat());
+    assert_eq!(
+        answer.value,
+        Expr::app(
+            Expr::app(Expr::const_(n("identity"), vec![]), nat()),
+            num(42)
+        )
+    );
+}
+
+#[test]
+fn strict_implicit_source_binders_are_inserted_before_explicit_arguments() {
+    let environment = env();
+    let identity = accepted("def strict ⦃a : Type⦄ (x : a) : a := x", &environment);
+    assert!(matches!(
+        identity.base.type_.node(),
+        ExprNode::ForallE {
+            binder_info: BinderInfo::StrictImplicit,
+            ..
+        }
+    ));
+    let environment = publish(&environment, Declaration::Defn(identity));
+    assert_eq!(
+        accepted("def value := strict 17", &environment).base.type_,
+        nat()
+    );
+}
+
+#[test]
+fn source_placeholder_type_argument_is_solved_by_a_later_argument() {
+    let environment = env();
+    let identity = accepted("def explicit (a : Type) (x : a) : a := x", &environment);
+    let environment = publish(&environment, Declaration::Defn(identity));
+    let result = accepted("def inferred := explicit _ 37", &environment);
+    assert_eq!(
+        result.value,
+        Expr::app(
+            Expr::app(Expr::const_(n("explicit"), vec![]), nat()),
+            num(37)
+        )
+    );
+}
+
+#[test]
+fn dependent_function_types_and_local_let_ascriptions_are_checked() {
+    let environment = env();
+    accepted(
+        "def apply {a b : Type} (f : a -> b) (x : a) : b := f x",
+        &environment,
+    );
+    accepted(
+        "def localType (a : Type) (x : a) : a := let y : a := x; y",
+        &environment,
+    );
+    accepted(
+        "def function (f : Nat → Nat) : Nat → Nat := f",
+        &environment,
+    );
+    accepted("def proposition (p : Prop) (h : p) : p := h", &environment);
+}
+
+#[test]
+fn unresolved_holes_in_unused_parameter_domains_are_still_refused() {
+    let environment = env();
+    assert!(
+        check_definition_source(b"def wrong (x : _) : Nat := 0", &environment, budget()).is_err()
+    );
+    assert!(
+        check_definition_source(b"def wrong : Nat := polyId _", &environment, budget()).is_err()
+    );
+    assert!(
+        check_definition_source(b"def wrong (x : 1) : Nat := 0", &environment, budget()).is_err()
+    );
+}
+
+#[test]
+fn dependent_source_syntax_retains_original_bytes() {
+    let source = "def id {α : Type} (f : α → α) (x : α) : α := f x\r\n";
+    let parsed = fln_parse::parse_definition(source.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+    assert_eq!(
+        parsed.reconstruct_normalized().unwrap(),
+        source.replace("\r\n", "\n").as_bytes()
+    );
+}
+
+#[test]
+fn implicit_type_arguments_may_be_functions_not_just_scalar_names() {
+    let environment = env();
+    accepted(
+        "def higher (f : Nat -> Nat) : Nat -> Nat := polyId f",
+        &environment,
+    );
+    accepted(
+        "def higherCall (f : Nat -> Nat) : Nat := (polyId f) 5",
+        &environment,
+    );
+}
+
+#[test]
+fn escaped_keywords_resolve_as_identifiers_not_as_universes_or_holes() {
+    let environment = env();
+    for keyword in ["Type", "Prop", "_"] {
+        let source = format!("def «{keyword}» : Nat := 7");
+        let declaration = accepted(&source, &environment);
+        let environment = publish(&environment, Declaration::Defn(declaration));
+        let usage = format!("def result : Nat := «{keyword}»");
+        assert_eq!(
+            accepted(&usage, &environment).value,
+            Expr::const_(n(keyword), vec![])
+        );
+    }
+}
+
+#[test]
+fn lambda_binders_receive_expected_domains() {
+    let result = accepted("def identity : Nat -> Nat := fun x => x", &env());
+    let ExprNode::Lam {
+        binder_type, body, ..
+    } = result.value.node()
+    else {
+        panic!("lambda expected");
+    };
+    assert_eq!(binder_type, &nat());
+    assert_eq!(body, &b(0));
+}
+
+#[test]
+fn explicit_lambda_binders_consume_expected_implicit_parameters() {
+    let result = accepted(
+        "def identity : {A : Type} -> A -> A := @fun A x => x",
+        &env(),
+    );
+    assert_eq!(
+        result.value,
+        Expr::lam(
+            n("A"),
+            Expr::sort(Level::one()),
+            Expr::lam(n("x"), b(0), b(0), BinderInfo::Default),
+            BinderInfo::Default,
+        )
+    );
+}
+
+#[test]
+fn explicit_lambda_calls_still_insert_written_implicit_arguments() {
+    let result = accepted(
+        "def answer : Nat := (@fun {A : Type} (x : A) => x) 37",
+        &env(),
+    );
+    assert_eq!(result.base.type_, nat());
+}
+
+#[test]
+fn explicit_lambda_markers_do_not_suppress_nested_implicit_lambdas() {
+    let result = accepted(
+        "def nested : {A : Type} -> ({B : Type} -> B -> B) := @fun A => fun x => x",
+        &env(),
+    );
+    let ExprNode::Lam {
+        body, binder_info, ..
+    } = result.value.node()
+    else {
+        panic!("explicit outer lambda expected");
+    };
+    assert_eq!(*binder_info, BinderInfo::Default);
+    let ExprNode::Lam {
+        body, binder_info, ..
+    } = body.node()
+    else {
+        panic!("nested implicit lambda expected");
+    };
+    assert_eq!(*binder_info, BinderInfo::Implicit);
+    let ExprNode::Lam {
+        binder_type, body, ..
+    } = body.node()
+    else {
+        panic!("nested value lambda expected");
+    };
+    assert_eq!(binder_type, &b(0));
+    assert_eq!(body, &b(0));
+}
+
+#[test]
+fn lambda_application_infers_an_unannotated_domain() {
+    let result = accepted("def answer := (fun x => x) 37", &env());
+    assert_eq!(result.base.type_, nat());
+}
+#[test]
+fn nested_lambda_binders_are_closed_capture_avoidantly() {
+    let result = accepted("def first : Nat -> Nat -> Nat := fun x y => x", &env());
+    let ExprNode::Lam { body, .. } = result.value.node() else {
+        panic!("outer lambda");
+    };
+    let ExprNode::Lam { body, .. } = body.node() else {
+        panic!("inner lambda");
+    };
+    assert_eq!(body, &b(1));
+    accepted("def inner : Nat -> Nat := fun x => (fun y => x) 0", &env());
+}
+#[test]
+fn unicode_lambdas_and_nested_calls_preserve_expected_types() {
+    accepted("def identity : Nat → Nat := λ x ↦ polyId x", &env());
+}
+#[test]
+fn higher_order_arguments_can_be_source_lambdas() {
+    let env = env();
+    let apply = accepted("def apply (f : Nat -> Nat) (x : Nat) : Nat := f x", &env);
+    let env = publish(&env, Declaration::Defn(apply));
+    accepted("def answer := apply (fun x => polyId x) 37", &env);
+}
+#[test]
+fn a_bare_unconstrained_lambda_does_not_get_a_guessed_domain() {
+    assert!(matches!(
+        check_definition_source(b"def unknown := fun x => x", &env(), budget()),
+        Err(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(_)
+        ))
+    ));
+}
+#[test]
+fn lambda_scope_restoration_preserves_outer_bindings() {
+    accepted("def shadow (x : Nat) : Nat -> Nat := fun x => x", &env());
+    accepted("def shadow : Nat -> Nat := let x := 7; fun x => x", &env());
 }

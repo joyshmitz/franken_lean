@@ -120,6 +120,7 @@ D3_ATTR_PATTERN='^[[:space:]]*#![[:space:]]*\[[[:space:]]*forbid[[:space:]]*\([^
 
 say() { printf 'projection-guard: %s\n' "$1" >&2; }
 coverage_say() { printf 'verification-coverage-guard: %s\n' "$1" >&2; }
+transition_say() { printf 'tracker-transition-guard: %s\n' "$1" >&2; }
 d3_say() { printf 'd3-root-attr-guard: %s\n' "$1" >&2; }
 
 # This hook is reached through core.hooksPath, which makes git ignore
@@ -128,6 +129,11 @@ d3_say() { printf 'd3-root-attr-guard: %s\n' "$1" >&2; }
 # disables another guard is worse than no guard. So every passing path runs it.
 pass() {
     local chained='.git/hooks/pre-commit'
+    # Under pre-merge-commit (FLN_HOOK_MODE=merge) the hook git would otherwise
+    # have run is .git/hooks/pre-merge-commit, so that is the one to chain.
+    if [ "${FLN_HOOK_MODE:-}" = merge ]; then
+        chained='.git/hooks/pre-merge-commit'
+    fi
     if [ -x "$chained" ] && ! [ "$chained" -ef "${BASH_SOURCE[0]}" ]; then
         exec "$chained" "$@"
     fi
@@ -171,6 +177,19 @@ coverage_refuse() {
     exit 1
 }
 
+transition_refuse() {
+    transition_say "REFUSED — $1"
+    transition_say ''
+    transition_say 'A tracker commit or merge may not introduce duplicate comment ids (within'
+    transition_say 'a bead or across beads) and may not silently reopen a closed bead without'
+    transition_say 'advancing updated_at and adding a comment explaining the reopen'
+    transition_say '(bead fln-beads-stale-merge-guard-xzxt).'
+    transition_say ''
+    transition_say 'If this came from a stale-lineage sync merge, re-import from origin instead:'
+    transition_say '  br sync --import-only'
+    exit 1
+}
+
 path_changes_in_prospective_tree() {
     local path=$1
     if git rev-parse --verify --quiet HEAD >/dev/null; then
@@ -185,6 +204,123 @@ path_changes_in_prospective_tree() {
 
 repo_root=$(git rev-parse --show-toplevel) || undecided 'not inside a git work tree'
 cd "$repo_root" || undecided "cannot enter $repo_root"
+
+# ---- rustfmt on the prospective tree ----------------------------------------
+# Bead fln-fmt-check-at-commit-time-ofo5. product-gate's first stage is
+# `cargo fmt --check`, and when it fails clippy and every workspace test are
+# skipped for everyone. From 2026-10-07 23:36Z to 2026-10-13 that stage failed on
+# every run, so main executed no workspace test for about 5.5 days. 0e173336
+# reformatted 20 files; two commits in the next 20 minutes re-broke 4, and a merge
+# commit re-broke another. A check that runs after the push is read by nobody in
+# time. This one runs at the moment of the mistake, for the author.
+#
+# What it judges, and why each detail matters:
+#   * The PROSPECTIVE blob of every .rs file the commit adds or modifies under
+#     crates/ or tools/, read from git's index (`git cat-file blob :<path>`). That
+#     is what lands, including under `git commit -o`, where git hands the hook a
+#     temporary index built from the working tree.
+#   * It formats the blob through stdin with the pinned toolchain's rustfmt and
+#     compares bytes. NOT `rustfmt --check` on stdin: measured with rustfmt
+#     1.10.0-nightly (2026-08-30), `--check` reading stdin prints the diff and
+#     EXITS 0, so its status would pass every file. NOT rustfmt on a path either:
+#     that recurses into out-of-line `mod` children and reports files the commit
+#     never touched.
+#   * In stdin mode rustfmt ignores rustfmt.toml's `format_generated_files =
+#     false`, so the `@generated` rule is applied here: a marker in the first five
+#     lines skips the file, as rustfmt itself would.
+#   * Scope is crates/ and tools/. Measured at f3eb2ee5 over all 1,726 tracked .rs
+#     files, the only other paths this check would flag were the copies under
+#     .github/patches/, which no cargo fmt run formats.
+#   * A blob rustfmt cannot parse is NOT refused, only named: cargo fmt formats
+#     only the module tree, so an unparseable file is either an orphan or a
+#     deliberately broken fixture, and in a real module the compiler refuses it
+#     anyway. That errs toward passing, as the D3 half does.
+#   * rustfmt missing from PATH refuses as COULD NOT DECIDE (exit 2): every pane
+#     has it, and passing would restore exactly the state this exists to end.
+#
+# Merge commits never run pre-commit: git runs pre-merge-commit. That hook execs
+# this one with FLN_HOOK_MODE=merge, so a merge is judged exactly as a commit is,
+# every half of this file included (the prospective tree is the index git builds
+# for the merge). Two measured reasons, both from 2026-10-13: unformatted code
+# reached main through a merge (9e3bdcb3), and merge 708d616b took one parent's
+# ci/VERIFICATION_MANIFEST.jsonl wholesale, dropping 8 rows and keeping an unsorted
+# one, which left main's manifest invalid until 68c28615 repaired it.
+RUSTFMT_SCOPE_PATTERN='^(crates|tools)/.*\.rs$'
+rustfmt_say() { printf 'rustfmt-guard: %s\n' "$1" >&2; }
+
+rustfmt_changed_files() {
+    if git rev-parse --verify --quiet HEAD >/dev/null; then
+        git diff --cached --name-only --no-renames --diff-filter=AM HEAD
+    else
+        git ls-files --cached
+    fi
+}
+
+rustfmt_guard() {
+    local candidates path workdir input output rustfmt_head unformatted='' unjudged=''
+    local -a config_args=()
+    candidates=$(rustfmt_changed_files | grep -E "$RUSTFMT_SCOPE_PATTERN" || true)
+    [ -n "$candidates" ] || return 0
+    if ! command -v rustfmt >/dev/null 2>&1; then
+        rustfmt_say 'COULD NOT DECIDE — this commit changes .rs files and no rustfmt is on PATH.'
+        rustfmt_say 'Refusing rather than passing: an unformatted file stops product-gate at its'
+        rustfmt_say 'first stage, before clippy or any test runs. Install the pinned toolchain'
+        rustfmt_say "(rust-toolchain.toml lists rustfmt) or re-run with --no-verify and say why."
+        exit 2
+    fi
+    workdir=$(mktemp -d "${TMPDIR:-/tmp}/fln-rustfmt-guard.XXXXXXXX") || {
+        rustfmt_say 'COULD NOT DECIDE — cannot create a scratch directory'
+        exit 2
+    }
+    input="$workdir/input.rs"
+    output="$workdir/output.rs"
+    # The prospective rustfmt.toml, so a commit that changes the configuration is
+    # judged under the configuration it lands.
+    if git cat-file -e ':rustfmt.toml' 2>/dev/null; then
+        git cat-file blob ':rustfmt.toml' > "$workdir/rustfmt.toml"
+        config_args=(--config-path "$workdir/rustfmt.toml")
+    fi
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if ! git cat-file blob ":$path" > "$input" 2>/dev/null; then
+            unjudged="${unjudged}    ${path} (prospective blob unreadable)"$'\n'
+            continue
+        fi
+        # A variable, not `head | grep -q`: under pipefail that pipeline races on
+        # SIGPIPE exactly as the D3 half below documents.
+        rustfmt_head=$(head -n 5 "$input")
+        if [[ "$rustfmt_head" == *@generated* ]]; then
+            continue
+        fi
+        if ! rustfmt --edition 2024 "${config_args[@]}" --emit stdout < "$input" > "$output" 2>/dev/null; then
+            unjudged="${unjudged}    ${path} (rustfmt could not parse it)"$'\n'
+            continue
+        fi
+        if ! cmp -s "$input" "$output"; then
+            unformatted="${unformatted}    ${path}"$'\n'
+        fi
+    done <<< "$candidates"
+    rm -f "$input" "$output" "$workdir/rustfmt.toml"
+    rmdir "$workdir" 2>/dev/null || true
+    if [ -n "$unjudged" ]; then
+        rustfmt_say 'not judged here (erring toward passing; product-gate still formats the module tree):'
+        printf '%s' "$unjudged" >&2
+    fi
+    if [ -n "$unformatted" ]; then
+        rustfmt_say 'REFUSED — rustfmt would reformat these files as this commit writes them:'
+        printf '%s' "$unformatted" >&2
+        rustfmt_say ''
+        rustfmt_say "product-gate's first stage is \`cargo fmt --check\`. An unformatted file there"
+        rustfmt_say 'skips clippy and every workspace test for every pane until someone reformats it'
+        rustfmt_say '(bead fln-fmt-check-at-commit-time-ofo5).'
+        rustfmt_say ''
+        rustfmt_say 'Fix: format exactly these files (never their submodules), then commit again:'
+        rustfmt_say "  rustfmt --edition 2024 --unstable-features --skip-children $(printf '%s' "$unformatted" | tr -s ' \n' ' ')"
+        exit 1
+    fi
+}
+
+rustfmt_guard
 
 # ---- D3 crate-root attribute ------------------------------------------------
 # Deliberately BEFORE the projection half's early exit. A commit that adds a
@@ -292,6 +428,50 @@ verification_manifest_changed=false
 verification_validator_changed=false
 if path_changes_in_prospective_tree "$SOURCE_RELATIVE"; then
     source_changed=true
+fi
+
+# Collect every secondary merge parent SHA. Two git paths exist:
+#   * post-conflict / `--no-commit` merge (`git commit`): `.git/MERGE_HEAD` exists;
+#   * clean auto-merge (`git merge` / `git merge -s ours` running pre-merge-commit):
+#     git has not yet written `.git/MERGE_HEAD`, and instead exports each merged
+#     head as `GITHEAD_<oid>=<name>` in the hook environment.
+merge_parents=()
+collect_merge_parents() {
+    local merge_head_file sha var seen_list=' '
+    merge_head_file=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)
+    if [ -n "$merge_head_file" ] && [ -f "$merge_head_file" ]; then
+        while IFS= read -r sha; do
+            [ -n "$sha" ] || continue
+            if [[ "$seen_list" != *" $sha "* ]]; then
+                seen_list="${seen_list}${sha} "
+                merge_parents+=("$sha")
+            fi
+        done < "$merge_head_file"
+    fi
+    for var in "${!GITHEAD_@}"; do
+        sha="${var#GITHEAD_}"
+        if [[ "$sha" =~ ^[0-9a-f]{40,64}$ ]] \
+            && git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            if [[ "$seen_list" != *" $sha "* ]]; then
+                seen_list="${seen_list}${sha} "
+                merge_parents+=("$sha")
+            fi
+        fi
+    done
+}
+collect_merge_parents
+
+# During a merge, a stale-ours resolution leaves the staged tracker byte-identical
+# to HEAD while silently reverting closed beads from a merged parent (a6520040
+# shape). Treat any difference against a merge parent as a prospective tracker
+# change so the transition guard still inspects it.
+if [ "$source_changed" = false ] && [ "${#merge_parents[@]}" -gt 0 ]; then
+    for merge_parent in "${merge_parents[@]}"; do
+        if ! git diff --cached --quiet "$merge_parent" -- "$SOURCE_RELATIVE" 2>/dev/null; then
+            source_changed=true
+            break
+        fi
+    done
 fi
 if path_changes_in_prospective_tree "$VERIFICATION_MANIFEST_RELATIVE"; then
     verification_manifest_changed=true
@@ -413,6 +593,9 @@ coverage_scratch=$(mktemp -d "${TMPDIR:-/tmp}/fln-verification-coverage-guard.XX
     || undecided 'cannot create a verification-coverage scratch directory'
 
 coverage_cleanup() {
+    if [ "${#transition_temp_files[@]}" -gt 0 ]; then
+        rm -f -- "${transition_temp_files[@]}" >/dev/null 2>&1 || true
+    fi
     rm -f -- \
         "$coverage_scratch/$SOURCE_RELATIVE" \
         "$coverage_scratch/$VERIFICATION_MANIFEST_RELATIVE" \
@@ -423,6 +606,7 @@ coverage_cleanup() {
         "$coverage_scratch/scripts" \
         "$coverage_scratch" >/dev/null 2>&1 || true
 }
+transition_temp_files=()
 trap coverage_cleanup EXIT
 
 mkdir -p -- \
@@ -448,6 +632,51 @@ coverage_output=$(
 ) || coverage_status=$?
 if [ "$coverage_status" -ne 0 ]; then
     coverage_refuse "prospective verification coverage is invalid (exit ${coverage_status}): ${coverage_output}"
+fi
+
+# --- fln-beads-stale-merge-guard-xzxt: tracker transition guard --------------
+# Runs against HEAD and every MERGE_HEAD parent so a stale-lineage merge (such
+# as a6520040, where HEAD was stale and MERGE_HEAD held the closed beads) cannot
+# duplicate comment ids or silently reopen closed beads.
+if [ "$source_changed" = true ]; then
+    transition_parent_args=()
+    if git rev-parse --verify --quiet HEAD >/dev/null \
+        && git cat-file -e "HEAD:$SOURCE_RELATIVE" 2>/dev/null; then
+        head_tracker_file="$coverage_scratch/parent-head.jsonl"
+        git cat-file blob "HEAD:$SOURCE_RELATIVE" > "$head_tracker_file" \
+            || undecided "cannot read HEAD:$SOURCE_RELATIVE"
+        transition_temp_files+=("$head_tracker_file")
+        transition_parent_args+=(--parent "HEAD=$head_tracker_file")
+    fi
+    if [ "${#merge_parents[@]}" -gt 0 ]; then
+        merge_idx=0
+        for merge_parent in "${merge_parents[@]}"; do
+            if git cat-file -e "${merge_parent}:$SOURCE_RELATIVE" 2>/dev/null; then
+                merge_tracker_file="$coverage_scratch/parent-merge-${merge_idx}.jsonl"
+                git cat-file blob "${merge_parent}:$SOURCE_RELATIVE" > "$merge_tracker_file" \
+                    || undecided "cannot read ${merge_parent}:$SOURCE_RELATIVE"
+                transition_temp_files+=("$merge_tracker_file")
+                transition_parent_args+=(--parent "MERGE_HEAD(${merge_parent:0:12})=$merge_tracker_file")
+                merge_idx=$((merge_idx + 1))
+            fi
+        done
+    fi
+    transition_status=0
+    transition_output=$(
+        python3 -I -S "$coverage_scratch/$VERIFICATION_VALIDATOR_RELATIVE" \
+            validate-tracker-transition \
+            --beads "$coverage_scratch/$SOURCE_RELATIVE" \
+            "${transition_parent_args[@]}" 2>&1
+    ) || transition_status=$?
+    if [ "${#transition_temp_files[@]}" -gt 0 ]; then
+        rm -f -- "${transition_temp_files[@]}" >/dev/null 2>&1 || true
+        transition_temp_files=()
+    fi
+    case "$transition_status" in
+        0) ;;
+        1) transition_refuse "${transition_output}" ;;
+        *) undecided "tracker transition guard failed unexpectedly (exit ${transition_status}): ${transition_output}" ;;
+    esac
 fi
 
 # --- fln-ehb5: the granularity delta, judged on the PROSPECTIVE tree ----------

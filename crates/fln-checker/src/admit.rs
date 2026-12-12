@@ -95,10 +95,21 @@
 //! *outside* the engine: it calls the public [`infer_with`] and [`whnf_with`]
 //! entry points and never joins their recursion.
 
+#[cfg(test)]
+mod tests;
+mod uniform;
+mod universes;
+use universes::ReconstructionMode;
+
+// Motives and all constructor minors are shared by each mutual recursor.
+// Keep their quadratic reconstruction independently bounded. The pinned
+// stdlib's widest block is 21 families with its nested auxiliaries.
+const MAX_MUTUAL_TYPES: usize = 32;
+
 use crate::defeq::{
     DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide, DefEqStop,
     QuickDefEqBudget, QuickDefEqFault, QuickDefEqLimit, QuickDefEqSide, QuickDefEqStop,
-    def_eq_with,
+    def_eq_before_typed_with,
 };
 use crate::environment::{
     ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
@@ -277,6 +288,18 @@ pub enum AdmissionStop {
     },
 }
 
+impl AdmissionStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            AdmissionStop::DeclaredTypeInference { stop, .. }
+            | AdmissionStop::BodyTypeInference { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::DeclaredTypeSortWhnf { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::BodyConversion { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::Cancelled { .. } => None,
+        }
+    }
+}
+
 /// An invariant failure. Never a user diagnostic.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdmissionFault {
@@ -337,10 +360,12 @@ pub enum AdmissionFault {
 ///
 /// **The reference GATE stays keyed on the header, and that is deliberate and
 /// separate.** `admit` passes `InferenceMode::Checking { declaration_safety }`
-/// from the header, so a `Safe`-header declaration is checked with the gate ON
-/// even when its body marks it unsafe — otherwise a caller could unlock unsafe
-/// references by marking only the body, which is the mark the header does not
-/// advertise. So both keys are conservative, in opposite directions: the gate
+/// from the header (`reference_scope`), so a `Safe`-header declaration is checked
+/// with the unsafe gate ON even when its body marks it unsafe — otherwise a
+/// caller could unlock unsafe references by marking only the body, which is the
+/// mark the header does not advertise. (Partial exists only on the body, and it
+/// opens the partial gate only for a mutual-block member, as the pin's
+/// `add_mutual` does.) So both keys are conservative, in opposite directions: the gate
 /// takes the STRONGER claim about what the declaration may reference, and the
 /// quarantine takes the WEAKER claim about what may reference it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,7 +535,48 @@ pub fn admit_with(
     environment: &ConstantEnvironment,
     candidate: &ConstantEntry,
     budget: AdmissionBudget,
+    cancelled: impl FnMut() -> bool,
+) -> Verdict {
+    admit_scoped(environment, candidate, budget, cancelled, AddedAs::Lone)
+}
+
+/// Which pin entry point a declaration is checked as, which decides two things
+/// for a non-safe definition (fln-tio5). A lone one (`admit`) is the pin's
+/// `add_definition`: only an UNSAFE definition gets its own header in scope
+/// (vendored environment.cpp:163-178), and a partial `defnDecl` is checked by a
+/// default, safe type checker (lines 180-181), so it can neither refer to itself
+/// nor reference another partial constant. A mutual-block member (`admit_block`)
+/// is the pin's `add_mutual` (lines 224-257): the whole block, itself included, is
+/// in scope, and its header and body are checked at the block's safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddedAs {
+    Lone,
+    BlockMember,
+}
+
+/// The safety the pin's type checker runs at while checking `declaration`. The
+/// gate stays keyed on the header's STRONGER claim (see [`Quarantine`]): only an
+/// unsafe header unlocks unsafe references. Partial is marked on the body alone,
+/// and it unlocks partial references only inside a mutual block.
+fn reference_scope(declaration: &ConstantDeclaration, added_as: AddedAs) -> DefinitionSafety {
+    if declaration.safety() == ConstantSafety::Unsafe {
+        DefinitionSafety::Unsafe
+    } else if added_as == AddedAs::BlockMember
+        && declaration.definition_body().map(DefinitionBody::safety)
+            == Some(DefinitionSafety::Partial)
+    {
+        DefinitionSafety::Partial
+    } else {
+        DefinitionSafety::Safe
+    }
+}
+
+fn admit_scoped(
+    environment: &ConstantEnvironment,
+    candidate: &ConstantEntry,
+    budget: AdmissionBudget,
     mut cancelled: impl FnMut() -> bool,
+    added_as: AddedAs,
 ) -> Verdict {
     let name = candidate.name();
     let declaration = candidate.declaration();
@@ -540,11 +606,17 @@ pub fn admit_with(
     if cancelled() {
         return stopped(name, AdmissionPhase::DeclaredType);
     }
-    let declared =
-        match declared_type_is_a_type(environment, name, declaration, &budget, &mut cancelled) {
-            Ok(facts) => facts,
-            Err(verdict) => return verdict,
-        };
+    let declared = match declared_type_is_a_type_at(
+        environment,
+        name,
+        declaration,
+        reference_scope(declaration, added_as),
+        &budget,
+        &mut cancelled,
+    ) {
+        Ok(facts) => facts,
+        Err(verdict) => return verdict,
+    };
 
     // KR-973 and KR-974 — the terminal rule for this declaration's kind.
     if cancelled() {
@@ -557,6 +629,7 @@ pub fn admit_with(
         &declared,
         &budget,
         &mut cancelled,
+        added_as,
     )
 }
 
@@ -570,6 +643,12 @@ struct DeclaredTypeFacts {
     /// The declared type's own type reduced to `Sort u` with `u` normalizing to
     /// zero — i.e. the declared type is a `Prop`.
     is_proposition: bool,
+    explicit_universe: Option<u32>,
+    universe: WireLevel,
+    /// Context built for `declared_type_is_a_type_at`, carrying its populated
+    /// `WhnfMemo` and `reserved_local_names` so the body check reuses them
+    /// whenever the body checks in the exact same environment.
+    reusable_context: Option<InferenceContext>,
 }
 
 fn stopped(name: &WireName, phase: AdmissionPhase) -> Verdict {
@@ -605,10 +684,40 @@ fn first_repeated_level_parameter(
 /// is a term like `Sort 1` only after weak-head reduction, so a type whose
 /// well-formedness is hidden behind an unreduced application is judged on what it
 /// reduces to rather than on how it was written.
+/// The safety a declaration is checked at, which decides the definitions its
+/// checking may unfold, as the pin's `m_definition_safety` does.
+fn checking_scope(declaration: &ConstantDeclaration) -> DefinitionSafety {
+    if declaration.safety() == ConstantSafety::Unsafe {
+        DefinitionSafety::Unsafe
+    } else {
+        declaration
+            .definition_body()
+            .map_or(DefinitionSafety::Safe, DefinitionBody::safety)
+    }
+}
+
 fn declared_type_is_a_type(
     environment: &ConstantEnvironment,
     name: &WireName,
     declaration: &ConstantDeclaration,
+    budget: &AdmissionBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DeclaredTypeFacts, Verdict> {
+    declared_type_is_a_type_at(
+        environment,
+        name,
+        declaration,
+        reference_scope(declaration, AddedAs::Lone),
+        budget,
+        cancelled,
+    )
+}
+
+fn declared_type_is_a_type_at(
+    environment: &ConstantEnvironment,
+    name: &WireName,
+    declaration: &ConstantDeclaration,
+    scope: DefinitionSafety,
     budget: &AdmissionBudget,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DeclaredTypeFacts, Verdict> {
@@ -620,7 +729,7 @@ fn declared_type_is_a_type(
         declaration.level_parameters().to_vec(),
         environment.clone(),
     ) {
-        Ok(context) => context,
+        Ok(context) => context.admitting(checking_scope(declaration)),
         Err(refusal) => {
             return Err(Verdict::InternalFault(AdmissionFault::ContextUnbuildable {
                 name: name.clone(),
@@ -629,11 +738,31 @@ fn declared_type_is_a_type(
         }
     };
 
-    let type_of_type = match infer_with(
+    let mut facts = type_is_type_in_context(
+        name,
         declaration.type_(),
         &context,
+        scope,
+        budget,
+        cancelled,
+    )?;
+    facts.reusable_context = Some(context);
+    Ok(facts)
+}
+
+fn type_is_type_in_context(
+    name: &WireName,
+    type_: &WireExpr,
+    context: &InferenceContext,
+    safety: DefinitionSafety,
+    budget: &AdmissionBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DeclaredTypeFacts, Verdict> {
+    let type_of_type = match infer_with(
+        type_,
+        context,
         InferenceMode::Checking {
-            declaration_safety: declaration.safety(),
+            declaration_safety: safety,
         },
         budget.inference,
         &mut *cancelled,
@@ -671,7 +800,7 @@ fn declared_type_is_a_type(
         }
     };
 
-    reduces_to_a_sort(name, &type_of_type, &context, budget, cancelled)
+    reduces_to_a_sort(name, &type_of_type, context, budget, cancelled)
 }
 
 fn reduces_to_a_sort(
@@ -684,42 +813,50 @@ fn reduces_to_a_sort(
     if cancelled() {
         return Err(stopped(name, AdmissionPhase::DeclaredTypeSort));
     }
-    let reduced = match whnf_with(
-        type_of_type,
-        // The context that INFERRED the type, not one rebuilt from the same
-        // inputs: a second construction is free to drift from the real one, and
-        // reducing under a different environment than we inferred under is
-        // exactly the incoherence KR-972 exists to rule out.
-        context.reduction(),
-        budget.sort_whnf,
-        &mut *cancelled,
-    ) {
-        WhnfOutcome::Complete(result) => result.term,
-        // REPAIRED. This arm used to discard the refusal and report
-        // DeclaredTypeIsNotASort -- a false statement about the declaration for a
-        // cause that is actually malformed reduction input. See
-        // AdmissionRejection::DeclaredTypeReductionRefused.
-        WhnfOutcome::Refused(refusal) => {
-            return Err(Verdict::Rejected(
-                AdmissionRejection::DeclaredTypeReductionRefused {
+    let reduced = if budget.sort_whnf.max_steps > 0
+        && matches!(
+            type_of_type.node(type_of_type.root()),
+            Some(ExprNode::Sort { .. })
+        ) {
+        type_of_type.clone()
+    } else {
+        match whnf_with(
+            type_of_type,
+            // The context that INFERRED the type, not one rebuilt from the same
+            // inputs: a second construction is free to drift from the real one, and
+            // reducing under a different environment than we inferred under is
+            // exactly the incoherence KR-972 exists to rule out.
+            context.reduction(),
+            budget.sort_whnf,
+            &mut *cancelled,
+        ) {
+            WhnfOutcome::Complete(result) => result.term,
+            // REPAIRED. This arm used to discard the refusal and report
+            // DeclaredTypeIsNotASort -- a false statement about the declaration for a
+            // cause that is actually malformed reduction input. See
+            // AdmissionRejection::DeclaredTypeReductionRefused.
+            WhnfOutcome::Refused(refusal) => {
+                return Err(Verdict::Rejected(
+                    AdmissionRejection::DeclaredTypeReductionRefused {
+                        name: name.clone(),
+                        refusal: Box::new(refusal),
+                    },
+                ));
+            }
+            WhnfOutcome::Inconclusive(stop) => {
+                return Err(Verdict::Inconclusive(AdmissionStop::DeclaredTypeSortWhnf {
                     name: name.clone(),
-                    refusal: Box::new(refusal),
-                },
-            ));
-        }
-        WhnfOutcome::Inconclusive(stop) => {
-            return Err(Verdict::Inconclusive(AdmissionStop::DeclaredTypeSortWhnf {
-                name: name.clone(),
-                stop: Box::new(stop),
-            }));
-        }
-        WhnfOutcome::InternalFault(fault) => {
-            return Err(Verdict::InternalFault(
-                AdmissionFault::DeclaredTypeSortWhnf {
-                    name: name.clone(),
-                    fault: Box::new(fault),
-                },
-            ));
+                    stop: Box::new(stop),
+                }));
+            }
+            WhnfOutcome::InternalFault(fault) => {
+                return Err(Verdict::InternalFault(
+                    AdmissionFault::DeclaredTypeSortWhnf {
+                        name: name.clone(),
+                        fault: Box::new(fault),
+                    },
+                ));
+            }
         }
     };
 
@@ -737,6 +874,9 @@ fn reduces_to_a_sort(
                         normal.nodes().get(normal.root().index()),
                         Some(NormalNode::Zero)
                     ),
+                    explicit_universe: explicit_normal_universe(&normal),
+                    universe: carrier,
+                    reusable_context: None,
                 }),
                 Err(_) => Err(Verdict::InternalFault(
                     AdmissionFault::UniverseNotNormalizable { name: name.clone() },
@@ -764,6 +904,7 @@ fn terminal_rule(
     declared: &DeclaredTypeFacts,
     budget: &AdmissionBudget,
     cancelled: &mut impl FnMut() -> bool,
+    added_as: AddedAs,
 ) -> Verdict {
     // KR-975 / KR-976. This used to DEFER every unsafe declaration before the
     // kind was even examined, so the checker could say nothing at all about one.
@@ -810,8 +951,10 @@ fn terminal_rule(
                 name,
                 declaration,
                 body,
+                declared.reusable_context.as_ref(),
                 budget,
                 cancelled,
+                added_as,
             ) {
                 Ok(()) => Verdict::Admitted(Admission {
                     name: name.clone(),
@@ -874,32 +1017,91 @@ fn body_matches_declared_type(
     name: &WireName,
     declaration: &ConstantDeclaration,
     body: &WireExpr,
+    reusable_context: Option<&InferenceContext>,
     budget: &AdmissionBudget,
     cancelled: &mut impl FnMut() -> bool,
+    added_as: AddedAs,
 ) -> Result<(), Verdict> {
-    let context = match InferenceContext::new(
-        Vec::new(),
-        declaration.level_parameters().to_vec(),
-        environment.clone(),
-    ) {
-        Ok(context) => context,
-        Err(refusal) => {
-            return Err(Verdict::InternalFault(AdmissionFault::ContextUnbuildable {
-                name: name.clone(),
-                refusal: Box::new(refusal),
-            }));
-        }
+    if cancelled() {
+        return Err(stopped_err(name, AdmissionPhase::Body));
+    }
+
+    // Pin environment.cpp:163-178 (add_definition unsafe branch):
+    // An UNSAFE definition may be recursive (e.g. `._unsafe_rec` implementation
+    // helpers reference themselves). The declared type was already checked against
+    // `environment` (which excludes `name`), but the body checks against a scratch
+    // environment holding the definition's own header. A PARTIAL `defnDecl` takes
+    // the pin's other branch, with no header in scope, so it cannot refer to
+    // itself. Partial recursion is admitted as a mutual block (`admit_block`,
+    // the pin's `add_mutual`), which is how Lean adds every partial definition and
+    // how the .olean planner presents them (fln-tio5). K1 reads a lone partial
+    // definition the same way.
+    let own_header_in_scope = match added_as {
+        AddedAs::Lone => quarantine_of(declaration) == Quarantine::Unsafe,
+        AddedAs::BlockMember => quarantine_of(declaration) != Quarantine::None,
+    };
+    let scope = reference_scope(declaration, added_as);
+    let needs_predeclaration = declaration.kind() == ConstantKind::Definition
+        && own_header_in_scope
+        && environment.find(name).is_none();
+
+    let owned_context;
+    let context: &InferenceContext = if !needs_predeclaration && let Some(reused) = reusable_context
+    {
+        reused
+    } else {
+        let body_environment = if needs_predeclaration {
+            let header = ConstantDeclaration::header(
+                declaration.level_parameters().to_vec(),
+                declaration.type_().clone(),
+                declaration.kind(),
+                declaration.safety(),
+            );
+            let entry = ConstantEntry::new(name.clone(), header);
+            match environment.extend_with(entry, EnvironmentBudget::unlimited(), &mut *cancelled) {
+                EnvironmentOutcome::Complete {
+                    environment: extended,
+                    ..
+                } => extended,
+                EnvironmentOutcome::Inconclusive(_) => {
+                    return Err(stopped_err(name, AdmissionPhase::Body));
+                }
+                EnvironmentOutcome::Refused { .. } | EnvironmentOutcome::InternalFault { .. } => {
+                    return Err(Verdict::InternalFault(
+                        AdmissionFault::PredeclarationUnbuildable { name: name.clone() },
+                    ));
+                }
+            }
+        } else {
+            environment.clone()
+        };
+
+        owned_context = match InferenceContext::new(
+            Vec::new(),
+            declaration.level_parameters().to_vec(),
+            body_environment,
+        ) {
+            Ok(context) => context.admitting(checking_scope(declaration)),
+            Err(refusal) => {
+                return Err(Verdict::InternalFault(AdmissionFault::ContextUnbuildable {
+                    name: name.clone(),
+                    refusal: Box::new(refusal),
+                }));
+            }
+        };
+        &owned_context
     };
 
-    let body_type = match infer_with(
+    let body_type_outcome = infer_with(
         body,
-        &context,
+        context,
         InferenceMode::Checking {
-            declaration_safety: declaration.safety(),
+            declaration_safety: scope,
         },
         budget.inference,
         &mut *cancelled,
-    ) {
+    );
+    let body_type = match body_type_outcome {
         InferenceOutcome::Complete(result) => result.type_,
         InferenceOutcome::Refused { refusal, .. } => {
             return Err(Verdict::Rejected(AdmissionRejection::BodyTypeRefused {
@@ -914,6 +1116,11 @@ fn body_matches_declared_type(
             }));
         }
         InferenceOutcome::Inconclusive(stop) => {
+            if std::env::var_os("FLN_CHECKER_TRACE").is_some() {
+                eprintln!(
+                    "fln-checker: admit_definition infer_with INCONCLUSIVE: name={name:?} stop={stop:?}"
+                );
+            }
             return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
                 name: name.clone(),
                 stop: Box::new(stop),
@@ -930,14 +1137,25 @@ fn body_matches_declared_type(
     if cancelled() {
         return Err(stopped_err(name, AdmissionPhase::BodyConversion));
     }
-    match def_eq_with(
+    if body_type == *declaration.type_()
+        && u64::try_from(body_type.nodes().len()).unwrap_or(u64::MAX)
+            <= budget.conversion.quick.max_comparisons
+        && u64::try_from(body_type.levels().len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2)
+            <= budget.conversion.quick.max_level_arena_nodes
+    {
+        return Ok(());
+    }
+    let body_outcome = def_eq_before_typed_with(
         &body_type,
         declaration.type_(),
         // Again the context that INFERRED, not one rebuilt from the same inputs.
         context.reduction(),
         budget.conversion,
         &mut *cancelled,
-    ) {
+    );
+    match body_outcome {
         DefEqOutcome::Equal(_) => Ok(()),
         DefEqOutcome::NotEqual { mismatch, .. } => {
             Err(Verdict::Rejected(AdmissionRejection::BodyTypeMismatch {
@@ -956,12 +1174,85 @@ fn body_matches_declared_type(
             },
         )),
         DefEqOutcome::Deferred { need, .. } => {
+            if std::env::var_os("FLN_CHECKER_TRACE").is_some() {
+                eprintln!(
+                    "fln-checker: admit_definition def_eq_with DEFERRED: name={name:?} need={need:?}"
+                );
+            }
+            let mut probe_budget = budget.inference;
+            probe_budget.defeq = budget.conversion;
+            match crate::infer::proof_conversion_with(
+                &body_type,
+                declaration.type_(),
+                context,
+                InferenceMode::Checking {
+                    declaration_safety: scope,
+                },
+                probe_budget,
+                &mut *cancelled,
+            ) {
+                crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                    return Ok(());
+                }
+                crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                    InferenceOutcome::Inconclusive(stop) => {
+                        return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
+                            name: name.clone(),
+                            stop: Box::new(stop),
+                        }));
+                    }
+                    InferenceOutcome::InternalFault { fault, .. } => {
+                        return Err(Verdict::InternalFault(AdmissionFault::BodyTypeInference {
+                            name: name.clone(),
+                            fault: Box::new(fault),
+                        }));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
             Err(Verdict::Deferred(AdmissionDeferred::BodyConversion {
                 name: name.clone(),
                 need: Box::new(need),
             }))
         }
         DefEqOutcome::Inconclusive(stop) => {
+            if stop.missing_theorem_body().is_some() {
+                let mut probe_budget = budget.inference;
+                probe_budget.defeq = budget.conversion;
+                match crate::infer::proof_conversion_with(
+                    &body_type,
+                    declaration.type_(),
+                    context,
+                    InferenceMode::Checking {
+                        declaration_safety: scope,
+                    },
+                    probe_budget,
+                    &mut *cancelled,
+                ) {
+                    crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                        return Ok(());
+                    }
+                    crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                        InferenceOutcome::Inconclusive(stop) => {
+                            return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
+                                name: name.clone(),
+                                stop: Box::new(stop),
+                            }));
+                        }
+                        InferenceOutcome::InternalFault { fault, .. } => {
+                            return Err(Verdict::InternalFault(
+                                AdmissionFault::BodyTypeInference {
+                                    name: name.clone(),
+                                    fault: Box::new(fault),
+                                },
+                            ));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             Err(Verdict::Inconclusive(AdmissionStop::BodyConversion {
                 name: name.clone(),
                 stop: Box::new(stop),
@@ -999,14 +1290,6 @@ pub enum BlockRejection {
         first: usize,
         second: usize,
     },
-    /// KR-977a — a member carries no mutual list, so it is not part of a block
-    /// at all and was supplied to a block entry point by mistake.
-    MemberDeclaresNoBlock { member: WireName },
-    /// KR-977a — membership is not symmetric: this member's mutual list differs
-    /// from the block actually supplied. Membership is a property of the SET, so
-    /// a per-declaration opinion that disagrees with its peers is a defect rather
-    /// than a preference.
-    AsymmetricMembership { member: WireName },
     /// KR-977b — the block's members do not share one safety class.
     NonUniformSafety {
         member: WireName,
@@ -1188,7 +1471,7 @@ pub fn admit_block_with(
                 };
             }
         };
-        match admit_with(&scoped, entry, budget, &mut cancelled) {
+        match admit_scoped(&scoped, entry, budget, &mut cancelled, AddedAs::BlockMember) {
             Verdict::Admitted(admission) => members.push(admission.name().clone()),
             Verdict::Rejected(rejection) => {
                 return BlockVerdict::MemberRejected {
@@ -1411,7 +1694,7 @@ impl StructuralTermBuilder {
                     levels: levels
                         .iter()
                         .map(|level| shift_level(*level))
-                        .collect::<Option<Vec<_>>>()?,
+                        .collect::<Option<crate::wire::SmallLevels>>()?,
                 },
                 ExprNode::Apply { function, argument } => ExprNode::Apply {
                     function: child(*function)?,
@@ -1705,7 +1988,7 @@ fn structural_expression_equal(
     left: &WireExpr,
     right: &WireExpr,
     control: &mut StructuralComparisonControl,
-    compare_binder_styles: bool,
+    mode: ReconstructionMode,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Result<bool, QuickDefEqStop>, QuickDefEqFault> {
     if let Err(stop) = control.poll(cancelled) {
@@ -1772,13 +2055,14 @@ fn structural_expression_equal(
             (ExprNode::Free { name: left }, ExprNode::Free { name: right }) if left == right => {}
             (ExprNode::Meta { name: left }, ExprNode::Meta { name: right }) if left == right => {}
             (ExprNode::Sort { level: left_level }, ExprNode::Sort { level: right_level }) => {
-                match structural_level_equal(
+                match universes::reconstruction_level_equal(
                     left,
                     *left_level,
                     right,
                     *right_level,
                     control,
                     &mut seen_levels,
+                    mode,
                     cancelled,
                 )? {
                     Ok(true) => {}
@@ -1797,13 +2081,14 @@ fn structural_expression_equal(
                 },
             ) if left_name == right_name && left_levels.len() == right_levels.len() => {
                 for (left_level, right_level) in left_levels.iter().zip(right_levels) {
-                    match structural_level_equal(
+                    match universes::reconstruction_level_equal(
                         left,
                         *left_level,
                         right,
                         *right_level,
                         control,
                         &mut seen_levels,
+                        mode,
                         cancelled,
                     )? {
                         Ok(true) => {}
@@ -1838,7 +2123,7 @@ fn structural_expression_equal(
                     style: right_style,
                     ..
                 },
-            ) if !compare_binder_styles || left_style == right_style => {
+            ) if mode == ReconstructionMode::Quotient || left_style == right_style => {
                 push(*left_body, *right_body)?;
                 push(*left_type, *right_type)?;
             }
@@ -1855,7 +2140,7 @@ fn structural_expression_equal(
                     style: right_style,
                     ..
                 },
-            ) if !compare_binder_styles || left_style == right_style => {
+            ) if mode == ReconstructionMode::Quotient || left_style == right_style => {
                 push(*left_body, *right_body)?;
                 push(*left_type, *right_type)?;
             }
@@ -1920,13 +2205,18 @@ fn structural_expression_equal(
 
 /// Maximum number of constructors reconstructed by the bounded independent
 /// inductive judgment. Expected recursor rules are quadratic in this count;
-/// larger but otherwise valid blocks remain typed deferrals.
-pub const MAX_NONRECURSIVE_CONSTRUCTORS: usize = 32;
+/// larger but otherwise valid blocks remain typed deferrals. The pinned
+/// stdlib's widest block has 70 (`Lean.Meta.Grind.Arith.Cutsat.EqCnstr`, with
+/// its nested auxiliaries); `Std.Http.Status` has 64. Each is admitted in
+/// seconds, so the bound is a ceiling on work, not a guess at the stdlib.
+pub const MAX_NONRECURSIVE_CONSTRUCTORS: usize = 128;
 
 /// Maximum aggregate constructor fields in one independently reconstructed
 /// block. This is deliberately a block limit: recursor reconstruction touches
-/// every field type in every minor premise and computation rule.
-pub const MAX_NONRECURSIVE_FIELDS: usize = 64;
+/// every field type in every minor premise and computation rule. The pinned
+/// stdlib's widest block has 157 fields (`Lean.Meta.Grind.Arith.Cutsat.EqCnstr`);
+/// `Std.DHashMap.Raw.WF.below` has 144.
+pub const MAX_NONRECURSIVE_FIELDS: usize = 256;
 
 /// Maximum conservative node-and-level upper bound for one reconstructed
 /// recursor expression. The builder imports the prefix containing each field
@@ -1977,6 +2267,13 @@ pub enum InductiveSupportLimit {
         name: WireName,
         requirement: Box<AdmissionDeferred>,
     },
+    /// A constructor's parameter domain is not the family's as written, and
+    /// their conversion (the pin's `is_def_eq`, vendored `inductive.cpp:430`)
+    /// deferred.
+    ParameterConversion {
+        constructor: WireName,
+        parameter: usize,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2015,10 +2312,19 @@ pub enum InductiveRejection {
         name: WireName,
         refusal: Box<EnvironmentRefusal>,
     },
+    /// The conversion of a constructor's parameter domain with the family's
+    /// refused: malformed reduction input, not a mismatch.
+    ParameterConversionRefused {
+        constructor: WireName,
+        parameter: usize,
+        side: DefEqSide,
+        refusal: Box<WhnfRefusal>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InductiveFault {
+    Term(crate::term::TermFault),
     Structural(QuickDefEqFault),
     MemberPreamble {
         name: WireName,
@@ -2032,10 +2338,28 @@ pub enum InductiveFault {
         name: WireName,
     },
     ExpectedArenaOverflow,
+    /// The untyped conversion of a constructor's parameter domain with the
+    /// family's faulted.
+    ParameterConversion {
+        constructor: WireName,
+        parameter: usize,
+        fault: Box<DefEqFault>,
+    },
+    /// The typed lane's conversion of the same pair faulted.
+    ParameterProofConversion {
+        constructor: WireName,
+        parameter: usize,
+        fault: Box<InferenceFault>,
+    },
+    /// Reducing a family or recursive-field telescope faulted.
+    TelescopeWhnf {
+        fault: Box<WhnfFault>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InductiveStop {
+    Term(crate::term::TermStop),
     Structural(QuickDefEqStop),
     MemberPreamble {
         name: WireName,
@@ -2045,6 +2369,36 @@ pub enum InductiveStop {
         name: WireName,
         stop: Box<EnvironmentStop>,
     },
+    /// The untyped conversion of a constructor's parameter domain with the
+    /// family's stopped.
+    ParameterConversion {
+        constructor: WireName,
+        parameter: usize,
+        stop: Box<DefEqStop>,
+    },
+    /// The typed lane's conversion of the same pair stopped.
+    ParameterProofConversion {
+        constructor: WireName,
+        parameter: usize,
+        stop: Box<InferenceStop>,
+    },
+    /// Reducing a family or recursive-field telescope hit an inconclusive
+    /// WHNF stop that must propagate (e.g., on-demand theorem hydration).
+    TelescopeWhnf {
+        stop: Box<WhnfStop>,
+    },
+}
+
+impl InductiveStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            InductiveStop::MemberPreamble { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::ParameterConversion { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::ParameterProofConversion { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::TelescopeWhnf { stop } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2085,6 +2439,43 @@ impl InductiveVerdict {
             self,
             Self::Deferred(_) | Self::Inconclusive(_) | Self::InternalFault(_)
         )
+    }
+}
+
+/// Only an explicit numeral is used by this bounded, monomorphic lane.
+fn explicit_normal_universe(level: &crate::universe::NormalizedLevel) -> Option<u32> {
+    let mut current = level.root();
+    let mut value = 0_u32;
+    for _ in 0..=level.nodes().len() {
+        match level.node(current)? {
+            NormalNode::Zero => return Some(value),
+            NormalNode::Succ(child) if child.index() < current.index() => {
+                value = value.checked_add(1)?;
+                current = *child;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn positive_explicit_sort(expr: &WireExpr) -> Option<u32> {
+    if expr.levels().len() > MAX_INDUCTIVE_EXPECTED_ARENA_UNITS {
+        return None;
+    }
+    let mut root = expr.root();
+    loop {
+        match expr.node(root)? {
+            ExprNode::Metadata { expression, .. } if expression.index() < root.index() => {
+                root = *expression
+            }
+            ExprNode::Sort { level } => {
+                let level =
+                    normalize(&WireLevel::from_parts(expr.levels().to_vec(), *level)).ok()?;
+                return explicit_normal_universe(&level).filter(|value| *value > 0);
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -2143,6 +2534,38 @@ fn constructor_shape<'a>(
     .then_some(fields)
 }
 
+fn strip_type_annotations(source: &WireExpr, mut root: ExprId) -> ExprId {
+    'annotations: loop {
+        let mut head = root;
+        let mut arguments = Vec::with_capacity(2);
+        while let Some(ExprNode::Apply { function, argument }) = source.node(head) {
+            if arguments.len() == 2 {
+                break 'annotations;
+            }
+            arguments.push(*argument);
+            head = *function;
+        }
+        let Some(ExprNode::Constant { name, .. }) = source.node(head) else {
+            break;
+        };
+        let [NamePart::Text(name)] = name.parts() else {
+            break;
+        };
+        let arity = match name.as_str() {
+            "outParam" | "semiOutParam" => 1,
+            "optParam" | "autoParam" => 2,
+            _ => break,
+        };
+        if arguments.len() != arity {
+            break;
+        }
+        // Reverse application order: the retained TYPE is the first
+        // argument, never the optParam default or autoParam tactic.
+        root = arguments[arity - 1];
+    }
+    root
+}
+
 fn expected_minor_type(
     builder: &mut StructuralTermBuilder,
     constructor: &CheckedConstructor<'_>,
@@ -2194,7 +2617,8 @@ fn expected_minor_type(
         result = builder.forall("ih", BinderStyle::Default, induction_hypothesis, result);
     }
     for field in constructor.fields.iter().rev() {
-        let field_type = builder.import(field.source, field.type_root)?;
+        let field_root = strip_type_annotations(field.source, field.type_root);
+        let field_type = builder.import(field.source, field_root)?;
         result = builder.forall_name(field.name, field.style, field_type, result);
     }
     Some(result)
@@ -2220,7 +2644,12 @@ fn nonrecursive_recursor_type(
         let minor_type = expected_minor_type(&mut builder, constructor, index)?;
         result = builder.forall("minor", BinderStyle::Default, minor_type, result);
     }
-    let root = builder.forall("motive", BinderStyle::Implicit, motive_type, result);
+    let motive_style = if constructors.is_empty() {
+        BinderStyle::Default
+    } else {
+        BinderStyle::Implicit
+    };
+    let root = builder.forall("motive", motive_style, motive_type, result);
     builder.finish(root)
 }
 
@@ -2274,7 +2703,8 @@ fn nonrecursive_rule_rhs(
         result = builder.apply(result, recursive_call);
     }
     for field in selected_constructor.fields.iter().rev() {
-        let field_type = builder.import(field.source, field.type_root)?;
+        let field_root = strip_type_annotations(field.source, field.type_root);
+        let field_type = builder.import(field.source, field_root)?;
         result = builder.lambda_name(field.name, field.style, field_type, result);
     }
     for (index, constructor) in constructors.iter().enumerate().rev() {
@@ -3400,7 +3830,13 @@ fn compare_inductive_expression(
     comparison: &mut StructuralComparisonControl,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<bool, InductiveVerdict> {
-    match structural_expression_equal(actual, expected, comparison, true, cancelled) {
+    match structural_expression_equal(
+        actual,
+        expected,
+        comparison,
+        ReconstructionMode::Inductive,
+        cancelled,
+    ) {
         Ok(Ok(equal)) => Ok(equal),
         Ok(Err(stop)) => Err(InductiveVerdict::Inconclusive(InductiveStop::Structural(
             stop,
@@ -3563,8 +3999,9 @@ fn classify_field_recursion(
     comparison: &mut StructuralComparisonControl,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<FieldRecursion, InductiveVerdict> {
+    let type_root = strip_type_annotations(field.source, field.type_root);
     if matches!(
-        field.source.node(field.type_root),
+        field.source.node(type_root),
         Some(ExprNode::Constant { name, levels }) if name == inductive && levels.is_empty()
     ) {
         return Ok(FieldRecursion::DirectSelf);
@@ -5965,8 +6402,8 @@ fn admit_init_prod(
     })
 }
 
-/// Reconstruct one **class-shaped** block: exactly one constructor, zero
-/// indices, non-recursive, non-nested, non-reflexive, one family universe,
+/// Reconstruct one **class-shaped** block: a bounded constructor list, zero
+/// indices, non-recursive, non-nested, non-reflexive, bounded family universes,
 /// and an arbitrary parameter telescope (`Init.Add`, `Init.Sub`,
 /// `Init.Inhabited`, …). Unlike the named-family reconstructions above, this
 /// judgment is keyed on SHAPE rather than on a name, because Prelude carries
@@ -6054,9 +6491,7 @@ fn admit_class_block(
     // An unsupported constructor count is a typed DEFERRAL, not a rejection:
     // the block may be perfectly well formed and merely wider than this route
     // reconstructs (FL-INV-07).
-    if metadata.constructors().is_empty()
-        || metadata.constructors().len() > MAX_NONRECURSIVE_CONSTRUCTORS
-    {
+    if metadata.constructors().len() > MAX_NONRECURSIVE_CONSTRUCTORS {
         return InductiveVerdict::Deferred(InductiveSupportLimit::ConstructorCount {
             observed: metadata.constructors().len(),
             limit: MAX_NONRECURSIVE_CONSTRUCTORS,
@@ -6365,7 +6800,7 @@ fn admit_class_block(
         return defer("recursor-tail-peel");
     };
     let motive_binder = recursor_tail_binders[0];
-    let minor_binders = &recursor_tail_binders[1..=constructor_count];
+    let minor_binders = &recursor_tail_binders[1..1 + constructor_count];
     let major_binder = recursor_tail_binders[constructor_count + 1];
 
     let mut builder = StructuralTermBuilder::new();
@@ -6496,7 +6931,8 @@ fn admit_class_block(
     };
     match compare_inductive_expression(recursor_type, &expected_recursor, comparison, cancelled) {
         Ok(true) => {}
-        Ok(false) | Err(_) => return defer("recursor-compare"),
+        Ok(false) => return defer("recursor-compare"),
+        Err(verdict) => return verdict,
     }
     if let Err(verdict) = declared_type_is_a_type(
         &staged,
@@ -7437,8 +7873,8 @@ fn admit_init_false(
     })
 }
 
-/// Independently reconstruct one bounded, field-bearing, single `Type`
-/// inductive block, including direct self-recursive fields.
+/// Independently reconstruct bounded single-family or mutual data-inductive
+/// blocks, including indexed and strictly positive function-valued recursion.
 pub fn admit_inductive(
     environment: &ConstantEnvironment,
     declarations: &[ConstantEntry],
@@ -7463,7 +7899,7 @@ pub fn admit_inductive_with(
     environment_budget: EnvironmentBudget,
     mut cancelled: impl FnMut() -> bool,
 ) -> InductiveVerdict {
-    let maximum_rows = MAX_NONRECURSIVE_CONSTRUCTORS.saturating_add(2);
+    let maximum_rows = MAX_NONRECURSIVE_CONSTRUCTORS.saturating_add(2 * MAX_MUTUAL_TYPES);
     if declarations.len() > maximum_rows {
         return InductiveVerdict::Deferred(InductiveSupportLimit::DeclarationRows {
             observed: declarations.len(),
@@ -7477,10 +7913,50 @@ pub fn admit_inductive_with(
     let Some(inductive) = inductives.next() else {
         return InductiveVerdict::Rejected(InductiveRejection::MissingInductive);
     };
+    // A duplicated single-family row must not borrow the mutual profile's
+    // larger allowance. Metadata can only narrow the absolute outer ceiling.
+    let declared_types = inductive
+        .declaration()
+        .inductive_metadata()
+        .map_or(1, |m| m.mutual().len().clamp(1, MAX_MUTUAL_TYPES));
+    let maximum_rows = MAX_NONRECURSIVE_CONSTRUCTORS + 2 * declared_types;
+    if declarations.len() > maximum_rows {
+        return InductiveVerdict::Deferred(InductiveSupportLimit::DeclarationRows {
+            observed: declarations.len(),
+            limit: maximum_rows,
+        });
+    }
     let extra_types = inductives.count();
     if extra_types != 0 {
-        return InductiveVerdict::Deferred(InductiveSupportLimit::MultipleTypes {
-            observed: extra_types.saturating_add(1),
+        if extra_types >= MAX_MUTUAL_TYPES {
+            return InductiveVerdict::Deferred(InductiveSupportLimit::MultipleTypes {
+                observed: extra_types.saturating_add(1),
+            });
+        }
+        let nested = inductive
+            .declaration()
+            .inductive_metadata()
+            .is_some_and(|metadata| metadata.num_nested() != 0);
+        let admit = if nested {
+            uniform::admit_nested
+        } else {
+            uniform::admit_mutual
+        };
+        return admit(
+            environment,
+            declarations,
+            inductive,
+            budget,
+            environment_budget,
+            &mut comparison,
+            &mut cancelled,
+        );
+    }
+    let maximum_rows = MAX_NONRECURSIVE_CONSTRUCTORS.saturating_add(2);
+    if declarations.len() > maximum_rows {
+        return InductiveVerdict::Deferred(InductiveSupportLimit::DeclarationRows {
+            observed: declarations.len(),
+            limit: maximum_rows,
         });
     }
     let name = inductive.name();
@@ -7490,8 +7966,50 @@ pub fn admit_inductive_with(
             name: name.clone(),
         });
     };
-    if declaration.safety() != ConstantSafety::Safe {
-        return InductiveVerdict::Deferred(InductiveSupportLimit::Unsafe);
+    if declaration.safety() == ConstantSafety::Unsafe {
+        // Unsafe changes the checking quarantine and skips KR-606, not the
+        // telescope, universe, metadata or recursor reconstruction laws.
+        // Keep the original direct, parameter-free route and its resource
+        // behavior; larger families use the same constructor-derived engine
+        // as safe families, without the safe-only fixed-name seed routes.
+        // A nested family is judged, like a safe one, as the mutual block the
+        // pin elaborates; its auxiliary families carry the block's safety.
+        if metadata.num_nested() != 0 {
+            return uniform::admit_nested(
+                environment,
+                declarations,
+                inductive,
+                budget,
+                environment_budget,
+                &mut comparison,
+                &mut cancelled,
+            );
+        }
+        if declaration.level_parameters().is_empty()
+            && metadata.mutual() == std::slice::from_ref(name)
+            && metadata.num_parameters() == 0
+            && metadata.num_indices() == 0
+            && !metadata.is_reflexive()
+        {
+            return admit_parameter_free(
+                environment,
+                declarations,
+                inductive,
+                budget,
+                environment_budget,
+                &mut comparison,
+                &mut cancelled,
+            );
+        }
+        return uniform::admit(
+            environment,
+            declarations,
+            inductive,
+            budget,
+            environment_budget,
+            &mut comparison,
+            &mut cancelled,
+        );
     }
     if name == &checker_atom("Empty")
         && declaration.level_parameters().is_empty()
@@ -7739,6 +8257,68 @@ pub fn admit_inductive_with(
             &mut cancelled,
         );
     }
+    // Every nested family, including `Lean.Syntax`, must establish its
+    // recursor types and computation rules from its constructors.
+    if metadata.num_nested() != 0 {
+        return uniform::admit_nested(
+            environment,
+            declarations,
+            inductive,
+            budget,
+            environment_budget,
+            &mut comparison,
+            &mut cancelled,
+        );
+    }
+    // Positive parameterized families share one constructor-derived judgment,
+    // independently of the claimed recursive flag. In particular a false flag
+    // cannot hide a recursive occurrence in a class-shaped declaration.
+    if metadata
+        .num_parameters()
+        .checked_add(metadata.num_indices())
+        .is_some_and(|count| {
+            uniform::proposition_result(declaration.type_(), count)
+                || ((metadata.num_parameters() > 0
+                    || metadata.num_indices() > 0
+                    || metadata.is_reflexive()
+                    || !declaration.level_parameters().is_empty())
+                    && uniform::sort_result(declaration.type_(), count))
+        })
+    {
+        return uniform::admit(
+            environment,
+            declarations,
+            inductive,
+            budget,
+            environment_budget,
+            &mut comparison,
+            &mut cancelled,
+        );
+    }
+    // The same judgment for a family whose indices or result sort the pin
+    // exposes only by reducing its declared type (`inductive.cpp:222-245`),
+    // e.g. `finiteInterClosure : Set (Set α)` or `ofObj : ObjectProperty C`.
+    match uniform::routes_by_reduction(
+        environment,
+        inductive,
+        budget,
+        &mut comparison,
+        &mut cancelled,
+    ) {
+        Ok(true) => {
+            return uniform::admit(
+                environment,
+                declarations,
+                inductive,
+                budget,
+                environment_budget,
+                &mut comparison,
+                &mut cancelled,
+            );
+        }
+        Ok(false) => {}
+        Err(verdict) => return verdict,
+    }
     // Class-shaped blocks: one constructor, zero indices, non-recursive, at
     // least one family universe. Gated here so only plausible members enter
     // the shape judgment; everything else keeps the ordinary deferral path
@@ -7753,7 +8333,7 @@ pub fn admit_inductive_with(
         && !metadata.is_recursive()
         && !metadata.is_reflexive()
         && metadata.num_parameters() >= 1
-        && (1..=MAX_NONRECURSIVE_CONSTRUCTORS).contains(&metadata.constructors().len())
+        && metadata.constructors().len() <= MAX_NONRECURSIVE_CONSTRUCTORS
         && declarations.len() == metadata.constructors().len() + 2
         && declaration.safety() == ConstantSafety::Safe
     {
@@ -7787,6 +8367,37 @@ pub fn admit_inductive_with(
             &mut cancelled,
         );
     }
+    admit_parameter_free(
+        environment,
+        declarations,
+        inductive,
+        budget,
+        environment_budget,
+        &mut comparison,
+        &mut cancelled,
+    )
+}
+
+/// The parameter-free route: no universe or ordinary parameters, no indices,
+/// one family, direct recursive fields only. It also judges the parameter-free
+/// unsafe families, whose constructors and recursor carry the family's own
+/// safety, as the pin declares them (`inductive.cpp:472`, `:774`).
+fn admit_parameter_free(
+    environment: &ConstantEnvironment,
+    declarations: &[ConstantEntry],
+    inductive: &ConstantEntry,
+    budget: AdmissionBudget,
+    environment_budget: EnvironmentBudget,
+    comparison: &mut StructuralComparisonControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> InductiveVerdict {
+    let name = inductive.name();
+    let declaration = inductive.declaration();
+    let Some(metadata) = declaration.inductive_metadata() else {
+        return InductiveVerdict::Rejected(InductiveRejection::MissingMetadata {
+            name: name.clone(),
+        });
+    };
     if !declaration.level_parameters().is_empty() {
         return InductiveVerdict::Deferred(InductiveSupportLimit::UniverseParameters {
             observed: declaration.level_parameters().len(),
@@ -7813,29 +8424,17 @@ pub fn admit_inductive_with(
     if metadata.is_reflexive() {
         return InductiveVerdict::Deferred(InductiveSupportLimit::Reflexive);
     }
-    if metadata.constructors().is_empty()
-        || metadata.constructors().len() > MAX_NONRECURSIVE_CONSTRUCTORS
-    {
+    if metadata.constructors().len() > MAX_NONRECURSIVE_CONSTRUCTORS {
         return InductiveVerdict::Deferred(InductiveSupportLimit::ConstructorCount {
             observed: metadata.constructors().len(),
             limit: MAX_NONRECURSIVE_CONSTRUCTORS,
         });
     }
-    let Some(expected_type) = nonrecursive_inductive_type() else {
-        return InductiveVerdict::InternalFault(InductiveFault::ExpectedArenaOverflow);
+    // The zero-parameter reconstruction is independent of the family's
+    // positive concrete universe. Keep Prop on its distinct elimination lane.
+    let Some(result_universe) = positive_explicit_sort(declaration.type_()) else {
+        return InductiveVerdict::Deferred(InductiveSupportLimit::ResultUniverse);
     };
-    match compare_inductive_expression(
-        declaration.type_(),
-        &expected_type,
-        &mut comparison,
-        &mut cancelled,
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            return InductiveVerdict::Deferred(InductiveSupportLimit::ResultUniverse);
-        }
-        Err(verdict) => return verdict,
-    }
 
     let expected_count = metadata.constructors().len().saturating_add(2);
     if declarations.len() != expected_count {
@@ -7851,12 +8450,12 @@ pub fn admit_inductive_with(
     }
 
     if let Err(verdict) =
-        declared_type_is_a_type(environment, name, declaration, &budget, &mut cancelled)
+        declared_type_is_a_type(environment, name, declaration, &budget, cancelled)
     {
         return map_member_preamble(name, verdict);
     }
     let mut staged_environment =
-        match stage_inductive_member(environment, inductive, environment_budget, &mut cancelled) {
+        match stage_inductive_member(environment, inductive, environment_budget, cancelled) {
             Ok(environment) => environment,
             Err(verdict) => return verdict,
         };
@@ -7868,7 +8467,7 @@ pub fn admit_inductive_with(
     let mut imported_arena_units = 0usize;
     members.push(name.clone());
     for (index, constructor_name) in metadata.constructors().iter().enumerate() {
-        if let Err(stop) = comparison.comparison(&mut cancelled) {
+        if let Err(stop) = comparison.comparison(cancelled) {
             return InductiveVerdict::Inconclusive(InductiveStop::Structural(stop));
         }
         if !seen.insert(constructor_name) {
@@ -7898,7 +8497,7 @@ pub fn admit_inductive_with(
                 });
             }
         };
-        if constructor.declaration().safety() != ConstantSafety::Safe
+        if constructor.declaration().safety() != declaration.safety()
             || !constructor.declaration().level_parameters().is_empty()
             || constructor_metadata.inductive() != name
             || constructor_metadata.index() != expected_index
@@ -7933,7 +8532,7 @@ pub fn admit_inductive_with(
         };
         let mut direct_recursive_fields = Vec::new();
         for field in &fields {
-            match classify_field_recursion(field, name, &mut comparison, &mut cancelled) {
+            match classify_field_recursion(field, name, comparison, cancelled) {
                 Ok(FieldRecursion::Absent) => direct_recursive_fields.push(false),
                 Ok(FieldRecursion::DirectSelf) if metadata.is_recursive() => {
                     direct_recursive_fields.push(true);
@@ -7957,20 +8556,33 @@ pub fn admit_inductive_with(
                 .saturating_add(field.type_root.index().saturating_add(1))
                 .saturating_add(field.source.levels().len());
         }
-        if let Err(verdict) = declared_type_is_a_type(
+        let constructor_facts = match declared_type_is_a_type(
             &staged_environment,
             constructor_name,
             constructor.declaration(),
             &budget,
-            &mut cancelled,
+            cancelled,
         ) {
-            return map_member_preamble(constructor_name, verdict);
+            Ok(facts) => facts,
+            Err(verdict) => return map_member_preamble(constructor_name, verdict),
+        };
+        // For a positive, parameter-free family, the constructor telescope
+        // lives in max(field universes, family universe). Inferring that
+        // telescope independently enforces each field's universe bound.
+        match constructor_facts.explicit_universe {
+            Some(required) if required <= result_universe => {}
+            Some(_) => {
+                return InductiveVerdict::Rejected(InductiveRejection::ConstructorShape {
+                    name: constructor_name.clone(),
+                });
+            }
+            None => return InductiveVerdict::Deferred(InductiveSupportLimit::ResultUniverse),
         }
         staged_environment = match stage_inductive_member(
             &staged_environment,
             constructor,
             environment_budget,
-            &mut cancelled,
+            cancelled,
         ) {
             Ok(environment) => environment,
             Err(verdict) => return verdict,
@@ -8021,7 +8633,7 @@ pub fn admit_inductive_with(
         });
     };
     let recursor_levels = recursor.declaration().level_parameters();
-    if recursor.declaration().safety() != ConstantSafety::Safe
+    if recursor.declaration().safety() != declaration.safety()
         || recursor_levels.len() != 1
         || recursor_metadata.mutual() != std::slice::from_ref(name)
         || recursor_metadata.num_parameters() != 0
@@ -8045,8 +8657,8 @@ pub fn admit_inductive_with(
     match compare_inductive_expression(
         recursor.declaration().type_(),
         &expected_recursor_type,
-        &mut comparison,
-        &mut cancelled,
+        comparison,
+        cancelled,
     ) {
         Ok(true) => {}
         Ok(false) => {
@@ -8075,12 +8687,7 @@ pub fn admit_inductive_with(
         else {
             return InductiveVerdict::InternalFault(InductiveFault::ExpectedArenaOverflow);
         };
-        match compare_inductive_expression(
-            rule.rhs(),
-            &expected_rhs,
-            &mut comparison,
-            &mut cancelled,
-        ) {
+        match compare_inductive_expression(rule.rhs(), &expected_rhs, comparison, cancelled) {
             Ok(true) => {}
             Ok(false) => {
                 return InductiveVerdict::Rejected(InductiveRejection::RecursorShape {
@@ -8095,16 +8702,13 @@ pub fn admit_inductive_with(
         &recursor_name,
         recursor.declaration(),
         &budget,
-        &mut cancelled,
+        cancelled,
     ) {
         return map_member_preamble(&recursor_name, verdict);
     }
-    if let Err(verdict) = stage_inductive_member(
-        &staged_environment,
-        recursor,
-        environment_budget,
-        &mut cancelled,
-    ) {
+    if let Err(verdict) =
+        stage_inductive_member(&staged_environment, recursor, environment_budget, cancelled)
+    {
         return verdict;
     }
     members.push(recursor_name);
@@ -9078,7 +9682,13 @@ fn compare_or_verdict(
     // and binder annotations are presentation metadata at this authority
     // boundary. Keeping this policy separate from inductive recursor
     // regeneration prevents the two structural contracts from being conflated.
-    match structural_expression_equal(actual, expected, control, false, cancelled) {
+    match structural_expression_equal(
+        actual,
+        expected,
+        control,
+        ReconstructionMode::Quotient,
+        cancelled,
+    ) {
         Ok(Ok(equal)) => Ok(equal),
         Ok(Err(stop)) => Err(QuotientVerdict::Inconclusive(stop)),
         Err(fault) => Err(QuotientVerdict::InternalFault(QuotientFault::Structural(
@@ -9217,23 +9827,21 @@ pub fn admit_quotient_with(
 /// delta-unfolded while checking against it. That is not a precaution this
 /// function takes; it is what `header` is.
 ///
-/// Built through `ConstantEnvironment::build` rather than a second construction
-/// path, so a predeclared environment cannot drift from an ordinary one.
+/// The immutable base has already passed environment validation. Each added
+/// header uses the ordinary validated extension path without rechecking the
+/// retained declarations or copying their bodies.
 fn predeclare_peers(
     environment: &ConstantEnvironment,
     block: &[ConstantEntry],
     skip: usize,
 ) -> Result<ConstantEnvironment, ()> {
-    let mut entries: Vec<ConstantEntry> = environment
-        .constants()
-        .map(|(name, declaration)| ConstantEntry::new(name.clone(), declaration.clone()))
-        .collect();
+    let mut scoped = environment.clone();
     for (index, entry) in block.iter().enumerate() {
         if index == skip {
             continue;
         }
         let declaration = entry.declaration();
-        entries.push(ConstantEntry::new(
+        let header = ConstantEntry::new(
             entry.name().clone(),
             ConstantDeclaration::header(
                 declaration.level_parameters().to_vec(),
@@ -9241,12 +9849,13 @@ fn predeclare_peers(
                 declaration.kind(),
                 declaration.safety(),
             ),
-        ));
+        );
+        match scoped.extend(header, EnvironmentBudget::unlimited()) {
+            EnvironmentOutcome::Complete { environment, .. } => scoped = environment,
+            _ => return Err(()),
+        }
     }
-    match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
-        EnvironmentOutcome::Complete { environment, .. } => Ok(environment),
-        _ => Err(()),
-    }
+    Ok(scoped)
 }
 
 /// KR-977a — the block is a well-formed set.
@@ -9267,29 +9876,11 @@ fn block_shape(block: &[ConstantEntry]) -> Result<(), BlockRejection> {
         }
     }
 
-    // Membership is symmetric: every member's own mutual list must name exactly
-    // the block supplied. Compared as SETS rather than sequences, because the
-    // order a declaration lists its peers in is not a semantic fact and refusing
-    // a permutation would be a wall against a correct block.
-    let supplied: BTreeSet<&WireName> = block.iter().map(ConstantEntry::name).collect();
-    for entry in block {
-        let Some(body) = entry.declaration().definition_body() else {
-            return Err(BlockRejection::MemberDeclaresNoBlock {
-                member: entry.name().clone(),
-            });
-        };
-        if body.mutual().is_empty() {
-            return Err(BlockRejection::MemberDeclaresNoBlock {
-                member: entry.name().clone(),
-            });
-        }
-        let declared: BTreeSet<&WireName> = body.mutual().iter().collect();
-        if declared != supplied {
-            return Err(BlockRejection::AsymmetricMembership {
-                member: entry.name().clone(),
-            });
-        }
-    }
+    // A member's own mutual list is not read. The pin's `add_mutual`
+    // (environment.cpp) judges the block it is handed and never a member's
+    // `all`, and Mathlib relies on that: `compile_inductive` admits its compiled
+    // recursors as one block whose members carry their inductive's block
+    // (`{ rv with .. }`), not each other's names (bead fln-r0yh).
     Ok(())
 }
 

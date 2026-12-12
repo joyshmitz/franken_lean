@@ -250,7 +250,7 @@ pub struct ConceptCensus {
 /// What this matrix does and does not govern. Data, not a doc comment, so it is printable at
 /// failure time.
 pub const GOVERNED_SCOPE: &str = "\
-Eighteen rows over five documents (README.md, AGENTS.md, \
+Twenty-four rows over five documents (README.md, AGENTS.md, \
 COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md, crates/fln-olean/src/lib.rs, \
 ci/PARITY_LEDGER.txt) plus \
 three concept censuses over README.md, AGENTS.md and \
@@ -262,7 +262,7 @@ class as one that overstates. NOT covered: the overwhelming majority of \
 README.md (~41 KB) and the plan (~195 KB), every claim in every other crate header, and all \
 generated contracts. Only three concepts have a conservation census; every other repeated \
 claim in these documents is unwatched. Every row now cites at least one checkable fact \
-(nineteen citations over eighteen rows) — but that is a FLOOR, NOT COVERAGE: a citation catches \
+(twenty-seven citations over twenty-four rows) — but that is a FLOOR, NOT COVERAGE: a citation catches \
 only rot someone anticipated well enough to cite, and it protects one clause of a \
 multi-clause evidence paragraph. B3-CONSENSUS-HALTS has nine factual clauses and one is \
 cited, and it is not the clause its state depends on. Both rows that actually rotted on \
@@ -379,6 +379,45 @@ const SITES_BENCH_APPARATUS: [ClaimSite; 1] = [site(
     "Every gate has a bench binary, a committed baseline, a variance budget, and a flame \
      artifact on regression",
 )];
+// The README sentences bead franken_lean-z8j.1.19 corrected on 2026-10-05. Each site is the
+// exact text that was removed, so these rows fail if it comes back.
+const SITES_README_DROP_IN_TODAY: [ClaimSite; 1] = [site(
+    README,
+    "# It's a drop-in: your project, your editor, your lakefile, unchanged.",
+)];
+const SITES_README_COMPARISON_TABLE: [ClaimSite; 4] = [
+    site(
+        README,
+        "| Runs mathlib's tactics | ✓ unmodified, on our VM |",
+    ),
+    site(
+        README,
+        "| `.olean` write / ABI / LSP | ✓ / ✓ / ✓ (byte-compatible) |",
+    ),
+    site(
+        README,
+        "| Deterministic parallel elaboration | ✓ invariant, tested per commit |",
+    ),
+    site(
+        README,
+        "| Proof certificates / transparency log | ✓ by default |",
+    ),
+];
+const SITES_README_TRUST_BULLETS: [ClaimSite; 2] = [
+    site(README, "- **Consensus with receipts.** Two kernel engines"),
+    site(README, "- **The WASM Judge.** The certified engine"),
+];
+const SITES_README_LEANC_LIVE: [ClaimSite; 1] = [site(
+    README,
+    "and the `leanc` toolchain personality are implemented and tested against real pinned \
+     artifacts",
+)];
+const SITES_README_SUITE_LINKED: [ClaimSite; 1] =
+    [site(README, "(linked by operator decision, 2026-09-27)")];
+const SITES_README_PG5_NO_REFERENCE_IN_CI: [ClaimSite; 1] = [site(
+    README,
+    "(32.1 min/run; CI installs no Reference toolchain)",
+)];
 
 /// **The claim matrix.**
 ///
@@ -388,12 +427,16 @@ const SITES_BENCH_APPARATUS: [ClaimSite; 1] = [site(
 /// real and CI-enforced — so the matrix does not imply the whole B3 sentence is unsupported.
 ///
 /// Corrected 2026-08-02 (bead `franken_lean-4snn`): this note said TWO sub-claims were
-/// `Supported`, counting `leanchecker` as a foreign-kernel witness. The lane genuinely runs
-/// (`scripts/tribunal/leanchecker_witness.sh`, wired into `scripts/check.sh`), but it
+/// `Supported`, counting `leanchecker` as a foreign-kernel witness. The lane
+/// (`scripts/tribunal/leanchecker_witness.sh`) is not run by `scripts/check.sh`, which
+/// hashes and lints it; it is run by the weekly contract-drift workflow, where the pin is
+/// installed, and one real run's receipt is retained under
+/// `crates/fln-conformance/evidence/leanchecker_witness/` (bead `franken_lean-z8j.1.17`).
+/// Even when run it
 /// re-executes the pinned Reference kernel and is therefore `ReferenceKernelOracle`, not an
 /// independent implementation. The closed `fln-hfch` verification-manifest row records that
 /// authority boundary. Calling the lane a foreign witness hid the missing independent opinion.
-pub const CLAIM_MATRIX: [ClaimRow; 18] = [
+pub const CLAIM_MATRIX: [ClaimRow; 24] = [
     // ---- the term itself, before any row that uses it -------------------------------
     ClaimRow {
         id: "PARITY-LEDGER-L2-MEANS-TWO-THINGS",
@@ -466,9 +509,9 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
         evidence: "The bound is real and enforced: `covenant fln-kernel max-loc=12000` in \
                    ci/WORKSPACE_GRAPH.txt, checked on every structure-guard run as \
                    FLN-STRUCT-015, with FLN-STRUCT-024 refusing a larger declared limit. This \
-                   clause of B3 is earned; it is Supported so the matrix does not imply \
-                   otherwise. The trusted closure is 6 files under crates/fln-kernel/src, and \
-                   that cardinality is bound in both directions by \
+                    clause of B3 is earned; it is Supported so the matrix does not imply \
+                    otherwise. The trusted closure is 7 files under crates/fln-kernel/src, and \
+                    that cardinality is bound in both directions by \
                    `the_kernel_covenant_disclosure_matches_the_measured_closure` — a module \
                    entering or leaving the TCB is precisely the growth D6 requires be \
                    disclosed first, and it can no longer happen silently. CORRECTED at \
@@ -535,7 +578,7 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
                    projection. This row remains TARGETED because the raw fln-elab seed fixture \
                    and reflected-theorem publisher still name empty councils, no \
                    sampled/release/paranoid policy dispatcher exists, and the canonical \
-                   Judgment substrate from plan §8.3c is absent.",
+                   Judgment substrate from plan §8.3c is absent. Moved 2026-10-26 (bead fln-import-reuse-composes-4ngt): that facade council and its `convene` call now live verbatim in crates/fln-admission, which fln::Engine wraps.",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -556,14 +599,19 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
                    beyond the tree is full product coverage: other publication paths still use \
                    empty councils, general declaration/module/corpus execution is not wired, \
                    and the planned WASM and policy-driven release-closure lanes are absent. The \
-                   Reference-kernel-oracle lane genuinely runs \
-                   (scripts/tribunal/leanchecker_witness.sh, called from scripts/check.sh), \
-                   but it re-executes the Reference implementation and therefore does NOT \
-                   satisfy the foreign-independent-witness half. The authority classification \
+                   Reference-kernel-oracle lane (scripts/tribunal/leanchecker_witness.sh) \
+                   is run by the weekly contract-drift workflow, not by scripts/check.sh, and \
+                   one real run's receipt is retained (franken_lean-z8j.1.17). Even when run \
+                   it re-executes the \
+                   Reference implementation and therefore does NOT satisfy the \
+                   foreign-independent-witness half. The authority classification \
                    is recorded by the fln-hfch verification-manifest row. Corrected 2026-07-25 \
                    (franken_lean-4o3n) from \
                    'a separate, Supported row', which named a row that has never existed: \
-                   B3-KERNEL-LOC-COVENANT is the only Supported row here.",
+                   B3-KERNEL-LOC-COVENANT is the only Supported row here. Moved 2026-10-26 \
+                   (bead fln-import-reuse-composes-4ngt): the facade's checker seat, its \
+                   projection and the IndependentImplementation seat it presents now live \
+                   verbatim in crates/fln-admission, which fln::Engine wraps.",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -615,7 +663,7 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
         sites: &SITES_DOCS_CI,
         claim_type: ClaimType::Invariant,
         state: ClaimState::Targeted,
-        evidence: "This module is the enforcing slice and governs seventeen rows over five \
+        evidence: "This module is the enforcing slice and governs twenty-four rows over five \
                    documents plus three censuses. The claim as written implies coverage of all \
                    documentation, which is not true and is why GOVERNED_SCOPE exists. Promote \
                    only when franken_lean-n8hw delivers the full matrix.",
@@ -651,10 +699,27 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
         sites: &SITES_OLEAN_README,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "fln-olean is read-only: decl.rs decode_expr is its only Expr-facing entry \
-                   point and no encoder exists in the crate or anywhere in the workspace. \
-                   Blocks FL-INV-04 codec fidelity and the mixed-producer codec rig. \
-                   Capability record on bead franken_lean-oh1j.",
+        evidence: "RE-MEASURED 2026-10-05; this row said fln-olean was read-only with no \
+                   encoder anywhere, which stopped being true. It writes: write.rs \
+                   encode_module builds fresh ModuleData images (expression regions, module \
+                   roots, data-only extensions via extension_write.rs), and `lake build \
+                   +Module:olean` emits checked modules through it \
+                   (crates/fln/src/source_check/modules/artifacts.rs). The pinned leanchecker \
+                   and lean load one fresh FrankenLean-written module that imports the \
+                   Reference's Init and reject an ill-typed twin \
+                   (olean_mixed_producer_no_mock_e2e, run with the pin in contract-drift.yml). \
+                   rebuild.rs re-derives Reference-built images byte-identically, and since \
+                   8a010366 (franken_lean-etj.1) also the .olean.server and .olean.private \
+                   companions against their predecessors (every_shipped_stdlib_olean_rebuilds_\
+                   byte_identical: 2,433 stdlib images at the pin, all 4,862 companions). What \
+                   the README's `byte-compatible write' still overstates: rebuild re-derives a \
+                   Reference image, which is not fresh emission, and no test compares a fresh \
+                   FrankenLean-written module with the Reference's own output for the same \
+                   source. fln-olean's header lists byte-identical fresh emission, closure-\
+                   bearing v3 regions and module-system companion emission as not \
+                   implemented. Those gaps are named under franken_lean-0nz, which is closed; \
+                   franken_lean-z8j.1.20 lists it among closed beads whose criteria were not \
+                   met. (The old pointer, franken_lean-oh1j, is the interning bead.)",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -664,8 +729,11 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
         state: ClaimState::Targeted,
         evidence: "REPAIRED by commit 86035037 (bead fln-olean-doc-self-contradiction-myri). \
                    The header asserted read AND write on line 1 and deferred writing on line \
-                   6, naming no bead. It now leads with the read-only reality and cites \
-                   franken_lean-oh1j for the absent writer.",
+                   6, naming no bead. Since then fln-olean gained a fresh writer, and the \
+                   header now states what it reads and writes and lists what fresh emission \
+                   does not do (byte-identity with the Reference's own output among it). \
+                   Corrected 2026-10-05: this said the header leads with read-only reality \
+                   and cites franken_lean-oh1j for an absent writer.",
         enforcement: Enforcement::Enforced,
     },
     ClaimRow {
@@ -747,6 +815,99 @@ pub const CLAIM_MATRIX: [ClaimRow; 18] = [
                    unused, which is the right order to build one in.",
         enforcement: Enforcement::Enforced,
     },
+    // ---- README true-up, bead franken_lean-z8j.1.19 (2026-10-05) ----------------------
+    ClaimRow {
+        id: "README-DROP-IN-TODAY",
+        sites: &SITES_README_DROP_IN_TODAY,
+        claim_type: ClaimType::BoundedModel,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). The quick example's \
+                   comment said the drop-in already works unchanged on your project, editor \
+                   and lakefile. Measured at 49b53289 by the checked-in ordinary-Lean probe \
+                   (crates/fln-cli/tests/ordinary_lean_probe.rs): the drop-in `lean` accepts 3 \
+                   of the 27 programs the pinned Reference accepts. The comment now says the \
+                   drop-in is the 1.0 target and points at Live today. RE-READ 2026-10-13: \
+                   since a5c5293c (2026-10-11) headerless files run over the pin's real Init, \
+                   and Live today reports the 2026-10-07 bounded-seed probe (15 of 29, all \
+                   identical) as historical, saying in the same sentence that it does not \
+                   measure the new import route. No checked-in measurement of that route is \
+                   cited in the README; the pin's own suite is scored on bead \
+                   fln-upstream-suite-scoreboard-n04o (comment 3629: 160 of 2,961 tests/elab \
+                   files byte-identical at main 8304bd2e). The drop-in claim stays a 1.0 \
+                   target, so the state is unchanged.",
+        enforcement: Enforcement::Enforced,
+    },
+    ClaimRow {
+        id: "README-COMPARISON-TABLE-PRESENT-TENSE",
+        sites: &SITES_README_COMPARISON_TABLE,
+        claim_type: ClaimType::BoundedModel,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). Four cells of the How it \
+                   compares table gave the 1.0 target as a bare tick: mathlib tactics on our \
+                   VM, byte-compatible .olean write/ABI/LSP, deterministic parallel \
+                   elaboration, and certificates with a transparency log by default. No \
+                   mathlib tactic has run on Golem; .olean emission is pinned-format and not \
+                   claimed byte-identical to the Reference's; no front door uses fln-elab's \
+                   deterministic scheduler; receipts are opt-in and there is no transparency \
+                   log. The column header now labels the target, and each cell states today's \
+                   state after it. All four sites must stay absent.",
+        enforcement: Enforcement::Enforced,
+    },
+    ClaimRow {
+        id: "README-TRUST-BULLETS-PRESENT-TENSE",
+        sites: &SITES_README_TRUST_BULLETS,
+        claim_type: ClaimType::BoundedModel,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). Two bullets under \
+                   Determinism, trust & verification described a council of two kernel \
+                   engines with foreign witnesses and a Merkle transparency log, and a WASM \
+                   Judge, as current. Today there is one kernel engine (K1) plus the \
+                   independent checker, no foreign witness on the council and no transparency \
+                   log (see B3-DUAL-ENGINE), and no workflow or script builds a WASM artifact. \
+                   Each bullet now opens with a 1.0-target note.",
+        enforcement: Enforcement::Enforced,
+    },
+    ClaimRow {
+        id: "README-LEANC-LIVE-TODAY",
+        sites: &SITES_README_LEANC_LIVE,
+        claim_type: ClaimType::BoundedModel,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). Live today listed the \
+                   `leanc` personality as implemented and tested against real pinned \
+                   artifacts. It drives the host C compiler with the pin's flags, and all four \
+                   of its platform link lines in crates/fln-cli/src/lib.rs name the \
+                   Reference's runtime libraries (-lleancpp -lLean -lInit -lleanrt), which \
+                   FrankenLean does not build. The paragraph now says so.",
+        enforcement: Enforcement::Enforced,
+    },
+    ClaimRow {
+        id: "README-SUITE-LINKED",
+        sites: &SITES_README_SUITE_LINKED,
+        claim_type: ClaimType::BoundedModel,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). The Dependencies row said \
+                   the FrankenSuite was linked by operator decision on 2026-09-27. The decision \
+                   admitted it; nothing links it. Cargo.lock holds 33 packages, all workspace \
+                   members, with no external source entry (the same fact SUITE-INTEGRATION \
+                   cites). AGENTS.md still says the suite was linked; that copy is not governed \
+                   by this row.",
+        enforcement: Enforcement::Enforced,
+    },
+    ClaimRow {
+        id: "README-PG5-NO-REFERENCE-IN-CI",
+        sites: &SITES_README_PG5_NO_REFERENCE_IN_CI,
+        claim_type: ClaimType::Invariant,
+        state: ClaimState::Targeted,
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). The PG-5 row justified \
+                   its waiver partly by saying CI installs no Reference toolchain. The weekly \
+                   .github/workflows/contract-drift.yml workflow installs the pin with elan, as \
+                   AGENTS.md already records. Since 74f88388 it does so in two jobs: \
+                   contract-drift, and pin-gated-differentials, which runs the pin-gated \
+                   differentials terminal coverage rows cite. The waiver now rests on cost alone: a weekly \
+                   window is not per-commit coverage. The doc comment on the expiry test in \
+                   crates/fln-conformance/tests/kernel_replay.rs still repeats the old reason.",
+        enforcement: Enforcement::Enforced,
+    },
 ];
 
 const CENSUS_DOCS: [&str; 3] = [README, AGENTS, PLAN];
@@ -810,7 +971,7 @@ pub const CONCEPT_CENSUS: [ConceptCensus; 3] = [
 /// floor under it.
 ///
 /// [`every_row_cites_a_checkable_fact`]: ../../tests/witness_claim_matrix.rs
-pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
+pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
     // How many rows depend on the disputed definition. The sites pin the two definitions;
     // this pins the population, and it fires the moment ANY row's level moves — which is
     // exactly when "85 of 94, and zero under the plan's reading" stops being true.
@@ -826,7 +987,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
     (
         "B3-INDEPENDENT-CHECKER",
         Citation::OccursExactly {
-            path: "crates/fln/src/lib.rs",
+            path: "crates/fln-admission/src/lib.rs",
             needle: "SeatOrigin::IndependentImplementation",
             count: 1,
         },
@@ -835,7 +996,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
     (
         "B3-CONSENSUS-HALTS",
         Citation::OccursExactly {
-            path: "crates/fln/src/lib.rs",
+            path: "crates/fln-admission/src/lib.rs",
             needle: "convene(&checker_review.council, admitted)",
             count: 1,
         },
@@ -920,13 +1081,17 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
             count: 1,
         },
     ),
-    // This row's evidence says the matrix governs seventeen rows, so the citation tracks the
-    // row count — but it must live in a DIFFERENT file than the needle describes. Citing
-    // `witness.rs` for a literal inside `witness.rs` counts the citation itself: the first
-    // attempt used `pub const CLAIM_MATRIX: [ClaimRow; 15]` and found it twice, once as the
-    // declaration and once as its own needle. The mechanism caught that on its first run,
-    // which is a small proof it discriminates. The suite's expectation moves whenever the
-    // matrix does, so anchoring there tracks the same fact without self-reference.
+    // This citation pins the suite's ACKNOWLEDGED-row expectation, not the row count this
+    // row's evidence states. It moves when an Acknowledged row is added, removed or promoted,
+    // and NOT when an Enforced or Supported row is added: the six franken_lean-z8j.1.19 rows
+    // took the matrix from eighteen rows to twenty-four and left this needle at 14. So a stale
+    // row count in the evidence prose does not fire it; only the acknowledged population does.
+    // (Corrected 2026-10-05: this comment said the citation tracks the row count.)
+    // It lives in a DIFFERENT file than the needle describes. Citing `witness.rs` for a literal
+    // inside `witness.rs` counts the citation itself: the first attempt used
+    // `pub const CLAIM_MATRIX: [ClaimRow; 15]` and found it twice, once as the declaration and
+    // once as its own needle. The mechanism caught that on its first run, which is a small
+    // proof it discriminates.
     (
         "B8-DOCS-CI-ENFORCES-WORDING",
         Citation::OccursExactly {
@@ -943,11 +1108,31 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
             count: 1,
         },
     ),
+    // The fresh writer and the companion rebuild this row's evidence now rests on, and the
+    // header's disclosure that fresh emission is not byte-identical. The last fires when
+    // someone implements (or deletes the disclosure of) the thing the README overstates,
+    // which is the moment this Acknowledged row needs a human.
+    (
+        "OLEAN-WRITE-README",
+        Citation::OccursExactly {
+            path: "crates/fln-olean/src/write.rs",
+            needle: "pub fn encode_module(",
+            count: 1,
+        },
+    ),
+    (
+        "OLEAN-WRITE-README",
+        Citation::OccursExactly {
+            path: "crates/fln-olean/src/rebuild.rs",
+            needle: "pub fn rebuild_with_dependencies(",
+            count: 1,
+        },
+    ),
     (
         "OLEAN-WRITE-README",
         Citation::OccursExactly {
             path: "crates/fln-olean/src/lib.rs",
-            needle: "Today this crate reads",
+            needle: "emission against Reference-built fresh modules",
             count: 1,
         },
     ),
@@ -989,6 +1174,59 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 19] = [
             path: "README.md",
             needle: "0 bench targets, 0 committed baselines and 0 flame artifacts",
             count: 1,
+        },
+    ),
+    // The six README rows from franken_lean-z8j.1.19. Where the corrected sentence rests on a
+    // tree fact, the citation pins that fact; otherwise it pins the replacement disclosure, so
+    // deleting the correction fails as loudly as restoring the overclaim.
+    (
+        "README-DROP-IN-TODAY",
+        Citation::OccursExactly {
+            path: "README.md",
+            needle: "that historical result is not a measurement of the new import route",
+            count: 1,
+        },
+    ),
+    (
+        "README-COMPARISON-TABLE-PRESENT-TENSE",
+        Citation::OccursExactly {
+            path: "README.md",
+            needle: "(1.0 target; today's state in [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md))",
+            count: 1,
+        },
+    ),
+    (
+        "README-TRUST-BULLETS-PRESENT-TENSE",
+        Citation::OccursExactly {
+            path: "README.md",
+            needle: "(1.0 target. No WASM artifact is built today.)",
+            count: 1,
+        },
+    ),
+    // Fires when the link lines change, which is when the README's leanc sentence needs a
+    // human: FrankenLean building its own runtime would make it stale in the good direction.
+    (
+        "README-LEANC-LIVE-TODAY",
+        Citation::OccursExactly {
+            path: "crates/fln-cli/src/lib.rs",
+            needle: "-lleancpp",
+            count: 4,
+        },
+    ),
+    (
+        "README-SUITE-LINKED",
+        Citation::OccursExactly {
+            path: "Cargo.lock",
+            needle: "source = ",
+            count: 0,
+        },
+    ),
+    (
+        "README-PG5-NO-REFERENCE-IN-CI",
+        Citation::OccursExactly {
+            path: ".github/workflows/contract-drift.yml",
+            needle: "elan toolchain install \"leanprover/lean4:$PIN_TAG\"",
+            count: 2,
         },
     ),
 ];

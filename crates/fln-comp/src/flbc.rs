@@ -27,15 +27,23 @@ use std::fmt;
 /// 11 also admits a validated register operand for computed module names;
 /// version 12 adds the ABI-exact callable result class used by `Nat`, whose
 /// runtime representation may be either a tagged scalar or an owned mpz;
-/// version 13 carries canonical arbitrary-precision Nat literal limbs.
-pub const FLBC_SCHEMA_VERSION: u16 = 13;
+/// version 13 carries canonical arbitrary-precision Nat literal limbs;
+/// version 14 adds borrowed, shape-checked constructor discrimination;
+/// version 15 adds terminal direct and closure calls with frame ownership transfer;
+/// version 16 distinguishes erased ABI results from the Nat-specific union;
+/// version 17 adds object-field projection checked against the runtime layout;
+/// version 18 adds immutable packed integer construction and checked projection;
+/// version 19 adds total, borrowed discrimination of tagged scalar constructors;
+/// version 20 checks complete constructor allocation layouts;
+/// version 21 adds a tag-independent complete constructor-shape test.
+pub const FLBC_SCHEMA_VERSION: u16 = 21;
 
 /// Canonical binary envelope version for persisted FLBC artifacts.
 ///
 /// This is independent of [`FLBC_SCHEMA_VERSION`]: the envelope freezes byte
 /// framing and opcode numbers, while the embedded schema version freezes the
 /// program model accepted by [`validate`].
-pub const FLBC_WIRE_VERSION: u16 = 8;
+pub const FLBC_WIRE_VERSION: u16 = 16;
 
 /// Canonical witness schema for the bounded ownership pass.
 ///
@@ -51,8 +59,12 @@ pub const FLBC_WIRE_VERSION: u16 = 8;
 /// consumes; version 12 binds borrowed-result promotions and raw-object
 /// intrinsic results; version 13 binds function, direct-call, and dynamic-Apply
 /// result ownership plus exact owned/scalar invocation counts; version 14
-/// admits cyclic CFG register reuse and binds its redefinition count.
-pub const OWNERSHIP_WITNESS_VERSION: u16 = 14;
+/// admits cyclic CFG register reuse and binds its redefinition count; version
+/// 15 recognizes terminal calls as releasing the caller's remaining handles;
+/// version 16 counts erased callable results as potentially owned handles;
+/// version 17 retains dynamic constructor projection results as owned handles;
+/// version 18 borrows packed scalar inputs and tracks their allocated results.
+pub const OWNERSHIP_WITNESS_VERSION: u16 = 18;
 
 const FLBC_MAGIC: [u8; 8] = *b"FLNFLBC\0";
 
@@ -75,6 +87,15 @@ const OP_CTOR_FIELD: u8 = 15;
 const OP_CHECK_SYSTEM: u8 = 16;
 const OP_CHECK_SYSTEM_VALUE: u8 = 17;
 const OP_NAT_BIG: u8 = 18;
+const OP_CTOR_TEST: u8 = 19;
+const OP_TAIL_CALL: u8 = 20;
+const OP_TAIL_APPLY: u8 = 21;
+const OP_CTOR_FIELD_DYNAMIC: u8 = 22;
+const OP_CTOR_PACKED: u8 = 23;
+const OP_CTOR_SCALAR: u8 = 24;
+const OP_SCALAR_TAG_TEST: u8 = 25;
+const OP_CTOR_LAYOUT_TEST: u8 = 26;
+const OP_CTOR_SHAPE_TEST: u8 = 27;
 
 /// Explicit allocation and work ceilings for canonical FLBC artifacts.
 ///
@@ -159,6 +180,10 @@ pub enum CodecError {
         tag: u8,
         offset: usize,
     },
+    InvalidScalarKind {
+        tag: u8,
+        offset: usize,
+    },
     TrailingBytes {
         offset: usize,
         remaining: usize,
@@ -216,6 +241,10 @@ impl fmt::Display for CodecError {
             Self::InvalidCallableResultOwnership { tag, offset } => write!(
                 f,
                 "unknown FLBC callable result ownership tag {tag} at offset {offset}"
+            ),
+            Self::InvalidScalarKind { tag, offset } => write!(
+                f,
+                "unknown FLBC packed scalar kind {tag} at offset {offset}"
             ),
             Self::TrailingBytes { offset, remaining } => write!(
                 f,
@@ -346,8 +375,10 @@ impl ArgumentOwnership {
 ///
 /// Every class still produces one register-owned [`fln_rt::obj::Obj`] inside
 /// Golem. `Borrowed` requires the row implementation to promote a reviewed
-/// borrowed source before that source can die. `Scalar` requires a tagged
-/// immediate. `RawObject` records that the generated C signature does not
+/// borrowed source before that source can die. `Scalar` describes a C scalar
+/// return: Golem uses tagged immediates for narrow integers, and a checked
+/// constructor box for an explicitly implemented floating-point or wide
+/// integer conversion row. `RawObject` records that the generated C signature does not
 /// itself state ownership; it is executable only through a row-specific native
 /// implementation that returns an internally owned object.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -392,15 +423,17 @@ impl ResultOwnership {
 ///
 /// A completed function always transfers one register-owned [`fln_rt::obj::Obj`]
 /// to its continuation. `Owned` requires a heap object; `Scalar` requires a
-/// tagged immediate; `OwnedOrScalar` admits the ABI representation used by
-/// values such as `Nat`, where small values are immediate and large values are
-/// owned mpz objects. Borrowed and unique callable results are deliberately not
-/// representable in this bounded schema.
+/// tagged immediate; `OwnedOrScalar` admits exactly the `Nat` representation,
+/// where small values are immediate and large values are nonnegative owned
+/// mpz objects. `Erased` transfers an arbitrary ABI value, whose concrete type
+/// was erased by the compiler. It still transfers an owned handle for heap
+/// objects. Borrowed and unique callable results are not representable here.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CallableResultOwnership {
     Owned,
     Scalar,
     OwnedOrScalar,
+    Erased,
 }
 
 impl CallableResultOwnership {
@@ -409,6 +442,7 @@ impl CallableResultOwnership {
             Self::Owned => "owned",
             Self::Scalar => "scalar",
             Self::OwnedOrScalar => "owned-or-scalar",
+            Self::Erased => "erased",
         }
     }
 
@@ -417,6 +451,7 @@ impl CallableResultOwnership {
             Self::Owned => 0,
             Self::Scalar => 1,
             Self::OwnedOrScalar => 2,
+            Self::Erased => 3,
         }
     }
 
@@ -425,9 +460,91 @@ impl CallableResultOwnership {
             0 => Ok(Self::Owned),
             1 => Ok(Self::Scalar),
             2 => Ok(Self::OwnedOrScalar),
+            3 => Ok(Self::Erased),
             _ => Err(CodecError::InvalidCallableResultOwnership { tag, offset }),
         }
     }
+}
+
+/// Integer widths in a constructor's packed scalar payload. Values still travel
+/// between instructions as checked Marrow objects; these kinds describe bytes,
+/// not a second register representation.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ScalarKind {
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    USize,
+}
+
+impl ScalarKind {
+    pub const fn width(self) -> usize {
+        match self {
+            Self::UInt8 => 1,
+            Self::UInt16 => 2,
+            Self::UInt32 => 4,
+            Self::UInt64 => 8,
+            Self::USize => std::mem::size_of::<usize>(),
+        }
+    }
+
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::UInt8 => 0,
+            Self::UInt16 => 1,
+            Self::UInt32 => 2,
+            Self::UInt64 => 3,
+            Self::USize => 4,
+        }
+    }
+
+    fn from_wire_tag(tag: u8, offset: usize) -> Result<Self, CodecError> {
+        match tag {
+            0 => Ok(Self::UInt8),
+            1 => Ok(Self::UInt16),
+            2 => Ok(Self::UInt32),
+            3 => Ok(Self::UInt64),
+            4 => Ok(Self::USize),
+            _ => Err(CodecError::InvalidScalarKind { tag, offset }),
+        }
+    }
+}
+
+/// One immutable initialization of a packed scalar field. `offset` is measured
+/// in bytes from the constructor data after its header, including object slots.
+/// Initializations are in increasing, nonoverlapping byte order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedScalar<T> {
+    pub offset: u16,
+    pub kind: ScalarKind,
+    pub value: T,
+}
+
+pub(crate) fn invalid_packed_scalar<T>(
+    object_fields: usize,
+    scalar_bytes: usize,
+    scalars: &[PackedScalar<T>],
+) -> Option<(usize, u16)> {
+    let floor = object_fields.saturating_mul(std::mem::size_of::<usize>());
+    let limit = floor.saturating_add(scalar_bytes);
+    let mut previous_end = floor;
+    for (index, scalar) in scalars.iter().enumerate() {
+        let offset = usize::from(scalar.offset);
+        let end = offset.saturating_add(scalar.kind.width());
+        if offset < previous_end || end > limit {
+            return Some((index, scalar.offset));
+        }
+        previous_end = end;
+    }
+    None
+}
+
+pub(crate) fn scalar_projection_in_range(offset: u16, kind: ScalarKind) -> bool {
+    let limit = abi::MAX_CTOR_NUM_OBJS
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_add(abi::MAX_CTOR_SCALARS_SIZE);
+    usize::from(offset).saturating_add(kind.width()) <= limit
 }
 
 /// Target-independent register bytecode.
@@ -468,6 +585,50 @@ pub enum Instruction {
         fields: Vec<Register>,
         scalar_bytes: Vec<u8>,
     },
+    /// Allocate a fresh constructor after borrowing and checking all scalar
+    /// operands. Untouched bytes retain the immutable scalar template.
+    CtorPacked {
+        dst: Register,
+        tag: u8,
+        fields: Vec<Register>,
+        scalar_bytes: Vec<u8>,
+        scalars: Vec<PackedScalar<Register>>,
+    },
+    /// Return scalar 1 exactly when the borrowed object is a constructor with
+    /// this tag and object-slot count, or 0 otherwise. No field is accessed.
+    CtorTest {
+        dst: Register,
+        src: Register,
+        expected_tag: u8,
+        expected_fields: u16,
+    },
+    /// Total borrowed layout test, including the complete aligned scalar
+    /// extent. No payload is read. A zero scalar extent rejects any hidden
+    /// scalar allocation, even when tag and object-slot count match.
+    CtorLayoutTest {
+        dst: Register,
+        src: Register,
+        expected_tag: u8,
+        expected_fields: u16,
+        expected_scalar_bytes: u16,
+    },
+    /// Total borrowed constructor-layout test independent of the tag. Checks
+    /// exact object slots and the aligned allocation size without reading a
+    /// payload or granting a tag witness. Every nonconstructor is a nonmatch.
+    CtorShapeTest {
+        dst: Register,
+        src: Register,
+        expected_fields: u16,
+        expected_scalar_bytes: u16,
+    },
+    /// Return scalar 1 only when the borrowed operand is a tagged scalar with
+    /// this exact tag. Heap objects, including mpz numbers and fieldless heap
+    /// constructors, return 0 without reading their payload or invoking Nat.
+    ScalarTagTest {
+        dst: Register,
+        src: Register,
+        expected_tag: u64,
+    },
     /// Read one constructor object field after checking its complete runtime
     /// object-slot shape. Validation guarantees `field < expected_fields`.
     CtorField {
@@ -476,6 +637,23 @@ pub enum Instruction {
         expected_tag: u8,
         expected_fields: u16,
         field: u16,
+    },
+    /// Read an object field without a statically known constructor shape.
+    /// The interpreter checks the actual kind and object-slot count before
+    /// retaining the child; scalar fields are not accessed by this instruction.
+    CtorFieldDynamic {
+        dst: Register,
+        src: Register,
+        field: u16,
+    },
+    /// Read a complete integer field after checking the actual constructor
+    /// kind, object-slot floor and scalar payload bounds. Wide integers retain
+    /// all bits in Marrow's checked wide carrier.
+    CtorScalar {
+        dst: Register,
+        src: Register,
+        offset: u16,
+        kind: ScalarKind,
     },
     Array {
         dst: Register,
@@ -495,6 +673,15 @@ pub enum Instruction {
         argument_ownership: Vec<ArgumentOwnership>,
         result_ownership: CallableResultOwnership,
     },
+    /// Transfer operands to a direct callee, release all remaining caller
+    /// handles, and inherit its return continuation without adding a frame.
+    /// The callee and this function must have the same result contract.
+    TailCall {
+        function: FunctionId,
+        args: Vec<Register>,
+        argument_ownership: Vec<ArgumentOwnership>,
+        result_ownership: CallableResultOwnership,
+    },
     /// Build a closure over the leading parameters of `function`. At least
     /// one parameter must remain open for later application.
     Closure {
@@ -508,6 +695,17 @@ pub enum Instruction {
     /// applies the remainder to the value returned by that call.
     Apply {
         dst: Register,
+        closure: Register,
+        args: Vec<Register>,
+        argument_ownership: Vec<ArgumentOwnership>,
+        result_ownership: CallableResultOwnership,
+    },
+    /// Return a closure application. Exact applications replace the caller's
+    /// frame. Underapplication returns a closure; overapplication retains only
+    /// the bounded continuation needed to apply the remaining operands.
+    /// All old register handles are released after argument transfer. The final
+    /// result contract must equal this function's contract.
+    TailApply {
         closure: Register,
         args: Vec<Register>,
         argument_ownership: Vec<ArgumentOwnership>,
@@ -552,14 +750,29 @@ impl Instruction {
             | Self::Move { src, .. }
             | Self::Drop { src }
             | Self::CtorField { src, .. }
+            | Self::CtorFieldDynamic { src, .. }
+            | Self::CtorScalar { src, .. }
+            | Self::CtorTest { src, .. }
+            | Self::CtorLayoutTest { src, .. }
+            | Self::CtorShapeTest { src, .. }
+            | Self::ScalarTagTest { src, .. }
             | Self::CheckSystemValue { module_name: src } => {
                 vec![*src]
             }
             Self::Ctor { fields, .. } => fields.clone(),
+            Self::CtorPacked {
+                fields, scalars, ..
+            } => fields
+                .iter()
+                .copied()
+                .chain(scalars.iter().map(|scalar| scalar.value))
+                .collect(),
             Self::Array { items, .. } => items.clone(),
-            Self::Intrinsic { args, .. } | Self::Call { args, .. } => args.clone(),
+            Self::Intrinsic { args, .. }
+            | Self::Call { args, .. }
+            | Self::TailCall { args, .. } => args.clone(),
             Self::Closure { captures, .. } => captures.clone(),
-            Self::Apply { closure, args, .. } => {
+            Self::Apply { closure, args, .. } | Self::TailApply { closure, args, .. } => {
                 let mut reads = Vec::with_capacity(args.len() + 1);
                 reads.push(*closure);
                 reads.extend_from_slice(args);
@@ -579,13 +792,22 @@ impl Instruction {
             | Self::Copy { dst, .. }
             | Self::Move { dst, .. }
             | Self::Ctor { dst, .. }
+            | Self::CtorPacked { dst, .. }
             | Self::CtorField { dst, .. }
+            | Self::CtorFieldDynamic { dst, .. }
+            | Self::CtorScalar { dst, .. }
+            | Self::CtorTest { dst, .. }
+            | Self::CtorLayoutTest { dst, .. }
+            | Self::CtorShapeTest { dst, .. }
+            | Self::ScalarTagTest { dst, .. }
             | Self::Array { dst, .. }
             | Self::Intrinsic { dst, .. }
             | Self::Call { dst, .. }
             | Self::Closure { dst, .. }
             | Self::Apply { dst, .. } => Some(*dst),
             Self::Drop { .. }
+            | Self::TailCall { .. }
+            | Self::TailApply { .. }
             | Self::Jump { .. }
             | Self::JumpIfZero { .. }
             | Self::CheckSystem { .. }
@@ -593,6 +815,12 @@ impl Instruction {
             | Self::Return { .. }
             | Self::Panic { .. } => None,
         }
+    }
+
+    /// Unlike a normal call, this instruction owns and exits the current
+    /// register frame. Argument dispositions still govern transfer to the callee.
+    const fn exits_frame(&self) -> bool {
+        matches!(self, Self::TailCall { .. } | Self::TailApply { .. })
     }
 }
 
@@ -1296,6 +1524,12 @@ pub enum ValidationError {
         expected: CallableResultOwnership,
         actual: CallableResultOwnership,
     },
+    TailResultOwnershipContract {
+        function: FunctionId,
+        pc: Pc,
+        expected: CallableResultOwnership,
+        actual: CallableResultOwnership,
+    },
     CallConsumeAlias {
         function: FunctionId,
         pc: Pc,
@@ -1448,6 +1682,18 @@ pub enum ValidationError {
         pc: Pc,
         count: usize,
     },
+    PackedScalarLayout {
+        function: FunctionId,
+        pc: Pc,
+        scalar: usize,
+        offset: u16,
+    },
+    ScalarProjectionOffsetOutOfRange {
+        function: FunctionId,
+        pc: Pc,
+        offset: u16,
+        kind: ScalarKind,
+    },
     CtorFieldShapeOutOfRange {
         function: FunctionId,
         pc: Pc,
@@ -1457,6 +1703,11 @@ pub enum ValidationError {
         function: FunctionId,
         pc: Pc,
         expected_fields: u16,
+        field: u16,
+    },
+    CtorFieldIndexOutOfRange {
+        function: FunctionId,
+        pc: Pc,
         field: u16,
     },
     Fallthrough {
@@ -1613,6 +1864,19 @@ impl fmt::Display for ValidationError {
                 function.get(),
                 pc.get(),
                 target.get(),
+                actual.token(),
+                expected.token()
+            ),
+            Self::TailResultOwnershipContract {
+                function,
+                pc,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "function {} pc {} tail result declares {}, expected {}",
+                function.get(),
+                pc.get(),
                 actual.token(),
                 expected.token()
             ),
@@ -1896,6 +2160,28 @@ impl fmt::Display for ValidationError {
                 function.get(),
                 pc.get()
             ),
+            Self::PackedScalarLayout {
+                function,
+                pc,
+                scalar,
+                offset,
+            } => write!(
+                f,
+                "function {} pc {} packed scalar {scalar} at byte {offset} is out of bounds, overlapping or unordered",
+                function.get(),
+                pc.get()
+            ),
+            Self::ScalarProjectionOffsetOutOfRange {
+                function,
+                pc,
+                offset,
+                kind,
+            } => write!(
+                f,
+                "function {} pc {} {kind:?} projection at byte {offset} exceeds the ABI constructor limit",
+                function.get(),
+                pc.get()
+            ),
             Self::CtorFieldShapeOutOfRange {
                 function,
                 pc,
@@ -1914,6 +2200,16 @@ impl fmt::Display for ValidationError {
             } => write!(
                 f,
                 "function {} pc {} projection field {field} is outside {expected_fields} constructor fields",
+                function.get(),
+                pc.get()
+            ),
+            Self::CtorFieldIndexOutOfRange {
+                function,
+                pc,
+                field,
+            } => write!(
+                f,
+                "function {} pc {} projection field {field} exceeds the ABI constructor limit",
                 function.get(),
                 pc.get()
             ),
@@ -2147,6 +2443,20 @@ fn encode_instruction(encoder: &mut Encoder, instruction: &Instruction) -> Resul
             encoder.registers(fields)?;
             encoder.bytes("constructor scalar bytes", scalar_bytes)
         }
+        Instruction::CtorPacked {
+            dst,
+            tag,
+            fields,
+            scalar_bytes,
+            scalars,
+        } => {
+            encoder.u8(OP_CTOR_PACKED)?;
+            encoder.register(*dst)?;
+            encoder.u8(*tag)?;
+            encoder.registers(fields)?;
+            encoder.bytes("constructor scalar bytes", scalar_bytes)?;
+            encoder.packed_scalars(scalars)
+        }
         Instruction::CtorField {
             dst,
             src,
@@ -2160,6 +2470,72 @@ fn encode_instruction(encoder: &mut Encoder, instruction: &Instruction) -> Resul
             encoder.u8(*expected_tag)?;
             encoder.u16(*expected_fields)?;
             encoder.u16(*field)
+        }
+        Instruction::CtorFieldDynamic { dst, src, field } => {
+            encoder.u8(OP_CTOR_FIELD_DYNAMIC)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u16(*field)
+        }
+        Instruction::CtorScalar {
+            dst,
+            src,
+            offset,
+            kind,
+        } => {
+            encoder.u8(OP_CTOR_SCALAR)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u16(*offset)?;
+            encoder.u8(kind.wire_tag())
+        }
+        Instruction::CtorTest {
+            dst,
+            src,
+            expected_tag,
+            expected_fields,
+        } => {
+            encoder.u8(OP_CTOR_TEST)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u8(*expected_tag)?;
+            encoder.u16(*expected_fields)
+        }
+        Instruction::CtorLayoutTest {
+            dst,
+            src,
+            expected_tag,
+            expected_fields,
+            expected_scalar_bytes,
+        } => {
+            encoder.u8(OP_CTOR_LAYOUT_TEST)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u8(*expected_tag)?;
+            encoder.u16(*expected_fields)?;
+            encoder.u16(*expected_scalar_bytes)
+        }
+        Instruction::CtorShapeTest {
+            dst,
+            src,
+            expected_fields,
+            expected_scalar_bytes,
+        } => {
+            encoder.u8(OP_CTOR_SHAPE_TEST)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u16(*expected_fields)?;
+            encoder.u16(*expected_scalar_bytes)
+        }
+        Instruction::ScalarTagTest {
+            dst,
+            src,
+            expected_tag,
+        } => {
+            encoder.u8(OP_SCALAR_TAG_TEST)?;
+            encoder.register(*dst)?;
+            encoder.register(*src)?;
+            encoder.u64(*expected_tag)
         }
         Instruction::Array { dst, items } => {
             encoder.u8(OP_ARRAY)?;
@@ -2205,6 +2581,30 @@ fn encode_instruction(encoder: &mut Encoder, instruction: &Instruction) -> Resul
             encoder.u32(function.get())?;
             encoder.registers(captures)?;
             encoder.argument_ownership(capture_ownership)
+        }
+        Instruction::TailCall {
+            function,
+            args,
+            argument_ownership,
+            result_ownership,
+        } => {
+            encoder.u8(OP_TAIL_CALL)?;
+            encoder.u32(function.get())?;
+            encoder.registers(args)?;
+            encoder.argument_ownership(argument_ownership)?;
+            encoder.callable_result_ownership(*result_ownership)
+        }
+        Instruction::TailApply {
+            closure,
+            args,
+            argument_ownership,
+            result_ownership,
+        } => {
+            encoder.u8(OP_TAIL_APPLY)?;
+            encoder.register(*closure)?;
+            encoder.registers(args)?;
+            encoder.argument_ownership(argument_ownership)?;
+            encoder.callable_result_ownership(*result_ownership)
         }
         Instruction::Apply {
             dst,
@@ -2286,12 +2686,54 @@ fn decode_instruction(decoder: &mut Decoder<'_>) -> Result<Instruction, CodecErr
             fields: decoder.registers()?,
             scalar_bytes: decoder.bytes("constructor scalar bytes")?,
         }),
+        OP_CTOR_PACKED => Ok(Instruction::CtorPacked {
+            dst: decoder.register()?,
+            tag: decoder.u8()?,
+            fields: decoder.registers()?,
+            scalar_bytes: decoder.bytes("constructor scalar bytes")?,
+            scalars: decoder.packed_scalars()?,
+        }),
         OP_CTOR_FIELD => Ok(Instruction::CtorField {
             dst: decoder.register()?,
             src: decoder.register()?,
             expected_tag: decoder.u8()?,
             expected_fields: decoder.u16()?,
             field: decoder.u16()?,
+        }),
+        OP_CTOR_FIELD_DYNAMIC => Ok(Instruction::CtorFieldDynamic {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            field: decoder.u16()?,
+        }),
+        OP_CTOR_SCALAR => Ok(Instruction::CtorScalar {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            offset: decoder.u16()?,
+            kind: decoder.scalar_kind()?,
+        }),
+        OP_CTOR_TEST => Ok(Instruction::CtorTest {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            expected_tag: decoder.u8()?,
+            expected_fields: decoder.u16()?,
+        }),
+        OP_CTOR_LAYOUT_TEST => Ok(Instruction::CtorLayoutTest {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            expected_tag: decoder.u8()?,
+            expected_fields: decoder.u16()?,
+            expected_scalar_bytes: decoder.u16()?,
+        }),
+        OP_CTOR_SHAPE_TEST => Ok(Instruction::CtorShapeTest {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            expected_fields: decoder.u16()?,
+            expected_scalar_bytes: decoder.u16()?,
+        }),
+        OP_SCALAR_TAG_TEST => Ok(Instruction::ScalarTagTest {
+            dst: decoder.register()?,
+            src: decoder.register()?,
+            expected_tag: decoder.u64()?,
         }),
         OP_ARRAY => Ok(Instruction::Array {
             dst: decoder.register()?,
@@ -2337,6 +2779,18 @@ fn decode_instruction(decoder: &mut Decoder<'_>) -> Result<Instruction, CodecErr
         }),
         OP_CHECK_SYSTEM_VALUE => Ok(Instruction::CheckSystemValue {
             module_name: decoder.register()?,
+        }),
+        OP_TAIL_CALL => Ok(Instruction::TailCall {
+            function: FunctionId::new(decoder.u32()?),
+            args: decoder.registers()?,
+            argument_ownership: decoder.argument_ownership()?,
+            result_ownership: decoder.callable_result_ownership()?,
+        }),
+        OP_TAIL_APPLY => Ok(Instruction::TailApply {
+            closure: decoder.register()?,
+            args: decoder.registers()?,
+            argument_ownership: decoder.argument_ownership()?,
+            result_ownership: decoder.callable_result_ownership()?,
         }),
         OP_RETURN => Ok(Instruction::Return {
             src: decoder.register()?,
@@ -2454,6 +2908,22 @@ impl Encoder {
         self.len("register vector", registers.len())?;
         for register in registers {
             self.u16(register.get())?;
+        }
+        Ok(())
+    }
+
+    fn packed_scalars(&mut self, scalars: &[PackedScalar<Register>]) -> Result<(), CodecError> {
+        self.operands = checked_total(
+            CodecResource::Operands,
+            self.operands,
+            scalars.len(),
+            self.limits.max_operands,
+        )?;
+        self.len("packed scalar operands", scalars.len())?;
+        for scalar in scalars {
+            self.u16(scalar.offset)?;
+            self.u8(scalar.kind.wire_tag())?;
+            self.u16(scalar.value.get())?;
         }
         Ok(())
     }
@@ -2649,6 +3119,38 @@ impl<'a> Decoder<'a> {
         Ok(registers)
     }
 
+    fn scalar_kind(&mut self) -> Result<ScalarKind, CodecError> {
+        let offset = self.offset;
+        let tag = self.u8()?;
+        ScalarKind::from_wire_tag(tag, offset)
+    }
+
+    fn packed_scalars(&mut self) -> Result<Vec<PackedScalar<Register>>, CodecError> {
+        let count = self.len("packed scalar operands")?;
+        self.operands = checked_total(
+            CodecResource::Operands,
+            self.operands,
+            count,
+            self.limits.max_operands,
+        )?;
+        self.require_items(count, 5)?;
+        let mut scalars = Vec::new();
+        scalars
+            .try_reserve_exact(count)
+            .map_err(|_| CodecError::AllocationFailure {
+                resource: CodecResource::Operands,
+                requested: count,
+            })?;
+        for _ in 0..count {
+            scalars.push(PackedScalar {
+                offset: self.u16()?,
+                kind: self.scalar_kind()?,
+                value: Register::new(self.u16()?),
+            });
+        }
+        Ok(scalars)
+    }
+
     fn argument_ownership(&mut self) -> Result<Vec<ArgumentOwnership>, CodecError> {
         let count = self.len("intrinsic argument ownership")?;
         self.operands = checked_total(
@@ -2783,6 +3285,21 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
         if let Some(register) = instruction.written_register() {
             check_register(function, pc, register)?;
         }
+        if let Instruction::TailCall {
+            result_ownership, ..
+        }
+        | Instruction::TailApply {
+            result_ownership, ..
+        } = instruction
+            && *result_ownership != function.result_ownership
+        {
+            return Err(ValidationError::TailResultOwnershipContract {
+                function: function.id,
+                pc,
+                expected: function.result_ownership,
+                actual: *result_ownership,
+            });
+        }
         match instruction {
             Instruction::Jump { target } => check_target(function, pc, *target)?,
             Instruction::JumpIfZero { zero, nonzero, .. } => {
@@ -2795,6 +3312,12 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 argument_ownership,
                 result_ownership,
                 ..
+            }
+            | Instruction::TailCall {
+                function: target,
+                args,
+                argument_ownership,
+                result_ownership,
             } => {
                 let Some(callee) = target.index().and_then(|i| program.functions.get(i)) else {
                     return Err(ValidationError::MissingCallTarget {
@@ -2874,6 +3397,12 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 args,
                 argument_ownership,
                 ..
+            }
+            | Instruction::TailApply {
+                closure,
+                args,
+                argument_ownership,
+                ..
             } => {
                 if args.is_empty() {
                     return Err(ValidationError::EmptyApply {
@@ -2889,7 +3418,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 argument_ownership,
                 ..
             } => {
-                if !valid_extern_row(row) {
+                if !valid_intrinsic_row(row) {
                     return Err(ValidationError::InvalidExternRow {
                         function: function.id,
                         pc,
@@ -2934,6 +3463,12 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 fields,
                 scalar_bytes,
                 ..
+            }
+            | Instruction::CtorPacked {
+                tag,
+                fields,
+                scalar_bytes,
+                ..
             } => {
                 if *tag > abi::TAG_MAX_CTOR_TAG {
                     return Err(ValidationError::CtorTagOutOfRange {
@@ -2942,18 +3477,29 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                         tag: *tag,
                     });
                 }
-                if fields.len() >= abi::MAX_CTOR_FIELDS {
+                if fields.len() > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::TooManyCtorFields {
                         function: function.id,
                         pc,
                         count: fields.len(),
                     });
                 }
-                if scalar_bytes.len() >= abi::MAX_CTOR_SCALARS_SIZE {
+                if scalar_bytes.len() > abi::MAX_CTOR_SCALARS_SIZE {
                     return Err(ValidationError::TooManyCtorScalarBytes {
                         function: function.id,
                         pc,
                         count: scalar_bytes.len(),
+                    });
+                }
+                if let Instruction::CtorPacked { scalars, .. } = instruction
+                    && let Some((scalar, offset)) =
+                        invalid_packed_scalar(fields.len(), scalar_bytes.len(), scalars)
+                {
+                    return Err(ValidationError::PackedScalarLayout {
+                        function: function.id,
+                        pc,
+                        scalar,
+                        offset,
                     });
                 }
             }
@@ -2970,7 +3516,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                         tag: *expected_tag,
                     });
                 }
-                if usize::from(*expected_fields) >= abi::MAX_CTOR_FIELDS {
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::CtorFieldShapeOutOfRange {
                         function: function.id,
                         pc,
@@ -2986,7 +3532,84 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                     });
                 }
             }
+            Instruction::CtorFieldDynamic { field, .. } => {
+                if usize::from(*field) >= abi::MAX_CTOR_NUM_OBJS {
+                    return Err(ValidationError::CtorFieldIndexOutOfRange {
+                        function: function.id,
+                        pc,
+                        field: *field,
+                    });
+                }
+            }
+            Instruction::CtorScalar { offset, kind, .. } => {
+                if !scalar_projection_in_range(*offset, *kind) {
+                    return Err(ValidationError::ScalarProjectionOffsetOutOfRange {
+                        function: function.id,
+                        pc,
+                        offset: *offset,
+                        kind: *kind,
+                    });
+                }
+            }
+            Instruction::CtorTest {
+                expected_tag,
+                expected_fields,
+                ..
+            }
+            | Instruction::CtorLayoutTest {
+                expected_tag,
+                expected_fields,
+                ..
+            } => {
+                if *expected_tag > abi::TAG_MAX_CTOR_TAG {
+                    return Err(ValidationError::CtorTagOutOfRange {
+                        function: function.id,
+                        pc,
+                        tag: *expected_tag,
+                    });
+                }
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
+                    return Err(ValidationError::CtorFieldShapeOutOfRange {
+                        function: function.id,
+                        pc,
+                        expected_fields: *expected_fields,
+                    });
+                }
+                if let Instruction::CtorLayoutTest {
+                    expected_scalar_bytes,
+                    ..
+                } = instruction
+                    && usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE
+                {
+                    return Err(ValidationError::TooManyCtorScalarBytes {
+                        function: function.id,
+                        pc,
+                        count: usize::from(*expected_scalar_bytes),
+                    });
+                }
+            }
+            Instruction::CtorShapeTest {
+                expected_fields,
+                expected_scalar_bytes,
+                ..
+            } => {
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
+                    return Err(ValidationError::CtorFieldShapeOutOfRange {
+                        function: function.id,
+                        pc,
+                        expected_fields: *expected_fields,
+                    });
+                }
+                if usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE {
+                    return Err(ValidationError::TooManyCtorScalarBytes {
+                        function: function.id,
+                        pc,
+                        count: usize::from(*expected_scalar_bytes),
+                    });
+                }
+            }
             Instruction::String { .. }
+            | Instruction::ScalarTagTest { .. }
             | Instruction::Copy { .. }
             | Instruction::Move { .. }
             | Instruction::Drop { .. }
@@ -3028,10 +3651,11 @@ fn check_target(function: &Function, pc: Pc, target: Pc) -> Result<(), Validatio
     Ok(())
 }
 
-fn valid_extern_row(row: &str) -> bool {
-    row.strip_prefix("extern:").is_some_and(|name| {
-        !name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_whitespace())
-    })
+fn valid_intrinsic_row(row: &str) -> bool {
+    crate::fir::valid_mirror_row(row)
+        || row.strip_prefix("extern:").is_some_and(|name| {
+            !name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_whitespace())
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -3392,7 +4016,10 @@ fn validate_definite_initialization(function: &Function) -> Result<(), Validatio
                 successors[0] = zero.index();
                 successors[1] = nonzero.index();
             }
-            Instruction::Return { .. } | Instruction::Panic { .. } => {}
+            Instruction::Return { .. }
+            | Instruction::Panic { .. }
+            | Instruction::TailCall { .. }
+            | Instruction::TailApply { .. } => {}
             _ => {
                 let next = offset + 1;
                 if next == function.code.len() {
@@ -3454,10 +4081,26 @@ fn ownership_reads<E>(
         | Instruction::Move { src, .. }
         | Instruction::Drop { src }
         | Instruction::CtorField { src, .. }
+        | Instruction::CtorFieldDynamic { src, .. }
+        | Instruction::CtorScalar { src, .. }
+        | Instruction::CtorTest { src, .. }
+        | Instruction::CtorLayoutTest { src, .. }
+        | Instruction::CtorShapeTest { src, .. }
+        | Instruction::ScalarTagTest { src, .. }
         | Instruction::CheckSystemValue { module_name: src } => visit(*src)?,
         Instruction::Ctor { fields, .. } => {
             for register in fields {
                 visit(*register)?;
+            }
+        }
+        Instruction::CtorPacked {
+            fields, scalars, ..
+        } => {
+            for register in fields {
+                visit(*register)?;
+            }
+            for scalar in scalars {
+                visit(scalar.value)?;
             }
         }
         Instruction::Array { items, .. } => {
@@ -3465,7 +4108,9 @@ fn ownership_reads<E>(
                 visit(*register)?;
             }
         }
-        Instruction::Intrinsic { args, .. } | Instruction::Call { args, .. } => {
+        Instruction::Intrinsic { args, .. }
+        | Instruction::Call { args, .. }
+        | Instruction::TailCall { args, .. } => {
             for register in args {
                 visit(*register)?;
             }
@@ -3475,7 +4120,7 @@ fn ownership_reads<E>(
                 visit(*register)?;
             }
         }
-        Instruction::Apply { closure, args, .. } => {
+        Instruction::Apply { closure, args, .. } | Instruction::TailApply { closure, args, .. } => {
             visit(*closure)?;
             for register in args {
                 visit(*register)?;
@@ -3503,7 +4148,17 @@ fn ownership_consumes<E>(
             argument_ownership,
             ..
         }
+        | Instruction::TailCall {
+            args,
+            argument_ownership,
+            ..
+        }
         | Instruction::Apply {
+            args,
+            argument_ownership,
+            ..
+        }
+        | Instruction::TailApply {
             args,
             argument_ownership,
             ..
@@ -3555,6 +4210,9 @@ fn consumed_call_argument_count(instruction: &Instruction) -> usize {
     match instruction {
         Instruction::Call {
             argument_ownership, ..
+        }
+        | Instruction::TailCall {
+            argument_ownership, ..
         } => argument_ownership
             .iter()
             .filter(|disposition| disposition.consumes())
@@ -3578,6 +4236,9 @@ fn consumed_closure_capture_count(instruction: &Instruction) -> usize {
 fn consumed_apply_argument_count(instruction: &Instruction) -> usize {
     match instruction {
         Instruction::Apply {
+            argument_ownership, ..
+        }
+        | Instruction::TailApply {
             argument_ownership, ..
         } => argument_ownership
             .iter()
@@ -3612,11 +4273,23 @@ fn owned_callable_result_count(instruction: &Instruction) -> usize {
         instruction,
         Instruction::Call {
             result_ownership: CallableResultOwnership::Owned
-                | CallableResultOwnership::OwnedOrScalar,
+                | CallableResultOwnership::OwnedOrScalar
+                | CallableResultOwnership::Erased,
             ..
         } | Instruction::Apply {
             result_ownership: CallableResultOwnership::Owned
-                | CallableResultOwnership::OwnedOrScalar,
+                | CallableResultOwnership::OwnedOrScalar
+                | CallableResultOwnership::Erased,
+            ..
+        } | Instruction::TailCall {
+            result_ownership: CallableResultOwnership::Owned
+                | CallableResultOwnership::OwnedOrScalar
+                | CallableResultOwnership::Erased,
+            ..
+        } | Instruction::TailApply {
+            result_ownership: CallableResultOwnership::Owned
+                | CallableResultOwnership::OwnedOrScalar
+                | CallableResultOwnership::Erased,
             ..
         }
     ))
@@ -3629,6 +4302,12 @@ fn scalar_callable_result_count(instruction: &Instruction) -> usize {
             result_ownership: CallableResultOwnership::Scalar,
             ..
         } | Instruction::Apply {
+            result_ownership: CallableResultOwnership::Scalar,
+            ..
+        } | Instruction::TailCall {
+            result_ownership: CallableResultOwnership::Scalar,
+            ..
+        } | Instruction::TailApply {
             result_ownership: CallableResultOwnership::Scalar,
             ..
         }
@@ -3646,11 +4325,20 @@ fn ownership_operand_count(instruction: &Instruction) -> usize {
         | Instruction::Move { .. }
         | Instruction::Drop { .. }
         | Instruction::CtorField { .. }
+        | Instruction::CtorFieldDynamic { .. }
+        | Instruction::CtorScalar { .. }
+        | Instruction::CtorTest { .. }
+        | Instruction::CtorLayoutTest { .. }
+        | Instruction::CtorShapeTest { .. }
+        | Instruction::ScalarTagTest { .. }
         | Instruction::CheckSystemValue { .. }
         | Instruction::JumpIfZero { .. }
         | Instruction::Return { .. }
         | Instruction::Panic { .. } => 1,
         Instruction::Ctor { fields, .. } => fields.len(),
+        Instruction::CtorPacked {
+            fields, scalars, ..
+        } => fields.len().saturating_add(scalars.len()),
         Instruction::Array { items, .. } => items.len(),
         Instruction::Intrinsic {
             args,
@@ -3664,6 +4352,11 @@ fn ownership_operand_count(instruction: &Instruction) -> usize {
             args,
             argument_ownership,
             ..
+        }
+        | Instruction::TailCall {
+            args,
+            argument_ownership,
+            ..
         } => args
             .len()
             .saturating_add(argument_ownership.len())
@@ -3674,6 +4367,11 @@ fn ownership_operand_count(instruction: &Instruction) -> usize {
             ..
         } => captures.len().saturating_add(capture_ownership.len()),
         Instruction::Apply {
+            args,
+            argument_ownership,
+            ..
+        }
+        | Instruction::TailApply {
             args,
             argument_ownership,
             ..
@@ -3693,7 +4391,10 @@ fn ownership_operand_total(function: &Function) -> usize {
 
 fn ownership_cfg_edge_count(instruction: &Instruction) -> usize {
     match instruction {
-        Instruction::Return { .. } | Instruction::Panic { .. } => 0,
+        Instruction::Return { .. }
+        | Instruction::Panic { .. }
+        | Instruction::TailCall { .. }
+        | Instruction::TailApply { .. } => 0,
         Instruction::JumpIfZero { .. } => 2,
         _ => 1,
     }
@@ -3703,7 +4404,9 @@ fn ownership_payload_bytes(instruction: &Instruction) -> usize {
     match instruction {
         Instruction::NatBig { limbs_le, .. } => limbs_le.len().saturating_mul(8),
         Instruction::String { value, .. } => value.len(),
-        Instruction::Ctor { scalar_bytes, .. } => scalar_bytes.len(),
+        Instruction::Ctor { scalar_bytes, .. } | Instruction::CtorPacked { scalar_bytes, .. } => {
+            scalar_bytes.len()
+        }
         Instruction::Intrinsic { row, .. } => row.len(),
         Instruction::CheckSystem { module_name } => module_name.len(),
         Instruction::Nat { .. }
@@ -3711,10 +4414,18 @@ fn ownership_payload_bytes(instruction: &Instruction) -> usize {
         | Instruction::Move { .. }
         | Instruction::Drop { .. }
         | Instruction::CtorField { .. }
+        | Instruction::CtorFieldDynamic { .. }
+        | Instruction::CtorScalar { .. }
+        | Instruction::CtorTest { .. }
+        | Instruction::CtorLayoutTest { .. }
+        | Instruction::CtorShapeTest { .. }
+        | Instruction::ScalarTagTest { .. }
         | Instruction::Array { .. }
         | Instruction::Call { .. }
+        | Instruction::TailCall { .. }
         | Instruction::Closure { .. }
         | Instruction::Apply { .. }
+        | Instruction::TailApply { .. }
         | Instruction::Jump { .. }
         | Instruction::JumpIfZero { .. }
         | Instruction::CheckSystemValue { .. }
@@ -3894,6 +4605,19 @@ fn ownership_clone_instruction(instruction: &Instruction) -> Result<Instruction,
             fields: ownership_clone_copy(fields, OwnershipResource::Operands)?,
             scalar_bytes: ownership_clone_copy(scalar_bytes, OwnershipResource::PayloadBytes)?,
         },
+        Instruction::CtorPacked {
+            dst,
+            tag,
+            fields,
+            scalar_bytes,
+            scalars,
+        } => Instruction::CtorPacked {
+            dst: *dst,
+            tag: *tag,
+            fields: ownership_clone_copy(fields, OwnershipResource::Operands)?,
+            scalar_bytes: ownership_clone_copy(scalar_bytes, OwnershipResource::PayloadBytes)?,
+            scalars: ownership_clone_copy(scalars, OwnershipResource::Operands)?,
+        },
         Instruction::CtorField {
             dst,
             src,
@@ -3906,6 +4630,66 @@ fn ownership_clone_instruction(instruction: &Instruction) -> Result<Instruction,
             expected_tag: *expected_tag,
             expected_fields: *expected_fields,
             field: *field,
+        },
+        Instruction::CtorFieldDynamic { dst, src, field } => Instruction::CtorFieldDynamic {
+            dst: *dst,
+            src: *src,
+            field: *field,
+        },
+        Instruction::CtorScalar {
+            dst,
+            src,
+            offset,
+            kind,
+        } => Instruction::CtorScalar {
+            dst: *dst,
+            src: *src,
+            offset: *offset,
+            kind: *kind,
+        },
+        Instruction::CtorTest {
+            dst,
+            src,
+            expected_tag,
+            expected_fields,
+        } => Instruction::CtorTest {
+            dst: *dst,
+            src: *src,
+            expected_tag: *expected_tag,
+            expected_fields: *expected_fields,
+        },
+        Instruction::ScalarTagTest {
+            dst,
+            src,
+            expected_tag,
+        } => Instruction::ScalarTagTest {
+            dst: *dst,
+            src: *src,
+            expected_tag: *expected_tag,
+        },
+        Instruction::CtorLayoutTest {
+            dst,
+            src,
+            expected_tag,
+            expected_fields,
+            expected_scalar_bytes,
+        } => Instruction::CtorLayoutTest {
+            dst: *dst,
+            src: *src,
+            expected_tag: *expected_tag,
+            expected_fields: *expected_fields,
+            expected_scalar_bytes: *expected_scalar_bytes,
+        },
+        Instruction::CtorShapeTest {
+            dst,
+            src,
+            expected_fields,
+            expected_scalar_bytes,
+        } => Instruction::CtorShapeTest {
+            dst: *dst,
+            src: *src,
+            expected_fields: *expected_fields,
+            expected_scalar_bytes: *expected_scalar_bytes,
         },
         Instruction::Array { dst, items } => Instruction::Array {
             dst: *dst,
@@ -3973,6 +4757,34 @@ fn ownership_clone_instruction(instruction: &Instruction) -> Result<Instruction,
             )?,
             result_ownership: *result_ownership,
         },
+        Instruction::TailCall {
+            function,
+            args,
+            argument_ownership,
+            result_ownership,
+        } => Instruction::TailCall {
+            function: *function,
+            args: ownership_clone_copy(args, OwnershipResource::Operands)?,
+            argument_ownership: ownership_clone_copy(
+                argument_ownership,
+                OwnershipResource::Operands,
+            )?,
+            result_ownership: *result_ownership,
+        },
+        Instruction::TailApply {
+            closure,
+            args,
+            argument_ownership,
+            result_ownership,
+        } => Instruction::TailApply {
+            closure: *closure,
+            args: ownership_clone_copy(args, OwnershipResource::Operands)?,
+            argument_ownership: ownership_clone_copy(
+                argument_ownership,
+                OwnershipResource::Operands,
+            )?,
+            result_ownership: *result_ownership,
+        },
         Instruction::Jump { target } => Instruction::Jump { target: *target },
         Instruction::JumpIfZero {
             cond,
@@ -4005,7 +4817,10 @@ fn ownership_successors(function: &Function, offset: usize) -> [Option<usize>; 2
     match &function.code[offset] {
         Instruction::Jump { target } => [target.index(), None],
         Instruction::JumpIfZero { zero, nonzero, .. } => [zero.index(), nonzero.index()],
-        Instruction::Return { .. } | Instruction::Panic { .. } => [None, None],
+        Instruction::Return { .. }
+        | Instruction::Panic { .. }
+        | Instruction::TailCall { .. }
+        | Instruction::TailApply { .. } => [None, None],
         _ => [offset.checked_add(1), None],
     }
 }
@@ -4523,6 +5338,12 @@ fn insert_linear_function(
             }
             live[dst.index()] = true;
             inferred_moves = inferred_moves.saturating_add(1);
+        } else if instruction.exits_frame() {
+            // Terminal calls transfer their operands before releasing the
+            // entire old frame. No post-call drop can be emitted on this edge.
+            live.fill(false);
+            current_epoch.fill(None);
+            continue;
         } else if let Some(terminal) = ownership_terminal(instruction) {
             if !live[terminal.index()] {
                 return Err(OwnershipError::OwnershipState {
@@ -5416,7 +6237,9 @@ fn validate_linear_candidate(
     source
         .code
         .last()
-        .and_then(ownership_terminal)
+        .filter(|instruction| {
+            instruction.exits_frame() || ownership_terminal(instruction).is_some()
+        })
         .ok_or(OwnershipError::SkeletonMismatch {
             function: source.id,
             source_instruction: source.code.len().saturating_sub(1),
@@ -5520,6 +6343,9 @@ fn validate_linear_candidate(
             }
             live[dst.index()] = true;
             inferred_moves = inferred_moves.saturating_add(1);
+        } else if source_instruction.exits_frame() {
+            live.fill(false);
+            current_epochs.fill(None);
         } else if let Some(transferred) = ownership_terminal(source_instruction) {
             live[transferred.index()] = false;
         } else if let Some(dst) = source_instruction.written_register() {
@@ -5537,7 +6363,7 @@ fn validate_linear_candidate(
             next_epoch = next_epoch.saturating_add(1);
         }
         candidate_cursor = candidate_cursor.saturating_add(1);
-        if ownership_terminal(source_instruction).is_none() {
+        if ownership_terminal(source_instruction).is_none() && !source_instruction.exits_frame() {
             drops = drops.saturating_add(schedule.validate_stage(
                 source_offset.saturating_add(1),
                 &current_epochs,
@@ -6185,6 +7011,12 @@ fn validate_ownership_state(
             Instruction::Drop { src } => state[src.index()] = false,
             Instruction::Return { src } => state[src.index()] = false,
             Instruction::Panic { message } => state[message.index()] = false,
+            Instruction::TailCall { .. } | Instruction::TailApply { .. } => {
+                // The VM transfers checked arguments and destroys the old
+                // register frame. This is the terminal instruction's contract,
+                // not permission for an ordinary call/return to leak handles.
+                state.fill(false);
+            }
             _ => {
                 if let Some(dst) = instruction.written_register() {
                     if state[dst.index()] {
@@ -6655,7 +7487,7 @@ mod codec_tests {
                 function(
                     0,
                     0,
-                    11,
+                    15,
                     vec![
                         Instruction::Nat {
                             dst: r(0),
@@ -6733,6 +7565,46 @@ mod codec_tests {
                             module_name: "Every.Opcode".to_string(),
                         },
                         Instruction::CheckSystemValue { module_name: r(1) },
+                        Instruction::CtorFieldDynamic {
+                            dst: r(10),
+                            src: r(4),
+                            field: 1,
+                        },
+                        Instruction::CtorPacked {
+                            dst: r(11),
+                            tag: 2,
+                            fields: vec![r(1)],
+                            scalar_bytes: vec![0; 8],
+                            scalars: vec![PackedScalar {
+                                offset: std::mem::size_of::<usize>() as u16,
+                                kind: ScalarKind::UInt64,
+                                value: r(0),
+                            }],
+                        },
+                        Instruction::CtorScalar {
+                            dst: r(12),
+                            src: r(11),
+                            offset: std::mem::size_of::<usize>() as u16,
+                            kind: ScalarKind::UInt64,
+                        },
+                        Instruction::ScalarTagTest {
+                            dst: r(13),
+                            src: r(0),
+                            expected_tag: 0,
+                        },
+                        Instruction::CtorLayoutTest {
+                            dst: r(14),
+                            src: r(11),
+                            expected_tag: 2,
+                            expected_fields: 1,
+                            expected_scalar_bytes: 8,
+                        },
+                        Instruction::CtorShapeTest {
+                            dst: r(14),
+                            src: r(11),
+                            expected_fields: 1,
+                            expected_scalar_bytes: 8,
+                        },
                         Instruction::Return { src: r(9) },
                     ],
                 ),
@@ -7004,7 +7876,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg result=scalar source=8 emitted=16 drops=4 moves=1 redefs=0 edges=4 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -7204,7 +8076,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg result=scalar source=5 emitted=8 drops=1 moves=0 redefs=0 edges=2 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -7266,7 +8138,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg result=scalar source=6 emitted=12 drops=4 moves=0 redefs=0 edges=2 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -7410,7 +8282,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg result=scalar source=7 emitted=13 drops=3 moves=0 redefs=0 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f1 mode=inserted-cyclic-cfg result=scalar source=1 emitted=2 drops=0 moves=0 redefs=0 edges=1 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f2 mode=validated-existing-ownership result=scalar source=3 emitted=3 drops=0 moves=0 existing_drops=1 existing_moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
@@ -7543,7 +8415,7 @@ mod codec_tests {
         assert_eq!(
             backedge_inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg result=scalar source=7 emitted=14 drops=4 moves=1 redefs=0 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -7876,7 +8748,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-linear result=scalar source=5 emitted=7 drops=2 moves=1 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f1 mode=inserted-linear result=scalar source=2 emitted=3 drops=1 moves=1 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f2 mode=inserted-acyclic-cfg result=scalar source=3 emitted=5 drops=0 moves=0 redefs=0 edges=2 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
@@ -8031,7 +8903,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-linear result=scalar source=2 emitted=2 drops=0 moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f1 mode=inserted-linear-reuse result=scalar source=6 emitted=8 drops=2 moves=3 redefs=3 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
@@ -8198,7 +9070,7 @@ mod codec_tests {
         assert_eq!(
             preserved.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=preserved-non-ssa result=scalar source=3 emitted=3 drops=0 moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -8264,7 +9136,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg-reuse result=scalar source=8 emitted=14 drops=3 moves=1 redefs=2 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -8467,7 +9339,7 @@ mod codec_tests {
         assert_eq!(
             entry_owned.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-linear result=scalar source=2 emitted=2 drops=0 moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f1 mode=inserted-acyclic-cfg-reuse result=scalar source=6 emitted=12 drops=3 moves=0 redefs=2 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
@@ -8533,7 +9405,7 @@ mod codec_tests {
         assert_eq!(
             inserted_cycle.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg-reuse result=scalar source=5 emitted=9 drops=1 moves=0 redefs=1 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -8584,7 +9456,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg-reuse result=scalar source=7 emitted=13 drops=3 moves=0 redefs=2 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -8878,7 +9750,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=validated-existing-ownership result=scalar source=3 emitted=3 drops=0 moves=0 existing_drops=0 existing_moves=1 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f1 mode=validated-existing-ownership result=scalar source=4 emitted=4 drops=0 moves=0 existing_drops=1 existing_moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
                 "function f2 mode=validated-existing-ownership result=scalar source=3 emitted=3 drops=0 moves=0 existing_drops=0 existing_moves=1 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
@@ -9400,7 +10272,7 @@ mod codec_tests {
         assert_eq!(
             inserted.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-linear result=scalar source=4 emitted=5 drops=1 moves=0 redefs=0 edges=0 extern_consumes=1 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -11109,7 +11981,7 @@ mod codec_tests {
         let mut entry = function(
             0,
             0,
-            3,
+            4,
             vec![
                 Instruction::Call {
                     dst: r(0),
@@ -11131,6 +12003,13 @@ mod codec_tests {
                     args: Vec::new(),
                     argument_ownership: Vec::new(),
                     result_ownership: CallableResultOwnership::OwnedOrScalar,
+                },
+                Instruction::Call {
+                    dst: r(3),
+                    function: f(4),
+                    args: Vec::new(),
+                    argument_ownership: Vec::new(),
+                    result_ownership: CallableResultOwnership::Erased,
                 },
                 Instruction::Return { src: r(1) },
             ],
@@ -11174,7 +12053,20 @@ mod codec_tests {
             ],
         );
         owned_or_scalar.result_ownership = CallableResultOwnership::OwnedOrScalar;
-        let program = Program::new(f(0), vec![entry, scalar, owned, owned_or_scalar]);
+        let mut erased = function(
+            4,
+            0,
+            1,
+            vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "erased".to_string(),
+                },
+                Instruction::Return { src: r(0) },
+            ],
+        );
+        erased.result_ownership = CallableResultOwnership::Erased;
+        let program = Program::new(f(0), vec![entry, scalar, owned, owned_or_scalar, erased]);
         let source = validate(program.clone()).expect("all callable result classes validate");
         let bytes =
             encode_canonical(&source, CodecLimits::default()).expect("result classes encode");
@@ -11183,8 +12075,8 @@ mod codec_tests {
         assert_eq!(decoded, source);
 
         let inserted = insert_ownership(&source, OwnershipLimits::default())
-            .expect("ownership witness binds both callable result classes");
-        assert_eq!(inserted.witness().functions()[0].owned_callable_results, 2);
+            .expect("ownership witness binds every callable result class");
+        assert_eq!(inserted.witness().functions()[0].owned_callable_results, 3);
         assert_eq!(inserted.witness().functions()[0].scalar_callable_results, 1);
         let mut forged_rows = inserted.witness().functions().to_vec();
         forged_rows[0].owned_callable_results = 0;
@@ -11199,7 +12091,7 @@ mod codec_tests {
             Err(OwnershipError::WitnessCount {
                 function,
                 count: OwnershipWitnessCount::OwnedCallableResults,
-                expected: 2,
+                expected: 3,
                 actual: 0,
             }) if function == f(0)
         ));
@@ -11225,10 +12117,10 @@ mod codec_tests {
 
         let mut invalid_tag =
             encode_canonical(&minimal_program(), CodecLimits::default()).expect("minimal bytes");
-        invalid_tag[32] = 3;
+        invalid_tag[32] = 4;
         assert_eq!(
             decode_canonical(&invalid_tag, CodecLimits::default()),
-            Err(CodecError::InvalidCallableResultOwnership { tag: 3, offset: 32 })
+            Err(CodecError::InvalidCallableResultOwnership { tag: 4, offset: 32 })
         );
     }
 
@@ -11240,8 +12132,8 @@ mod codec_tests {
             bytes,
             vec![
                 70, 76, 78, 70, 76, 66, 67, 0, // magic
-                8, 0, // wire version
-                13, 0, // schema version
+                16, 0, // wire version: constructor shape opcode 27
+                21, 0, // schema version: tag-agnostic constructor shape tests
                 0, 0, 0, 0, // entry
                 1, 0, 0, 0, // function count
                 0, 0, 0, 0, // function id
@@ -11256,6 +12148,23 @@ mod codec_tests {
                 13, // Return
                 0, 0, // source
             ]
+        );
+
+        // Version advancement leaves this fixture's payload unchanged, while
+        // both previously accepted header versions must now be refused.
+        let mut old_wire = bytes.clone();
+        old_wire[8..10].copy_from_slice(&15u16.to_le_bytes());
+        assert_eq!(
+            decode_canonical(&old_wire, CodecLimits::default()),
+            Err(CodecError::UnsupportedWireVersion { seen: 15 })
+        );
+        let mut old_schema = bytes;
+        old_schema[10..12].copy_from_slice(&20u16.to_le_bytes());
+        assert_eq!(
+            decode_canonical(&old_schema, CodecLimits::default()),
+            Err(CodecError::Validation(
+                ValidationError::UnsupportedVersion { seen: 20 }
+            ))
         );
     }
 
@@ -11390,8 +12299,8 @@ mod codec_tests {
             Err(ValidationError::CtorTagOutOfRange { tag, .. }) if tag == invalid_tag
         ));
 
-        let invalid_shape =
-            u16::try_from(abi::MAX_CTOR_FIELDS).expect("ABI field ceiling fits the wire type");
+        let invalid_shape = u16::try_from(abi::MAX_CTOR_NUM_OBJS + 1)
+            .expect("ABI field ceiling fits the wire type");
         assert!(matches!(
             validate(projection_program(1, invalid_shape, 0)),
             Err(ValidationError::CtorFieldShapeOutOfRange {
@@ -11405,6 +12314,312 @@ mod codec_tests {
             Err(ValidationError::CtorFieldOutOfBounds {
                 expected_fields: 1,
                 field: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dynamic_projection_validates_bounds_and_definite_initialization() {
+        let program = |dst, src, field| {
+            let mut entry = function(
+                0,
+                0,
+                2,
+                vec![
+                    Instruction::Nat {
+                        dst: r(0),
+                        value: 7,
+                    },
+                    Instruction::CtorFieldDynamic { dst, src, field },
+                    Instruction::Return { src: r(1) },
+                ],
+            );
+            entry.result_ownership = CallableResultOwnership::Erased;
+            Program::new(f(0), vec![entry])
+        };
+        let max_field = u16::try_from(abi::MAX_CTOR_NUM_OBJS - 1).expect("ABI index fits u16");
+        for field in [0, max_field] {
+            let checked = validate(program(r(1), r(0), field)).expect("representable field");
+            let bytes = encode_canonical(&checked, CodecLimits::default()).expect("encode");
+            assert_eq!(
+                decode_canonical(&bytes, CodecLimits::default()).expect("decode"),
+                checked
+            );
+            let inserted = insert_ownership(&checked, OwnershipLimits::default())
+                .expect("dynamic projection participates in ownership insertion");
+            validate_ownership_candidate(
+                &checked,
+                inserted.program().clone(),
+                inserted.witness().clone(),
+                OwnershipLimits::default(),
+            )
+            .expect("independent ownership verifier accepts projection");
+        }
+        assert!(matches!(
+            validate(program(r(1), r(0), max_field + 1)),
+            Err(ValidationError::CtorFieldIndexOutOfRange { field, .. })
+                if field == max_field + 1
+        ));
+        assert!(matches!(
+            validate(program(r(2), r(0), 0)),
+            Err(ValidationError::RegisterOutOfBounds { register, .. }) if register == r(2)
+        ));
+        assert!(matches!(
+            validate(program(r(1), r(2), 0)),
+            Err(ValidationError::RegisterOutOfBounds { register, .. }) if register == r(2)
+        ));
+        assert!(matches!(
+            validate(program(r(1), r(1), 0)),
+            Err(ValidationError::ReadBeforeWrite { register, .. }) if register == r(1)
+        ));
+    }
+
+    fn packed_program(kind: ScalarKind) -> Program {
+        let offset = u16::try_from(std::mem::size_of::<usize>() + 1).unwrap();
+        let mut entry = function(
+            0,
+            0,
+            7,
+            vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "borrowed child".to_owned(),
+                },
+                Instruction::Nat {
+                    dst: r(1),
+                    value: 42,
+                },
+                Instruction::CtorPacked {
+                    dst: r(2),
+                    tag: 3,
+                    fields: vec![r(0)],
+                    scalar_bytes: vec![0xa5; 16],
+                    scalars: vec![PackedScalar {
+                        offset,
+                        kind,
+                        value: r(1),
+                    }],
+                },
+                Instruction::Copy {
+                    dst: r(3),
+                    src: r(2),
+                },
+                Instruction::CtorScalar {
+                    dst: r(4),
+                    src: r(2),
+                    offset,
+                    kind,
+                },
+                Instruction::Array {
+                    dst: r(5),
+                    items: vec![r(0), r(1), r(2), r(3), r(4)],
+                },
+                Instruction::CtorScalar {
+                    dst: r(6),
+                    src: r(3),
+                    offset,
+                    kind,
+                },
+                Instruction::Return { src: r(6) },
+            ],
+        );
+        entry.result_ownership = CallableResultOwnership::Erased;
+        Program::new(f(0), vec![entry])
+    }
+
+    #[test]
+    fn packed_integer_instructions_round_trip_and_preserve_borrowed_inputs() {
+        for kind in [
+            ScalarKind::UInt8,
+            ScalarKind::UInt16,
+            ScalarKind::UInt32,
+            ScalarKind::UInt64,
+            ScalarKind::USize,
+        ] {
+            let source =
+                validate(packed_program(kind)).expect("unaligned packed byte offsets validate");
+            let bytes = encode_canonical(&source, CodecLimits::default()).unwrap();
+            assert_eq!(
+                decode_canonical(&bytes, CodecLimits::default()).unwrap(),
+                source
+            );
+            let inserted = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+            validate_ownership_candidate(
+                &source, inserted.program().clone(), inserted.witness().clone(), OwnershipLimits::default(),
+            ).expect("scalar inputs, shared constructor and projected wide boxes have balanced lifetimes");
+            let code = &inserted.program().functions()[0].code;
+            let shared_use = code
+                .iter()
+                .position(|instruction| matches!(instruction, Instruction::Array { .. }))
+                .unwrap();
+            for register in [r(0), r(1), r(2), r(3), r(4)] {
+                assert!(
+                    !code[..shared_use]
+                        .iter()
+                        .any(|instruction| matches!(instruction,
+                    Instruction::Drop { src } if *src == register)),
+                    "packed reads cannot retire a still-shared input"
+                );
+            }
+            let encoded = encode_canonical(inserted.program(), CodecLimits::default()).unwrap();
+            assert_eq!(
+                decode_canonical(&encoded, CodecLimits::default()).unwrap(),
+                *inserted.program()
+            );
+        }
+    }
+
+    #[test]
+    fn packed_layout_checks_cover_object_floor_full_width_order_and_scope() {
+        let kind = ScalarKind::UInt64;
+        for offset in [0, std::mem::size_of::<usize>() as u16 + 15] {
+            let mut source = packed_program(kind);
+            let Instruction::CtorPacked { scalars, .. } = &mut source.functions[0].code[2] else {
+                panic!("packed constructor");
+            };
+            scalars[0].offset = offset;
+            assert!(matches!(
+                validate(source),
+                Err(ValidationError::PackedScalarLayout { scalar: 0, .. })
+            ));
+        }
+        for second_offset in [
+            std::mem::size_of::<usize>() as u16,
+            std::mem::size_of::<usize>() as u16 + 2,
+        ] {
+            let mut source = packed_program(kind);
+            let Instruction::CtorPacked { scalars, .. } = &mut source.functions[0].code[2] else {
+                panic!("packed constructor");
+            };
+            scalars.push(PackedScalar {
+                offset: second_offset,
+                kind: ScalarKind::UInt8,
+                value: r(1),
+            });
+            assert!(matches!(
+                validate(source),
+                Err(ValidationError::PackedScalarLayout { scalar: 1, .. })
+            ));
+        }
+        let mut uninitialized = packed_program(kind);
+        let Instruction::CtorPacked { scalars, .. } = &mut uninitialized.functions[0].code[2]
+        else {
+            panic!("packed constructor");
+        };
+        scalars[0].value = r(4);
+        assert!(
+            matches!(validate(uninitialized), Err(ValidationError::ReadBeforeWrite { register, .. }) if register == r(4))
+        );
+
+        let mut invalid_tag = packed_program(kind);
+        let Instruction::CtorPacked { tag, .. } = &mut invalid_tag.functions[0].code[2] else {
+            panic!("packed constructor");
+        };
+        *tag = abi::TAG_MAX_CTOR_TAG + 1;
+        assert!(matches!(
+            validate(invalid_tag),
+            Err(ValidationError::CtorTagOutOfRange { .. })
+        ));
+
+        let mut invalid_size = packed_program(kind);
+        let Instruction::CtorPacked { scalar_bytes, .. } = &mut invalid_size.functions[0].code[2]
+        else {
+            panic!("packed constructor");
+        };
+        *scalar_bytes = vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1];
+        assert!(matches!(
+            validate(invalid_size),
+            Err(ValidationError::TooManyCtorScalarBytes { .. })
+        ));
+
+        let mut invalid_projection = packed_program(kind);
+        let Instruction::CtorScalar { offset, .. } = &mut invalid_projection.functions[0].code[4]
+        else {
+            panic!("packed projection");
+        };
+        *offset = u16::MAX;
+        assert!(matches!(
+            validate(invalid_projection),
+            Err(ValidationError::ScalarProjectionOffsetOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn packed_wire_operands_are_bounded_before_allocation_and_kinds_are_checked() {
+        let mut encoder = Encoder::new(CodecLimits::default());
+        encoder
+            .packed_scalars(&[PackedScalar {
+                offset: 3,
+                kind: ScalarKind::UInt32,
+                value: r(2),
+            }])
+            .unwrap();
+        let bytes = encoder.finish();
+        assert_eq!(bytes, [1, 0, 0, 0, 3, 0, 2, 2, 0]);
+        for end in 0..bytes.len() {
+            assert!(
+                Decoder::new(&bytes[..end], CodecLimits::default())
+                    .packed_scalars()
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            Decoder::new(&bytes, CodecLimits::default())
+                .packed_scalars()
+                .unwrap(),
+            [PackedScalar {
+                offset: 3,
+                kind: ScalarKind::UInt32,
+                value: r(2)
+            }]
+        );
+        let mut invalid_kind = bytes.clone();
+        invalid_kind[6] = 5;
+        assert!(matches!(
+            Decoder::new(&invalid_kind, CodecLimits::default()).packed_scalars(),
+            Err(CodecError::InvalidScalarKind { tag: 5, offset: 6 })
+        ));
+        let huge_count = u32::MAX.to_le_bytes();
+        assert!(matches!(
+            Decoder::new(
+                &huge_count,
+                CodecLimits {
+                    max_operands: 2,
+                    ..CodecLimits::default()
+                }
+            )
+            .packed_scalars(),
+            Err(CodecError::ResourceLimit {
+                resource: CodecResource::Operands,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Decoder::new(
+                &bytes,
+                CodecLimits {
+                    max_operands: 0,
+                    ..CodecLimits::default()
+                }
+            )
+            .packed_scalars(),
+            Err(CodecError::ResourceLimit {
+                resource: CodecResource::Operands,
+                ..
+            })
+        ));
+        let source = validate(packed_program(ScalarKind::UInt64)).unwrap();
+        assert!(matches!(
+            insert_ownership(
+                &source,
+                OwnershipLimits {
+                    max_operands: 0,
+                    ..OwnershipLimits::default()
+                }
+            ),
+            Err(OwnershipError::ResourceLimit {
+                resource: OwnershipResource::Operands,
                 ..
             })
         ));

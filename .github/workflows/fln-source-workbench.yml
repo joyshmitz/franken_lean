@@ -1,0 +1,2493 @@
+name: Native source workbench
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Full main-ancestor commit to validate'
+        required: true
+        type: string
+      changes:
+        description: 'JSON object: existing source path -> [base blob, candidate blob]'
+        required: true
+        default: '{}'
+        type: string
+      suite:
+        description: 'Fixed validation command; negative controls are expected to fail'
+        required: true
+        type: choice
+        options: [range, cli, reference, missing-reference, flush-mutant, ingress, mutual-structural, polymorphic-callbacks, pattern-simp, refinement, refinement-cli]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fln-source-workbench.yml'
+      - 'crates/fln-elab/src/source/recursion/**'
+      - 'crates/fln-elab/src/source/partial/group/ordinary.rs'
+      - 'crates/fln/tests/source_mutual_ordinary.rs'
+permissions:
+  contents: read
+jobs:
+  # Consumer: loop ingress and CLI publication candidates blocked by observed
+  # RCH transport failures. This never publishes code or changes a test verdict.
+  # Retire when those candidates land and the ordinary executor covers them.
+  candidate:
+    if: github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      # Reduce build artifacts after a hosted full-gate runner hit ENOSPC.
+      # These control symbols; debug assertions and all test cases stay enabled.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CANDIDATE_BASE: ${{ inputs.base || github.sha }}
+      CANDIDATE_CHANGES: ${{ inputs.changes || '{}' }}
+      CANDIDATE_SUITE: ${{ inputs.suite || (contains(github.event.head_commit.message, 'polymorphic callbacks') && 'polymorphic-callbacks') || 'mutual-structural' }}
+      WORKFLOW_SHA: ${{ github.sha }}
+    steps:
+      - name: Validate immutable source identifiers before checkout
+        shell: python
+        run: |
+          import json, os, re
+          assert re.fullmatch('[0-9a-f]{40}', os.environ['CANDIDATE_BASE'])
+          changes = json.loads(os.environ['CANDIDATE_CHANGES'])
+          assert isinstance(changes, dict) and len(changes) <= 11
+          allowed = {
+              'crates/fln/src/runtime/callables/administrative.rs',
+              'crates/fln/src/runtime/callables/administrative/tests.rs',
+              'crates/fln/src/runtime/specialize.rs',
+              'crates/fln-cli/tests/source_stateful_loops.rs',
+              'crates/fln-cli/src/output.rs',
+              'crates/fln-cli/src/output/tests.rs',
+              'crates/fln-cli/src/goal_traces.rs',
+              'crates/fln-cli/src/source_check/imports.rs',
+              'crates/fln-cli/tests/source_check.rs',
+              'crates/fln-cli/src/source_check/imports/execution.rs',
+              'crates/fln/src/source_records/simp.rs',
+              'crates/fln-elab/src/source/tactics/rewrite/simplify/binders.rs',
+              'crates/fln-elab/src/source.rs',
+              'crates/fln-elab/src/source/tactics/refine.rs',
+              'crates/fln-elab/src/source/partial/inhabitant.rs',
+              'crates/fln/tests/source_refinement.rs',
+              'crates/fln-elab/src/lib.rs',
+              'crates/fln-elab/src/source/tactics.rs',
+              'crates/fln-elab/src/source/tactics/control.rs',
+              'crates/fln-elab/src/source/tactics/conv/congr.rs',
+              'crates/fln-elab/src/constraint/unify.rs',
+              'crates/fln-elab/src/constraint/unify/pattern_spine.rs',
+              'crates/fln-elab/tests/native_unification_reducible_patterns.rs',
+              'crates/fln-parse/src/lib.rs',
+              'crates/fln-parse/src/proofs.rs',
+              'crates/fln-parse/src/command_scope.rs',
+          }
+          for path, blobs in changes.items():
+              assert path in allowed, path
+              assert isinstance(blobs, list) and len(blobs) == 2
+              assert all(isinstance(s, str) and re.fullmatch('[0-9a-f]{40}', s) for s in blobs)
+          assert os.environ['CANDIDATE_SUITE'] in {
+              'range', 'cli', 'reference', 'missing-reference', 'flush-mutant', 'ingress', 'mutual-structural', 'polymorphic-callbacks', 'pattern-simp', 'refinement', 'refinement-cli',
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.base || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a main ancestor and materialize exact existing source blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, subprocess, urllib.request
+          subprocess.run(['git', 'merge-base', '--is-ancestor', 'HEAD', os.environ['WORKFLOW_SHA']], check=True)
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == os.environ['CANDIDATE_BASE']
+          def blob(data):
+              return hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+          changes = json.loads(os.environ['CANDIDATE_CHANGES'])
+          for path, (before, after) in changes.items():
+              file = pathlib.Path(path)
+              assert all(not parent.is_symlink() for parent in [file, *file.parents])
+              assert file.is_file() and blob(file.read_bytes()) == before, path
+              request = urllib.request.Request(
+                  'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs/' + after,
+                  headers={
+                      'Accept': 'application/vnd.github+json',
+                      'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                      'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+                  })
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  record = json.load(response)
+              assert record['sha'] == after and record['encoding'] == 'base64'
+              data = base64.b64decode(record['content'], validate=False)
+              assert blob(data) == after, path
+              file.write_bytes(data)
+              print(path, before, after, hashlib.sha256(data).hexdigest(), flush=True)
+          subprocess.run(['git', 'diff', '--check'], check=True)
+          print('SOURCE_BASE=' + os.environ['CANDIDATE_BASE'], flush=True)
+          print('SOURCE_CHANGES=' + json.dumps(changes, sort_keys=True), flush=True)
+      - name: Install the repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install and verify the SUITE.lock Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/candidate-elan-bin"
+          archive="$RUNNER_TEMP/candidate-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$RUNNER_TEMP/candidate-elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+      - name: Execute the selected fixed probe without changing its verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_SUITE" in
+            refinement-cli)
+              # n15v: actual implicit-Init CLI acceptance; retire into the full gate.
+              cargo check --locked --all-targets
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked --release -p fln-cli --test source_check -- \
+                installed_refinement_ --nocapture --test-threads=1
+              cargo test --locked
+              ;;
+            refinement)
+              # n15v: retire when the ordinary full product gate covers this cut.
+              cargo check --locked --all-targets
+              cargo clippy --locked --all-targets -- -D warnings
+              refinement_exit=0
+              cargo test --locked --no-fail-fast -p fln \
+                --test source_refinement --test source_index_refinement \
+                --test source_core_closing_tactics --test source_backtracking \
+                -- --nocapture || refinement_exit=$?
+              cargo test --locked -p fln-elab --lib source::tactics::refine::tests -- --nocapture || refinement_exit=$?
+              cargo test --locked -p fln-elab --test native_unification_reducible_patterns -- --nocapture || refinement_exit=$?
+              cargo test --locked -p fln-parse --lib proofs::construction_refinement_tests -- --nocapture || refinement_exit=$?
+              cargo test --locked --no-fail-fast -p fln-parse -p fln-elab --tests -- --nocapture || refinement_exit=$?
+              exit "$refinement_exit"
+              ;;
+            pattern-simp)
+              # b8zv: retire when the ordinary full product gate covers this cut.
+              cargo check --locked --all-targets
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked --release --no-fail-fast -p fln \
+                --test source_equation_theorems --test source_simp_equations \
+                --test source_default_simp --test source_simp_locations \
+                --test source_simp_hypotheses --test source_simp_quantifiers \
+                --test source_dsimp -- --nocapture
+              ;;
+            polymorphic-callbacks)
+              rustfmt --edition 2024 --config skip_children=true --check crates/fln/src/runtime.rs crates/fln/src/runtime/templates.rs crates/fln/src/runtime/specialize/arguments.rs crates/fln/src/runtime/specialize/arguments/factories.rs crates/fln/src/runtime/specialize/arguments/tests.rs crates/fln/tests/runtime_parameterized_data.rs crates/fln/src/runtime/global/callbacks.rs crates/fln/tests/runtime_polymorphic_callbacks.rs
+              cargo test --locked --release -p fln --test runtime_parameterized_data -- --test-threads=1
+              cargo test --locked --release -p fln --test runtime_polymorphic_callbacks -- --test-threads=1
+              cargo test --locked --release -p fln --lib runtime::specialize::arguments -- --test-threads=1
+              cargo test --locked --release -p fln --lib runtime::templates -- --test-threads=1
+              cargo test --locked --release -p fln --lib runtime::global::callbacks -- --test-threads=1
+              cargo test --locked --release -p fln --lib runtime::records -- --test-threads=1
+              cargo clippy --locked -p fln --lib -- -D warnings
+              cargo check --locked --workspace --all-targets
+              ;;
+            mutual-structural)
+              rustfmt --edition 2024 --config skip_children=true --check crates/fln-elab/src/source.rs crates/fln-elab/src/source/partial/group/ordinary.rs crates/fln-elab/src/source/recursion.rs crates/fln-elab/src/source/recursion/course.rs crates/fln-elab/src/source/recursion/matrix.rs crates/fln-elab/src/source/recursion/well_founded/mutual.rs crates/fln-elab/src/source/local_functions/lifting.rs crates/fln/tests/source_mutual_ordinary.rs crates/fln-elab/src/source/recursion/mutual_structural.rs
+              cargo test --locked -p fln --test source_mutual_ordinary -- --nocapture --test-threads=1
+              cargo test --locked --no-fail-fast -p fln \
+                --test source_mutual_well_founded --test source_course_of_values \
+                --test source_course_reduction --test source_matrix_recursion \
+                --test source_partial_definitions --test source_mutual_partial \
+                --test source_mutual_unsafe --test runtime_mutual_recursion \
+                -- --test-threads=1
+              cargo clippy --locked -p fln-elab --lib -- -D warnings
+              cargo check --locked --workspace --all-targets
+              ;;
+            ingress)
+              cargo check --locked --all-targets
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked --release --no-fail-fast -p fln \
+                --lib --test source_deriving_repr -- --nocapture
+              cargo test --locked --release --no-fail-fast -p fln-cli \
+                --test source_deriving_repr --test source_range_literals \
+                --test source_stateful_loops --test source_while_loops -- --nocapture
+              ;;
+            range)
+              cargo test --locked --release -p fln-cli --test source_range_literals -- --nocapture
+              ;;
+            cli)
+              cargo test --locked --release -p fln-cli --lib -- --nocapture
+              ;;
+            reference|missing-reference)
+              unset FLN_REFERENCE_LEAN
+              if [ "$CANDIDATE_SUITE" = missing-reference ]; then
+                export FLN_REFERENCE_LIB="$RUNNER_TEMP/absent-reference/lib/lean"
+              fi
+              cargo test --locked --release -p fln-cli --lib -- \
+                goal_traces::tests::guard_literals_agree_with_the_pin_or_refuse \
+                source_check::imports::tests::the_source_import_capture_ceiling_holds_the_pinned_init_closure \
+                --exact --nocapture
+              ;;
+            flush-mutant)
+              cargo test --locked --release -p fln-cli --lib -- \
+                output::tests::native_stdout_flush_failure_is_not_success_with_empty_cli_output \
+                --exact --nocapture
+              ;;
+            *) exit 2 ;;
+          esac
+
+  inline-simp:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'feat(source): finish inline simp attribute integration on current main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Apply the identity-checked inline attribute implementation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, gzip, hashlib, json, os, pathlib, subprocess, urllib.request
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'inline-simp-evidence'
+          root.mkdir()
+          (root / 'base.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))
+          request = urllib.request.Request(
+              'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs/53b291f82f0975b2722ab48fd55c2b5ff77db0b0',
+              headers={'Accept': 'application/vnd.github+json', 'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+          with urllib.request.urlopen(request, timeout=60) as response:
+              data = json.load(response)
+          assert data['encoding'] == 'base64'
+          compressed = base64.b64decode(data['content'])
+          encoded = base64.b64encode(compressed).decode('ascii')
+          assert encoded.count('sjZ8r2rGcWs7ueWscm') == 1
+          encoded = encoded.replace('sjZ8r2rGcWs7ueWscm', 'sjZ8r2ZGcWs7ueWscm')
+          compressed = base64.b64decode(encoded, validate=True)
+          header = ('blob ' + str(len(compressed)) + '\0').encode()
+          assert hashlib.sha1(header + compressed).hexdigest() == '2941fd78ee22f41ea1a030ebe186a3a24dbd0d7e'
+          patch = gzip.decompress(compressed)
+          assert hashlib.sha256(patch).hexdigest() == '0c57b9bbbeaffc4c9aae499c2c742ff9d227c8db62fc76337b60c9b2521bfbf3'
+          (root / 'attributes.patch').write_bytes(patch)
+          paths = [line.split(' b/', 1)[1] for line in patch.decode().splitlines() if line.startswith('diff --git a/')]
+          assert len(paths) == len(set(paths)) and paths
+          assert all(path.startswith(('crates/', 'docs/', 'examples/')) and '..' not in path.split('/') for path in paths)
+          assert '\ndeleted file mode ' not in patch.decode()
+          (root / 'paths.json').write_text(json.dumps(paths))
+          subprocess.run(['git', 'apply', '--check', str(root / 'attributes.patch')], check=True)
+          subprocess.run(['git', 'apply', str(root / 'attributes.patch')], check=True)
+      - name: Check native proof admission and the updated installed LSP surface
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/inline-simp-evidence"
+          exec > >(tee "$evidence/validation.log") 2>&1
+          rustup show active-toolchain
+          rustc -Vv
+          cargo test --locked -p fln-cli --test lsp_stdio_e2e
+          cargo test --locked -p fln-parse -p fln-elab --no-fail-fast
+          cargo test --locked -p fln --test source_default_simp --test source_automation --test source_file_check --test source_scopes
+          cargo test --locked -p fln-cli --no-fail-fast
+          cargo clippy --locked -p fln-parse -p fln-elab -p fln -p fln-cli --all-targets -- -D warnings
+          cargo check --locked --workspace --all-targets
+          git diff --check
+      - name: Commit the checked attribute implementation directly to main
+        shell: python
+        run: |
+          import json, os, pathlib, subprocess
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'inline-simp-evidence'
+          paths = json.loads((root / 'paths.json').read_text())
+          subprocess.run(['git', 'add', '--', *paths], check=True)
+          actual = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).splitlines()
+          assert sorted(actual) == sorted(paths), actual
+          message = 'feat(simp): admit inline simp attributes with atomic checked publication\n\nSupport lossless bounded @[simp] declaration attributes, directions and priorities. Register only after both checkers admit the declaration, including the single-declaration facade, and preserve namespace identities and immutable failure rollback. Reject unsupported execution-door attributes rather than ignoring them.\n\nReplace the stale FLBC fixture with native producer output and retain obsolete-version refusal coverage. Parser/elaborator packages, focused engine tests, the complete CLI package including updated incremental-LSP tests, scoped Clippy and workspace compilation passed before publication. The full engine package also passed on the preceding integration base; full workspace tests and Reference parity are not claimed.'
+          subprocess.run(['git', '-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com', 'commit', '-m', message], check=True)
+          (root / 'commit.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))
+          subprocess.run(['git', 'push', 'origin', 'HEAD:main'], check=True)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: inline-simp-${{ github.sha }}
+          path: ${{ runner.temp }}/inline-simp-evidence
+          retention-days: 7
+          if-no-files-found: error
+  assignment-transfer:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'build(elab): materialize checked assignment inference for direct main publication'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Import the exact locally tested patch as immutable Git blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, gzip, hashlib, json, os, pathlib, subprocess, urllib.request
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'assignment-transfer'
+          root.mkdir()
+          base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          api = 'https://api.github.com/repos/Dicklesworthstone/franken_lean'
+          def request(path, data=None):
+              body = None if data is None else json.dumps(data).encode()
+              req = urllib.request.Request(api + path, data=body, headers={
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  return json.load(response)
+          def blob(data):
+              return hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+          manifest = {
+              'crates/fln-elab/src/constraint/unify.rs': ['7ec99cccb07c68e9858e0ef4c64358964c8fbbc5', '5c9f1bb5fd2c5838e4bc1ece7812faabdcd73b49'],
+              'crates/fln-elab/src/constraint/unify/assignment_types.rs': [None, 'd10de8322a65a8b842df4af8970d1464fb817353'],
+              'crates/fln-elab/src/constraint/unify/residual.rs': ['6c5022e9208a1b32eec6bb2cb7a0dea4bac5cb78', '8858a2f988c094cc58a5b549adac8878901f1732'],
+              'crates/fln-elab/tests/native_assignment_types.rs': [None, '1560d6e82fcba2ac1716f1e73e6c7be5fb299194'],
+              'crates/fln-elab/tests/native_unification.rs': ['5472ef120e892d1eed28f0f32ab21a8e8b593105', '9050c10f7a31bfdab7042e887863f30785a77f52'],
+              'crates/fln-elab/tests/universe_residuals.rs': ['dd8116b710a3b89a9e36694a0a2235ad7b51db81', '87a9bf5c570f40d49e91380c19a703b99ae8c86a'],
+          }
+          encoded = base64.b64decode(request('/git/blobs/5fab5b9520f0f32e862cf6626a23976bd1964d44')['content']).decode('ascii')
+          # Repair one transport-only duplicated character; both the encoded
+          # payload identity and the decompressed patch identity must then match.
+          assert encoded.count('seOUVGTJJ69') == 1
+          encoded = encoded.replace('seOUVGTJJ69', 'seOUVGTJ69')
+          assert blob(encoded.encode()) == 'ee3bba008e933aef2cb87113be4dde4bccb9a664'
+          patch = gzip.decompress(base64.b64decode(encoded, validate=True))
+          assert hashlib.sha256(patch).hexdigest() == '3d1a2b6e78e4c113ca3501204aa74414a68353f15a8dfc5e9fd1a00fc633faec'
+          paths = [line.split(' b/', 1)[1] for line in patch.decode().splitlines() if line.startswith('diff --git a/')]
+          assert sorted(paths) == sorted(manifest) and len(paths) == len(set(paths))
+          for path, (before, after) in manifest.items():
+              file = pathlib.Path(path)
+              assert not file.is_symlink()
+              assert (blob(file.read_bytes()) if file.exists() else None) == before, path
+          patch_file = root / 'assignment.patch'
+          patch_file.write_bytes(patch)
+          subprocess.run(['git', 'apply', '--check', str(patch_file)], check=True)
+          subprocess.run(['git', 'apply', str(patch_file)], check=True)
+          subprocess.run(['git', 'diff', '--check'], check=True)
+          for path, (before, after) in manifest.items():
+              data = pathlib.Path(path).read_bytes()
+              assert blob(data) == after, path
+              result = request('/git/blobs', {'content': base64.b64encode(data).decode(), 'encoding': 'base64'})
+              assert result['sha'] == after, path
+          # This job creates immutable objects only. The connected GitHub
+          # caller separately checks current main and publishes a fast-forward.
+          receipt = {'base': base, 'blobs': {path: after for path, (_, after) in manifest.items()},
+              'patch_sha256': hashlib.sha256(patch).hexdigest(), 'published_branch': False}
+          (root / 'receipt.json').write_text(json.dumps(receipt, indent=2))
+          print(json.dumps(receipt, indent=2), flush=True)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: assignment-transfer-${{ github.sha }}
+          path: ${{ runner.temp }}/assignment-transfer
+          retention-days: 7
+          if-no-files-found: error
+
+  scientific-conversions:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): verify imported numeric helpers and persistent defaults on current main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '6a6e09c09707ade38f4959faf19d1d5bf4032e4f'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '6a6e09c09707ade38f4959faf19d1d5bf4032e4f'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/OfScientific; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+      - name: Format the five conversion files and preserve the tested bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(
+            crates/fln/src/source_intrinsics/float.rs
+            crates/fln/src/source_intrinsics/float/tests.rs
+            crates/fln/tests/source_imported_floats.rs
+            crates/fln/src/runtime/partial.rs
+            crates/fln/src/runtime/floats/imported.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${paths[@]}"
+          echo FLN_SCI_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_SCI_RUSTFMT_DIFF_END
+          echo FLN_SCI_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_SCI_FORMATTED_BLOBS_END
+          git diff --check
+      - name: Compare all dynamic conversion bit expectations with the live pin
+        shell: python
+        run: |
+          import os, pathlib, re, subprocess
+          test = pathlib.Path('crates/fln/tests/source_imported_floats.rs').read_text()
+          helper = test.split('fn assert_dynamic_conversions(', 1)[1]
+          source = re.search(r'let source = r#"(.*?)"#;', helper, re.S).group(1)
+          source, count = re.subn(r'^#eval (.+)$', r'#eval ((\1).toBits).toNat', source, flags=re.M)
+          assert count == 17, count
+          fixture = pathlib.Path(os.environ['RUNNER_TEMP']) / 'dynamic-conversion-oracle.lean'
+          fixture.write_text('import Init.Data.OfScientific\n' + source)
+          lean = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lean-4.32.0-linux/bin/lean'
+          result = subprocess.run([str(lean), str(fixture)], text=True, capture_output=True)
+          print(result.stdout, end='')
+          print(result.stderr, end='')
+          assert result.returncode == 0, result.returncode
+          expected = ['4611911198408756429', '1074161254', '4906019910204099648', '4608285800708723180', '1067408425', '4611911198408756429', '0', '1', '1', '9218868437227405312', '2139095040', '4895412794951729152', '1593835521', '4631107791820423168', '1109917696', '13854479828675198976', '1123680256']
+          assert result.stdout.splitlines() == expected, (result.stdout.splitlines(), expected)
+      - name: Check complete Float models and selected native helper authority
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --lib source_intrinsics::float::tests -- --nocapture --test-threads=1
+      - name: Execute and replay actual imported scientific bodies
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --test source_imported_floats actual_imported_scientific_floats_execute_and_replay_the_regression -- --exact --nocapture --test-threads=1
+
+  automatic-termination:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): verify automatic termination with dependent recursion on current main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'b617187c6db7acda22d81ad7ee9756c48ae40d39'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'b617187c6db7acda22d81ad7ee9756c48ae40d39'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/WFTactics Init/Omega; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+      - name: Format integrated default source and preserve the tested merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(
+            crates/fln-elab/src/instances/defaults.rs
+            crates/fln-elab/src/instances/defaults/export.rs
+            crates/fln-elab/src/instances/defaults/export/tests.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-elab/src/source/instance_command.rs
+            crates/fln-elab/src/source/instances.rs
+            crates/fln-elab/src/source/scope/simp.rs
+            crates/fln-elab/src/source/scope/visibility.rs
+            crates/fln-olean/src/write/source.rs
+            crates/fln-olean/src/write/source/defaults.rs
+            crates/fln-olean/src/write/source/namespaces.rs
+            crates/fln-parse/src/command_scope/instances.rs
+            crates/fln/src/lib.rs
+            crates/fln/src/source_check.rs
+            crates/fln/src/source_check/instance_attributes.rs
+            crates/fln/src/source_check/modules/artifacts.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/persisted.rs
+            crates/fln/src/source_check/modules/replay.rs
+            crates/fln/src/source_check/modules/visibility.rs
+            crates/fln/src/source_records.rs
+            crates/fln/tests/source_default_instances.rs
+            crates/fln/tests/source_default_simp.rs
+            crates/fln/tests/source_module_artifacts/classes.rs
+            crates/fln/tests/source_module_artifacts/defaults.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${paths[@]}"
+          echo FLN_INTEGRATED_DEFAULT_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_INTEGRATED_DEFAULT_RUSTFMT_DIFF_END
+          echo FLN_INTEGRATED_DEFAULT_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_INTEGRATED_DEFAULT_FORMATTED_BLOBS_END
+          git diff --check
+      - name: Format only the four candidate files and preserve the tested bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(
+            crates/fln-elab/src/source/recursion.rs
+            crates/fln-elab/src/source/recursion/well_founded.rs
+            crates/fln/tests/source_well_founded.rs
+            crates/fln/tests/support/well_founded_inference.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${paths[@]}"
+          echo FLN_WF_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_WF_RUSTFMT_DIFF_END
+          echo FLN_WF_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_WF_FORMATTED_BLOBS_END
+          git diff --check
+      - name: Check inferred measures and proof-selection behavior against the live pin
+        shell: python
+        run: |
+          import json, os, pathlib, re, subprocess
+          source = pathlib.Path('crates/fln/tests/support/well_founded_inference.rs').read_text()
+          literal = r'"(?:[^"\\]|\\.)*"'
+          tuple_pattern = re.compile(r'\(\s*(' + literal + r')\s*,\s*(' + literal + r')\s*,\s*(' + literal + r')\s*,?\s*\)')
+          programs = [tuple(json.loads(value) for value in match) for match in tuple_pattern.findall(source.split('const REFUSALS', 1)[0])]
+          refusal_source = source.split('const REFUSALS: &[&str] = &[', 1)[1].split('\n];', 1)[0]
+          refusals = [json.loads(value) for value in re.findall(r'^\s*(' + literal + r'),\s*$', refusal_source, re.M)]
+          assert len(programs) == 16, len(programs)
+          assert len(refusals) == 20, len(refusals)
+          lean = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lean-4.32.0-linux/bin/lean'
+          fixture = pathlib.Path(os.environ['RUNNER_TEMP']) / 'well-founded-inference-oracle.lean'
+          failures = []
+          def check(name, body, accepts, evaluates=False):
+              fixture.write_text('import Init.WFTactics\nimport Init.Omega\n' + body + '\n')
+              result = subprocess.run([str(lean), str(fixture)], text=True, capture_output=True, timeout=120)
+              print('FLN_WF_ORACLE_CASE ' + name, flush=True)
+              print(result.stdout, end='', flush=True)
+              print(result.stderr, end='', flush=True)
+              if (result.returncode == 0) != accepts:
+                  failures.append((name, 'acceptance', result.returncode, accepts))
+              if evaluates and re.findall(r'^\d+$', result.stdout, re.M) != ['42']:
+                  failures.append((name, 'evaluation', result.stdout))
+              if not accepts and ('unexpected token' in result.stdout or 'expected token' in result.stdout):
+                  failures.append((name, 'syntax', result.stdout))
+          for name, definition, application in programs:
+              check(name, definition + '\n#eval ' + application, True, True)
+          # These two native refusals are explicit capability boundaries:
+          # the pin can use an earlier non-Nat SizeOf or a lexicographic tuple.
+          native_only_boundaries = {14, 15}
+          for index, definition in enumerate(refusals):
+              check('refusal-' + str(index), definition, index in native_only_boundaries)
+          assert not failures, failures
+          print('FLN_WF_ORACLE_COMPLETE 16 evaluations; 18 pin refusals; 2 native capability boundaries', flush=True)
+      - name: Check complete native well-founded lowering and proof replay
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --test source_well_founded -- --nocapture --test-threads=1
+      - name: Check postponed applications with the new recursive-definition fallback
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --test source_postponed_applications -- --nocapture --test-threads=1
+
+      - name: Check elaborator warnings on the exact merged implementation
+        if: success() || failure()
+        run: cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+      - name: Check runtime and well-founded target warnings
+        if: success() || failure()
+        run: cargo clippy --locked --offline -p fln --test source_well_founded -- -D warnings
+  default-instances:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): verify default registration order and persistent source metadata on current main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '18f9ef22ae702128bc1c9ed7eaf19d4776bf567c'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '18f9ef22ae702128bc1c9ed7eaf19d4776bf567c'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/WFTactics Init/Omega; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+      - name: Format only candidate files and preserve the tested bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(
+            crates/fln-elab/src/instances/defaults.rs
+            crates/fln-elab/src/instances/defaults/export.rs
+            crates/fln-elab/src/instances/defaults/export/tests.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-elab/src/source/instance_command.rs
+            crates/fln-elab/src/source/instances.rs
+            crates/fln-elab/src/source/scope/simp.rs
+            crates/fln-elab/src/source/scope/visibility.rs
+            crates/fln-olean/src/write/source.rs
+            crates/fln-olean/src/write/source/defaults.rs
+            crates/fln-olean/src/write/source/namespaces.rs
+            crates/fln-parse/src/command_scope/instances.rs
+            crates/fln/src/lib.rs
+            crates/fln/src/source_check.rs
+            crates/fln/src/source_check/instance_attributes.rs
+            crates/fln/src/source_check/modules/artifacts.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/persisted.rs
+            crates/fln/src/source_check/modules/replay.rs
+            crates/fln/src/source_check/modules/visibility.rs
+            crates/fln/src/source_records.rs
+            crates/fln/tests/source_default_instances.rs
+            crates/fln/tests/source_default_simp.rs
+            crates/fln/tests/source_module_artifacts/classes.rs
+            crates/fln/tests/source_module_artifacts/defaults.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${paths[@]}"
+          echo FLN_DEFAULT_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_DEFAULT_RUSTFMT_DIFF_END
+          echo FLN_DEFAULT_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_DEFAULT_FORMATTED_BLOBS_END
+          git diff --check
+      - name: Check parsed default attributes and existing instance refusals
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln-parse --lib command_scope::instances::tests -- --test-threads=1
+      - name: Check native default journals and bounded export
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln-elab --lib instances::defaults -- --test-threads=1
+      - name: Check exact physical default entry encoding
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln-olean --lib write::source::defaults::tests -- --test-threads=1
+      - name: Check source inference, ordinary precedence, visibility and artifact round trips
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --test source_default_instances --test source_module_artifacts --test source_olean_instances --test source_instance_attributes --test source_module_visibility_instances --test source_scoped_instance_commands --test source_module_visibility --test source_compiler_hints --test source_reducibility_attributes --test source_noncomputable --test source_default_simp --test source_numeric_literals --test source_instance_universe_holes --no-fail-fast -- --test-threads=1
+      - name: Check persisted metadata, diamond imports and tamper refusals
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --lib source_check::modules::persisted::tests -- --test-threads=1
+      - name: Check batched and sequential activation against the actual pin
+        if: success() || failure()
+        run: cargo test --locked --offline -p fln --lib source_check::modules::imported::tests::batched_metadata_activation_equals_one_registration_at_a_time -- --exact --nocapture --test-threads=1
+
+  array-iteration:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate Array execution with current source elaboration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'ab488a0556d986f1a97790f944891dc3595f6b79'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'ab488a0556d986f1a97790f944891dc3595f6b79'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control Init/Data/String/Defs; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete candidate and retain the verified bytes
+        id: array-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/fln/src/source_intrinsics/array_iteration/dependencies.txt)" = 03bd623fb97a1617ce726aeaf978810922143663
+          rust_paths=(
+            crates/fln/src/runtime/array_iteration.rs
+            crates/fln/src/source_intrinsics/array_iteration.rs
+            crates/fln/src/runtime/implemented_by.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime.rs
+            crates/fln/src/source_intrinsics.rs
+            crates/fln/tests/source_imported_arrays.rs
+            crates/fln/tests/source_imported_arrays/execution.rs
+            crates/fln/tests/source_imported_arrays/authority.rs
+            crates/fln/src/runtime/array_iteration/tests.rs
+          )
+          paths=(
+            crates/fln/src/runtime/array_iteration.rs
+            crates/fln/src/source_intrinsics/array_iteration.rs
+            crates/fln/src/runtime/implemented_by.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime.rs
+            crates/fln/src/source_intrinsics.rs
+            crates/fln/src/source_intrinsics/array_iteration/dependencies.txt
+            crates/fln/tests/source_imported_arrays.rs
+            crates/fln/tests/source_imported_arrays/programs.lean
+            crates/fln/tests/source_imported_arrays/effects.lean
+            crates/fln/tests/source_imported_arrays/execution.rs
+            crates/fln/tests/source_imported_arrays/authority.rs
+            crates/fln/tests/source_imported_arrays/check_oracle.py
+            crates/fln/src/runtime/array_iteration/tests.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_ARRAY_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_ARRAY_RUSTFMT_DIFF_END
+          echo FLN_ARRAY_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_ARRAY_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check exact Array model and compiler-companion authority
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --lib runtime::array_iteration::tests -- --nocapture --test-threads=1
+      - name: Check retained recursive producers and staged callbacks
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --lib runtime::global -- --nocapture --test-threads=1
+      - name: Execute and replay every Array probe and checked model control
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_imported_arrays actual_imported_array_iteration_executes_replays_and_preserves_authority -- --exact --nocapture --test-threads=1
+      - name: Check Array integration and current merged runtime
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib --test source_imported_arrays --test source_well_founded -- -D warnings
+
+  mutable-loop-regressions:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate mutable loop returns and imported Array execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '85912fee213d168817011fbc738db8ba30b284b5'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '85912fee213d168817011fbc738db8ba30b284b5'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control Init/Data/String/Defs; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete candidate and retain the verified bytes
+        id: array-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/fln/src/source_intrinsics/array_iteration/dependencies.txt)" = 03bd623fb97a1617ce726aeaf978810922143663
+          rust_paths=(
+            crates/fln/src/runtime/array_iteration.rs
+            crates/fln/src/source_intrinsics/array_iteration.rs
+            crates/fln/src/runtime/implemented_by.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime.rs
+            crates/fln/src/source_intrinsics.rs
+            crates/fln/tests/source_imported_arrays.rs
+            crates/fln/tests/source_imported_arrays/execution.rs
+            crates/fln/tests/source_imported_arrays/authority.rs
+            crates/fln/src/runtime/array_iteration/tests.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/loop_returns.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/returns.rs
+            crates/fln-elab/src/source/do_notation.rs
+            crates/fln-elab/src/source/do_notation/for_loop.rs
+          )
+          paths=(
+            crates/fln/src/runtime/array_iteration.rs
+            crates/fln/src/source_intrinsics/array_iteration.rs
+            crates/fln/src/runtime/implemented_by.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime.rs
+            crates/fln/src/source_intrinsics.rs
+            crates/fln/src/source_intrinsics/array_iteration/dependencies.txt
+            crates/fln/tests/source_imported_arrays.rs
+            crates/fln/tests/source_imported_arrays/programs.lean
+            crates/fln/tests/source_imported_arrays/effects.lean
+            crates/fln/tests/source_imported_arrays/execution.rs
+            crates/fln/tests/source_imported_arrays/authority.rs
+            crates/fln/tests/source_imported_arrays/check_oracle.py
+            crates/fln/src/runtime/array_iteration/tests.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/loop_returns.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/returns.rs
+            crates/fln-elab/src/source/do_notation.rs
+            crates/fln-elab/src/source/do_notation/for_loop.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_ARRAY_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_ARRAY_RUSTFMT_DIFF_END
+          echo FLN_ARRAY_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_ARRAY_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check bounded do-notation transformation and recovery controls
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln-elab --lib source::do_notation -- --test-threads=1
+      - name: Execute retained loop, exception, membership, instance and text-pattern regressions
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_do --test source_exception_loops --test source_for_membership --test source_implemented_by --test source_default_instances --test source_text_patterns --no-fail-fast -- --test-threads=1
+      - name: Check the changed elaborator library
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+      - name: Check the affected source and runtime targets
+        if: (success() || failure()) && steps.array-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib --test source_do --test source_exception_loops --test source_for_membership --test source_implemented_by --test source_default_instances --test source_text_patterns -- -D warnings
+
+  array-iteration-oracle:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate Array execution with current source elaboration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'ab488a0556d986f1a97790f944891dc3595f6b79'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'ab488a0556d986f1a97790f944891dc3595f6b79'
+          persist-credentials: false
+      - name: Verify candidate and install the exact Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control Init/Data/String/Defs; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+      - name: Compare all 43 Array probes with the exact pinned Lean oracle
+        run: python3 -I -S crates/fln/tests/source_imported_arrays/check_oracle.py --lean "$FLN_REFERENCE_LIB/../../bin/lean"
+
+  mutable-loop-returns:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): validate deferred records and terminal mutable returns'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete mutable-return candidate and retain its exact bytes
+        id: mutable-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln/tests/source_do/for_loops/mutable_returns.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln/tests/source_do/for_loops/mutable_returns.rs
+            crates/fln/tests/source_do/for_loops/mutable_returns.lean
+            crates/fln/tests/source_do/for_loops/mutable_returns.expected.tsv
+            crates/fln/tests/source_do/for_loops/check_mutable_returns_oracle.py
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_MUTABLE_RETURN_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_MUTABLE_RETURN_RUSTFMT_DIFF_END
+          echo FLN_MUTABLE_RETURN_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_MUTABLE_RETURN_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check bounded do-notation transformations and recovery
+        if: (success() || failure()) && steps.mutable-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln-elab --lib source::do_notation -- --test-threads=1
+      - name: Require all 53 exact pinned mutable-return values and effect traces
+        if: (success() || failure()) && steps.mutable-format.outcome == 'success'
+        run: python3 -I -S crates/fln/tests/source_do/for_loops/check_mutable_returns_oracle.py --lean "$FLN_REFERENCE_LIB/../../bin/lean"
+      - name: Execute and replay mutable returns with all retained do-notation regressions
+        if: (success() || failure()) && steps.mutable-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_do -- --nocapture --test-threads=1
+      - name: Check mutable-return production and source fixtures
+        if: (success() || failure()) && steps.mutable-format.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+          cargo clippy --locked --offline -p fln --test source_do -- -D warnings
+
+  deferred-record-arguments:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): validate deferred records and terminal mutable returns'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete record-argument candidate
+        id: record-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source.rs
+            crates/fln-elab/src/source/application/postponed.rs
+            crates/fln/tests/source_postponed_records.rs
+          )
+          paths=(
+            crates/fln-elab/src/source.rs
+            crates/fln-elab/src/source/application/postponed.rs
+            crates/fln/tests/source_postponed_records.lean
+            crates/fln/tests/source_postponed_records.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_RECORD_ARGUMENT_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_RECORD_ARGUMENT_RUSTFMT_DIFF_END
+          echo FLN_RECORD_ARGUMENT_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_RECORD_ARGUMENT_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check ten shared computation proofs using the exact Lean pin
+        if: (success() || failure()) && steps.record-format.outcome == 'success'
+        run: |
+          set -euo pipefail
+          timeout 180 "$FLN_REFERENCE_LIB/../../bin/lean" crates/fln/tests/source_postponed_records.lean
+          echo 'FLN_RECORD_ARGUMENT_ORACLE: 10 shared computation proofs checked'
+      - name: Execute every deferred-record value, replay and refusal control
+        if: (success() || failure()) && steps.record-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_postponed_records -- --nocapture --test-threads=1
+      - name: Check the changed elaborator and affected source targets
+        if: (success() || failure()) && steps.record-format.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+          cargo clippy --locked --offline -p fln --test source_postponed_records -- -D warnings
+
+  imported-structure-inventory:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): validate deferred records and terminal mutable returns'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'd9647ab468671f9706f20f2208e1bd722a024e65'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the bounded metadata observation fixture
+        id: inventory-format
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2024 --config skip_children=true crates/fln-olean/tests/reference_structure_inventory.rs
+          echo FLN_STRUCTURE_INVENTORY_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff -- crates/fln-olean/tests/reference_structure_inventory.rs
+          echo FLN_STRUCTURE_INVENTORY_RUSTFMT_DIFF_END
+          echo FLN_STRUCTURE_INVENTORY_FORMATTED_BLOBS_BEGIN
+          printf '%s  %s\n' "$(git hash-object crates/fln-olean/tests/reference_structure_inventory.rs)" crates/fln-olean/tests/reference_structure_inventory.rs
+          echo FLN_STRUCTURE_INVENTORY_FORMATTED_BLOBS_END
+          git diff --check
+      - name: Decode exact structure layouts and default helper interfaces
+        if: (success() || failure()) && steps.inventory-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln-olean --test reference_structure_inventory dump_pinned_structure_layout -- --nocapture --test-threads=1
+
+  imported-structure-metadata:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): validate imported theorem projections and record defaults'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '55ec1a436edfda500c8531cfb2a74f9d29f841d3'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '55ec1a436edfda500c8531cfb2a74f9d29f841d3'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete imported-structure candidate
+        id: structure-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-olean/src/source_extensions.rs
+            crates/fln-olean/src/source_extensions/structures.rs
+            crates/fln-olean/src/source_extension_format.rs
+            crates/fln-elab/src/records.rs
+            crates/fln-elab/src/records/imported.rs
+            crates/fln-elab/src/records/imported/equality.rs
+            crates/fln-elab/src/records/imported/tests.rs
+            crates/fln-elab/src/records/inheritance.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/imported/structures.rs
+            crates/fln/src/source_check/modules/imported/structures/tests.rs
+            crates/fln-elab/src/source/record_terms.rs
+            crates/fln-elab/src/source/record_terms/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-olean/tests/reference_structure_metadata.rs
+            crates/fln/tests/source_imported_structure_parents.rs
+          )
+          paths=(
+            crates/fln-olean/src/source_extensions.rs
+            crates/fln-olean/src/source_extensions/structures.rs
+            scripts/extract/gen_source_extension_contract.py
+            crates/fln-olean/src/source_extension_format.rs
+            crates/fln-elab/src/records.rs
+            crates/fln-elab/src/records/imported.rs
+            crates/fln-elab/src/records/imported/equality.rs
+            crates/fln-elab/src/records/imported/tests.rs
+            crates/fln-elab/src/records/inheritance.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/imported/structures.rs
+            crates/fln/src/source_check/modules/imported/structures/tests.rs
+            crates/fln-elab/src/source/record_terms.rs
+            crates/fln-elab/src/source/record_terms/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-olean/tests/reference_structure_metadata.rs
+            crates/fln/tests/source_imported_structure_parents.lean
+            crates/fln/tests/source_imported_structure_parents.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_IMPORTED_RECORD_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_IMPORTED_RECORD_RUSTFMT_DIFF_END
+          echo FLN_IMPORTED_RECORD_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_IMPORTED_RECORD_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+      - name: Verify extracted structure layouts against the locked Reference source
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: python3 -I -S scripts/extract/gen_source_extension_contract.py --check
+      - name: Decode every actual Prelude structure row and reject alias and resource controls
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln-olean --test reference_structure_metadata -- --nocapture --test-threads=1
+      - name: Check native record journals and malformed interface controls
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln-elab --lib records -- --nocapture --test-threads=1
+      - name: Check module ownership and scoped activation regressions
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --lib source_check::modules::imported -- --nocapture --test-threads=1
+      - name: Check decoder and record registry production targets
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln-olean --lib --test reference_structure_metadata -- -D warnings
+
+  imported-record-elaboration:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(elab): validate imported theorem projections and record defaults'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '55ec1a436edfda500c8531cfb2a74f9d29f841d3'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '55ec1a436edfda500c8531cfb2a74f9d29f841d3'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/Data/Array/Basic Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete imported-structure candidate
+        id: structure-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-olean/src/source_extensions.rs
+            crates/fln-olean/src/source_extensions/structures.rs
+            crates/fln-olean/src/source_extension_format.rs
+            crates/fln-elab/src/records.rs
+            crates/fln-elab/src/records/imported.rs
+            crates/fln-elab/src/records/imported/equality.rs
+            crates/fln-elab/src/records/imported/tests.rs
+            crates/fln-elab/src/records/inheritance.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/imported/structures.rs
+            crates/fln/src/source_check/modules/imported/structures/tests.rs
+            crates/fln-elab/src/source/record_terms.rs
+            crates/fln-elab/src/source/record_terms/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-olean/tests/reference_structure_metadata.rs
+            crates/fln/tests/source_imported_structure_parents.rs
+          )
+          paths=(
+            crates/fln-olean/src/source_extensions.rs
+            crates/fln-olean/src/source_extensions/structures.rs
+            scripts/extract/gen_source_extension_contract.py
+            crates/fln-olean/src/source_extension_format.rs
+            crates/fln-elab/src/records.rs
+            crates/fln-elab/src/records/imported.rs
+            crates/fln-elab/src/records/imported/equality.rs
+            crates/fln-elab/src/records/imported/tests.rs
+            crates/fln-elab/src/records/inheritance.rs
+            crates/fln-elab/src/instances/imported.rs
+            crates/fln/src/source_check/modules/imported.rs
+            crates/fln/src/source_check/modules/imported/structures.rs
+            crates/fln/src/source_check/modules/imported/structures/tests.rs
+            crates/fln-elab/src/source/record_terms.rs
+            crates/fln-elab/src/source/record_terms/imported.rs
+            crates/fln-elab/src/source.rs
+            crates/fln-olean/tests/reference_structure_metadata.rs
+            crates/fln/tests/source_imported_structure_parents.lean
+            crates/fln/tests/source_imported_structure_parents.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_IMPORTED_RECORD_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_IMPORTED_RECORD_RUSTFMT_DIFF_END
+          echo FLN_IMPORTED_RECORD_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_IMPORTED_RECORD_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+      - name: Check all 27 shared imported-record proofs with the exact Lean pin
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: timeout 180 "$FLN_REFERENCE_LIB/../../bin/lean" crates/fln/tests/source_imported_structure_parents.lean
+      - name: Admit the real Prelude then check and replay all imported-record values
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_imported_structure_parents -- --nocapture --test-threads=1
+      - name: Check retained record literals defaults updates and deferred arguments
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_records --test source_record_literals --test source_record_defaults --test source_record_updates --test source_postponed_records --test source_default_instances --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check the complete elaborator production target
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+      - name: Check source importer and affected record integration targets
+        if: (success() || failure()) && steps.structure-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib --test source_imported_structure_parents --test source_records --test source_record_literals --test source_record_defaults --test source_record_updates --test source_postponed_records --test source_default_instances -- -D warnings
+
+  distance-termination-oracle:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate distance inference and merged loop execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '5121dfe1e7faaa6ced356008ed696fb706e4e465'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '5121dfe1e7faaa6ced356008ed696fb706e4e465'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/WFTactics Init/Omega; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete distance-measure candidate and retain its exact bytes
+        id: distance-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/recursion/well_founded.rs
+            crates/fln-elab/src/source/recursion/well_founded/distance.rs
+            crates/fln/tests/source_well_founded.rs
+            crates/fln/tests/support/well_founded_distance.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/recursion/well_founded.rs
+            crates/fln-elab/src/source/recursion/well_founded/distance.rs
+            crates/fln/tests/source_well_founded.rs
+            crates/fln/tests/support/well_founded_distance.rs
+            crates/fln/tests/support/well_founded_distance.lean
+            crates/fln/tests/support/well_founded_distance_controls.lean
+            crates/fln/tests/support/check_well_founded_distance_oracle.py
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_DISTANCE_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_DISTANCE_RUSTFMT_DIFF_END
+          echo FLN_DISTANCE_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_DISTANCE_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check shared distance-measure observations and refusals with the exact Lean pin
+        if: (success() || failure()) && steps.distance-format.outcome == 'success'
+        run: python3 -I -S crates/fln/tests/support/check_well_founded_distance_oracle.py --lean "$FLN_REFERENCE_LIB/../../bin/lean"
+
+  distance-termination:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate distance inference and merged loop execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '5121dfe1e7faaa6ced356008ed696fb706e4e465'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '5121dfe1e7faaa6ced356008ed696fb706e4e465'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/WFTactics Init/Omega; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete distance-measure candidate and retain its exact bytes
+        id: distance-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/recursion/well_founded.rs
+            crates/fln-elab/src/source/recursion/well_founded/distance.rs
+            crates/fln/tests/source_well_founded.rs
+            crates/fln/tests/support/well_founded_distance.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/recursion/well_founded.rs
+            crates/fln-elab/src/source/recursion/well_founded/distance.rs
+            crates/fln/tests/source_well_founded.rs
+            crates/fln/tests/support/well_founded_distance.rs
+            crates/fln/tests/support/well_founded_distance.lean
+            crates/fln/tests/support/well_founded_distance_controls.lean
+            crates/fln/tests/support/check_well_founded_distance_oracle.py
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_DISTANCE_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_DISTANCE_RUSTFMT_DIFF_END
+          echo FLN_DISTANCE_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_DISTANCE_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check all existing and new native well-founded computations and proof controls
+        if: (success() || failure()) && steps.distance-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_well_founded -- --nocapture --test-threads=1
+      - name: Check recursive fallback and postponed argument regressions
+        if: (success() || failure()) && steps.distance-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_postponed_applications -- --nocapture --test-threads=1
+      - name: Check the complete elaborator production target
+        if: (success() || failure()) && steps.distance-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+      - name: Check the affected source and native execution targets
+        if: (success() || failure()) && steps.distance-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib --test source_well_founded --test source_postponed_applications -- -D warnings
+  while-loop-observer:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate staged callbacks and loop progress'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '98a4c912491536213e18375016684d8847372d2a'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '98a4c912491536213e18375016684d8847372d2a'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/While Init/Control/Id Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete while-loop candidate and retain its exact bytes
+        id: while-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/do_notation.rs
+            crates/fln-elab/src/source/patterns.rs
+            crates/fln-elab/src/source/do_notation/while_loop.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/do_notation.rs
+            crates/fln-elab/src/source/patterns.rs
+            crates/fln-elab/src/source/do_notation/while_loop.rs
+            crates/fln/tests/support/source_while.lean
+            crates/fln/tests/support/observe_source_while_oracle.py
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_END
+          echo FLN_WHILE_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_WHILE_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check shared while-loop observations and refusals with the exact Lean pin
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        run: python3 -I -S crates/fln/tests/support/observe_source_while_oracle.py --lean "$FLN_REFERENCE_LIB/../../bin/lean"
+
+  partial-callback-stages:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): verify standalone recursive callback support'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      CANDIDATE_SHA: '321d3d9a4176cdd0b15e9271bb1d46f67b932441'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '321d3d9a4176cdd0b15e9271bb1d46f67b932441'
+          persist-credentials: false
+      - name: Verify the immutable candidate and exact Rust compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+      - name: Format the standalone recursive callback implementation
+        id: partial-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln/src/runtime/global/partial.rs
+            crates/fln/src/runtime/global/partial/callbacks.rs
+            crates/fln/src/runtime/callables/stages.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime/global/partial/tests.rs
+            crates/fln/src/runtime/global/partial/tests/callback_stages.rs
+          )
+          paths=(
+            crates/fln/src/runtime/global/partial.rs
+            crates/fln/src/runtime/global/partial/callbacks.rs
+            crates/fln/src/runtime/callables/stages.rs
+            crates/fln/src/runtime/specialize.rs
+            crates/fln/src/runtime/global/partial/tests.rs
+            crates/fln/src/runtime/global/partial/tests/callback_stages.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_PARTIAL_CALLBACK_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_PARTIAL_CALLBACK_RUSTFMT_DIFF_END
+          echo FLN_PARTIAL_CALLBACK_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_PARTIAL_CALLBACK_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+      - name: Execute and independently replay checked recursive callback stages
+        if: (success() || failure()) && steps.partial-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --lib runtime::global -- --nocapture --test-threads=1
+      - name: Check the complete native runtime production target
+        if: (success() || failure()) && steps.partial-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib -- -D warnings
+
+  while-loop-oracle:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate distance inference and merged loop execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/While Init/Control/Id Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete while-loop candidate and retain its exact bytes
+        id: while-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/do_notation/repeat.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/conditional.rs
+            crates/fln/tests/source_while.rs
+            crates/fln/src/runtime/indexed.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/do_notation/repeat.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/conditional.rs
+            crates/fln/tests/source_while.rs
+            crates/fln/tests/support/source_while.lean
+            crates/fln/tests/support/source_while_expected.tsv
+            crates/fln/tests/support/check_source_while_oracle.py
+            crates/fln/src/runtime/indexed.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_END
+          echo FLN_WHILE_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_WHILE_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check shared while-loop observations and refusals with the exact Lean pin
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        run: python3 -I -S crates/fln/tests/support/check_source_while_oracle.py --lean "$FLN_REFERENCE_LIB/../../bin/lean"
+
+  while-loop:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate distance inference and merged loop execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      FLN_TRACE_NAT_MOTIVE: '1'
+      CANDIDATE_SHA: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/While Init/Control/Id Init/Data/List/Control; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Format the complete while-loop candidate and retain its exact bytes
+        id: while-format
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_paths=(
+            crates/fln-elab/src/source/do_notation/repeat.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/conditional.rs
+            crates/fln/tests/source_while.rs
+            crates/fln/src/runtime/indexed.rs
+          )
+          paths=(
+            crates/fln-elab/src/source/do_notation/repeat.rs
+            crates/fln-elab/src/source/do_notation/mutation.rs
+            crates/fln-elab/src/source/do_notation/control.rs
+            crates/fln-elab/src/source/do_notation/conditional.rs
+            crates/fln/tests/source_while.rs
+            crates/fln/tests/support/source_while.lean
+            crates/fln/tests/support/source_while_expected.tsv
+            crates/fln/tests/support/check_source_while_oracle.py
+            crates/fln/src/runtime/indexed.rs
+          )
+          rustfmt --edition 2024 --config skip_children=true "${rust_paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_BEGIN
+          git diff --no-ext-diff --binary -- "${paths[@]}"
+          echo FLN_WHILE_RUSTFMT_DIFF_END
+          echo FLN_WHILE_FORMATTED_BLOBS_BEGIN
+          for path in "${paths[@]}"; do
+            printf '%s  %s\n' "$(git hash-object "$path")" "$path"
+          done
+          echo FLN_WHILE_FORMATTED_BLOBS_END
+          rustfmt --edition 2024 --config skip_children=true --check "${rust_paths[@]}"
+          git diff --check
+
+      - name: Check native while computations, control-flow, effects and independent replay
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        run: cargo test --locked --offline -p fln --test source_while -- --nocapture --test-threads=1
+      - name: Check the existing do-notation elaboration and execution regressions
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        shell: bash
+        run: |
+          cargo test --locked --offline -p fln-elab --lib source::do_notation -- --nocapture --test-threads=1
+          cargo test --locked --offline -p fln --test source_do -- --nocapture --test-threads=1
+      - name: Check the complete elaborator production target
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln-elab --lib -- -D warnings
+      - name: Check the affected source and native execution targets
+        if: (success() || failure()) && steps.while-format.outcome == 'success'
+        run: cargo clippy --locked --offline -p fln --lib --test source_while --test source_do -- -D warnings
+
+  while-source-regressions:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate distance inference and merged loop execution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+    steps:
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '881df599b6a69289093dfc1cb198b49ffbc687ec'
+          persist-credentials: false
+      - name: Verify candidate and install the exact compiler and Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          test "$(rustup show active-toolchain | cut -d ' ' -f 1)" = nightly-2026-08-31-x86_64-unknown-linux-gnu
+          rustc -Vv
+          curl --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/While Init/Control/Id Init/Control/Except Init/Data/List/Control Init/System/IO; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+
+      - name: Check current while, repeat, nested action and term do syntax through the CLI and exact Lean pin
+        run: cargo test --locked --offline -p fln-cli --test source_while_loops --test source_nested_actions --test source_term_do_elements -- --nocapture --test-threads=1
+
+  indexed-callback-results:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): isolate indexed result and recursive inference failures'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '2'
+      CARGO_TERM_COLOR: never
+      CANDIDATE_SHA: '0067e91368773bc3fcf0d5088da2e0bd3dedc711'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '0067e91368773bc3fcf0d5088da2e0bd3dedc711'
+          persist-credentials: false
+      - name: Verify immutable candidate and install the exact Rust toolchain
+        id: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt,clippy
+          rustc +nightly-2026-08-31 -Vv
+      - name: Check concrete callable results, strict evaluation and refusal boundaries
+        run: cargo +nightly-2026-08-31 test --locked --offline -p fln --test runtime_type_indexed_data -- --nocapture --test-threads=1
+      - name: Check indexed recursion and closure staging regressions
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-08-31 test --locked --offline --no-fail-fast -p fln --test runtime_indexed_data --test runtime_equality_transport --test runtime_recursive_data --test runtime_parameterized_data --test runtime_proof_data --test runtime_administrative_callbacks --test runtime_staged_closures --test runtime_captured_stages --test runtime_higher_order --test runtime_dependent_programs -- --test-threads=1
+          cargo +nightly-2026-08-31 test --locked --offline -p fln --lib only_a_direct_type_index_becomes_a_boxed_motive_result
+          cargo +nightly-2026-08-31 test --locked --offline -p fln --lib boxed_type_refinements_keep_the_payload_interface_and_typed_result_boundary
+      - name: Check the affected code and formatting
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-08-31 clippy --locked --offline -p fln --lib --test runtime_type_indexed_data -- -D warnings
+          rustfmt +nightly-2026-08-31 --edition 2024 --config skip_children=true --check crates/fln/src/runtime.rs crates/fln/src/runtime/data_recursion.rs crates/fln/tests/runtime_type_indexed_data.rs
+          git diff --check
+
+  inferred-well-founded-results:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): cover indexed callbacks and strict staged evaluation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '2'
+      CARGO_TERM_COLOR: never
+      FLN_REQUIRE_REFERENCE: '1'
+      CANDIDATE_SHA: '14a08250c78c6685348fbed91b02e72a84d94632'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '14a08250c78c6685348fbed91b02e72a84d94632'
+          persist-credentials: false
+      - name: Verify immutable candidate and install the exact Rust toolchain
+        id: compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt,clippy
+          rustc +nightly-2026-08-31 -Vv
+      - name: Install and verify the pinned Lean reference fixtures
+        id: reference
+        run: |
+          set -euo pipefail
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' --fail --location --retry 3 --output "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
+          echo "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516  $RUNNER_TEMP/lean-4.32.0-linux.tar.zst" | sha256sum --check
+          tar --zstd --no-same-owner -xf "$RUNNER_TEMP/lean-4.32.0-linux.tar.zst" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" --githash)" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
+          for module in Init/Prelude Init/WFTactics Init/Omega Init/WFComputable; do
+            for suffix in olean olean.server olean.private; do
+              test -s "$RUNNER_TEMP/lean-4.32.0-linux/lib/lean/$module.$suffix"
+            done
+          done
+          echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
+          echo "FLN_REFERENCE_LEAN=$RUNNER_TEMP/lean-4.32.0-linux/bin/lean" >> "$GITHUB_ENV"
+      - name: Confirm the inferred result examples against the pinned Lean oracle
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/wf-inferred-results.lean" <<'LEAN'
+          import Init.WFTactics
+          import Init.Omega
+          import Init.WFComputable
+          def inferredThreshold (n : Nat) := if h : n < 99 then n else inferredThreshold (n - 99)
+          def inferredCountdown (n : Nat) := if h : 0 < n then inferredCountdown (n - 1) + 1 else 0
+          termination_by n
+          decreasing_by exact Nat.sub_lt h (Nat.succ_pos 0)
+          def inferredChoose (α : Type) (x : α) (n : Nat) := if h : n = 0 then x else inferredChoose α x (n - 1)
+          termination_by n
+          decreasing_by exact Nat.sub_lt (Nat.pos_of_ne_zero h) (Nat.succ_pos 0)
+          def inferredAccumulate (acc n : Nat) := if h : 0 < n then inferredAccumulate (acc + 1) (n - 1) else acc
+          termination_by n
+          decreasing_by exact Nat.sub_lt h (Nat.succ_pos 0)
+          example : Nat → Nat := inferredThreshold
+          example : Nat → Nat := inferredCountdown
+          example : (α : Type) → α → Nat → α := inferredChoose
+          example : Nat → Nat → Nat := inferredAccumulate
+          #eval inferredThreshold 250
+          #eval inferredCountdown 42
+          #eval inferredChoose Nat 42 5
+          #eval inferredAccumulate 12 30
+          LEAN
+          LEAN_PATH="$FLN_REFERENCE_LIB" "$FLN_REFERENCE_LEAN" "$RUNNER_TEMP/wf-inferred-results.lean" > "$RUNNER_TEMP/wf-inferred-results.out"
+          cat "$RUNNER_TEMP/wf-inferred-results.out"
+          printf '52\n42\n42\n42\n' | diff -u - "$RUNNER_TEMP/wf-inferred-results.out"
+      - name: Diagnose partial producer callbacks through ordinary consumers
+        env:
+          FLN_DIAG_CLOSURE_SIGNATURES: '1'
+        run: cargo +nightly-2026-08-31 test --locked --offline -p fln --test runtime_global_stages checked_partial_producers_keep_stages_through_safe_consumers -- --exact --nocapture --test-threads=1
+      - name: Check inferred recursive result types and refusal controls
+        if: always() && steps.compiler.outcome == 'success' && steps.reference.outcome == 'success'
+        run: cargo +nightly-2026-08-31 test --locked --offline -p fln --test source_well_founded native_well_founded_omitted_result_types -- --exact --nocapture --test-threads=1
+      - name: Diagnose the checked Repr renderer callback interface
+        if: always() && steps.compiler.outcome == 'success' && steps.reference.outcome == 'success'
+        env:
+          FLN_DIAG_CLOSURE_SIGNATURES: '1'
+        run: cargo +nightly-2026-08-31 test --locked --offline -p fln --test source_deriving_repr recursive_repr_uses_child_hypotheses_and_executes_the_real_format_renderer -- --exact --nocapture --test-threads=1
+      - name: Check existing well-founded recursion and postponed application regressions
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-08-31 test --locked --offline --no-fail-fast -p fln --test source_well_founded --test source_postponed_applications -- --nocapture --test-threads=1
+      - name: Check the affected code and formatting
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-08-31 clippy --locked --offline -p fln-elab --lib -- -D warnings
+          cargo +nightly-2026-08-31 clippy --locked --offline -p fln --lib --test source_well_founded --test source_postponed_applications -- -D warnings
+          rustfmt +nightly-2026-08-31 --edition 2024 --config skip_children=true --check crates/fln-elab/src/source/recursion/well_founded.rs crates/fln/tests/source_well_founded.rs crates/fln/tests/support/well_founded_inference.rs
+          git diff --check
+
+  # Prepublication execution for the real String/ByteArray implementation.
+  # The local executor is unavailable; this consumes immutable candidate blobs,
+  # checks their base identities and publishes only checked blobs, never refs.
+  # Retire this one-shot job when the normal product gate covers the landed
+  # conversion and its source adapter on an available development executor.
+  string-byte-conversion:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(runtime): validate native String byte-array conversion before landing'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Materialize the exact reviewed conversion candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, urllib.request
+          changes = {"crates/fln-vm/src/interpreter.rs":["fdc31acee27ce4085c5cddb3710d33b7e08d15bb","c65e999ed855586605c7d6bc02cb027a44c78f5b"],"crates/fln-vm/src/interpreter/string_from_bytes_tests.rs":["092db9498c971601fe85d3e40d01235881ebd7a5","f25558f039d9bad2724c81bb319fce1afe5dc298"],"crates/fln-vm/tests/string_from_bytes.rs":["c80796b17240f44565cd94f45089237b948867ee","6bcf54604e87160566cc348df5c021ac74ee2505"]}
+          api = 'https://api.github.com/repos/Dicklesworthstone/franken_lean'
+          headers = {
+              'Accept': 'application/vnd.github+json',
+              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+              'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+          }
+          def blob(data):
+              return hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+          for path, (before, after) in changes.items():
+              file = pathlib.Path(path)
+              assert not file.is_symlink() and blob(file.read_bytes()) == before, path
+              request = urllib.request.Request(api + '/git/blobs/' + after, headers=headers)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  record = json.load(response)
+              assert record['encoding'] == 'base64' and record['sha'] == after
+              data = base64.b64decode(record['content'])
+              assert blob(data) == after, path
+              file.write_bytes(data)
+          (pathlib.Path(os.environ['RUNNER_TEMP']) / 'string-byte-candidate.json').write_text(json.dumps(changes))
+      - name: Format and test native conversion, ownership, replay and memory stops
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2024 --config skip_children=true \
+            crates/fln-vm/src/interpreter.rs \
+            crates/fln-vm/src/interpreter/string_from_bytes_tests.rs \
+            crates/fln-vm/tests/string_from_bytes.rs
+          git diff --check
+          cargo test --locked -p fln-vm --no-fail-fast
+          cargo clippy --locked -p fln-vm --all-targets -- -D warnings
+          cargo check --locked --workspace --all-targets
+      - name: Expose only the exact successfully checked source blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, subprocess, urllib.request
+          changes = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'string-byte-candidate.json').read_text())
+          changed = subprocess.check_output(['git', 'diff', '--name-only'], text=True).splitlines()
+          assert sorted(changed) == sorted(changes), changed
+          result = {}
+          for path, (before, candidate) in changes.items():
+              data = pathlib.Path(path).read_bytes()
+              expected = hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+              request = urllib.request.Request(
+                  'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs',
+                  data=json.dumps({'content': base64.b64encode(data).decode('ascii'), 'encoding': 'base64'}).encode(),
+                  headers={
+                      'Accept': 'application/vnd.github+json',
+                      'Content-Type': 'application/json',
+                      'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                      'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+                  })
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  stored = json.load(response)
+              assert stored['sha'] == expected, path
+              result[path] = {'before': before, 'candidate': candidate, 'verified': expected}
+          print('STRING_BYTE_VERIFIED=' + json.dumps({
+              'base': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'files': result,
+          }), flush=True)
+
+  # Count metadata from the exact pinned artifacts without re-running councils.
+  # This job is diagnostic only: it changes no product limits and publishes no refs.
+  std-metadata-measurement:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(import): measure pinned Init and Std metadata resource requirements'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install and verify the SUITE.lock Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/string-source-elan-bin"
+          archive="$RUNNER_TEMP/string-source-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$RUNNER_TEMP/string-source-elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Materialize the count-only probe from its immutable source blob
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, urllib.request
+          expected = 'f42e3395183410ade12daf4e87dae8db9b8abe01'
+          request = urllib.request.Request(
+              'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs/' + expected,
+              headers={
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+              })
+          with urllib.request.urlopen(request, timeout=60) as response:
+              record = json.load(response)
+          assert record['sha'] == expected and record['encoding'] == 'base64'
+          data = base64.b64decode(record['content'])
+          assert hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest() == expected
+          file = pathlib.Path('crates/fln-olean/examples/measure_source_metadata.rs')
+          assert not file.exists()
+          file.parent.mkdir(exist_ok=True)
+          file.write_bytes(data)
+      - name: Measure all selected metadata allowances in the real Init and Std closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p fln-olean --example measure_source_metadata -- Init Std 2>&1 | tee "$RUNNER_TEMP/std-metadata-measurement.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: std-metadata-measurement-${{ github.sha }}
+          path: ${{ runner.temp }}/std-metadata-measurement.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  std-metadata-default:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'test(import): validate measured Std defaults and trace remaining source failures'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install and verify the SUITE.lock Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/string-source-elan-bin"
+          archive="$RUNNER_TEMP/string-source-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$RUNNER_TEMP/string-source-elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Materialize the exact measured Std limit candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, urllib.request
+          changes = {"crates/fln/src/source_check/modules/imported.rs":["04a1f57280c801e426c6b23a921586df99e51b00","b4f6a5173e3182efbb7d102425c529938fc76f3a"]}
+          api = 'https://api.github.com/repos/Dicklesworthstone/franken_lean'
+          headers = {
+              'Accept': 'application/vnd.github+json',
+              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+              'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+          }
+          def blob(data):
+              return hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+          for path, (before, after) in changes.items():
+              file = pathlib.Path(path)
+              assert not file.is_symlink() and blob(file.read_bytes()) == before, path
+              request = urllib.request.Request(api + '/git/blobs/' + after, headers=headers)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  record = json.load(response)
+              assert record['encoding'] == 'base64' and record['sha'] == after
+              data = base64.b64decode(record['content'])
+              assert blob(data) == after, path
+              file.write_bytes(data)
+          (pathlib.Path(os.environ['RUNNER_TEMP']) / 'std-default-candidate.json').write_text(json.dumps(changes))
+      - name: Check real Std metadata, retry behavior and String integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2024 --config skip_children=true --check crates/fln/src/source_check/modules/imported.rs
+          git diff --check
+          cargo test --locked -p fln-admission --no-fail-fast
+          cargo test --locked -p fln --lib source_check::modules::reuse -- --test-threads=1
+          cargo test --locked -p fln --lib metadata_preflight -- --test-threads=1
+          cargo test --locked -p fln --test source_olean_instances -- --test-threads=1
+          cargo test --locked -p fln --lib string_byte_view -- --test-threads=1
+          cargo test --locked -p fln --test runtime_imported_string_from_bytes -- --test-threads=1
+          cargo clippy --locked -p fln-admission -p fln --all-targets -- -D warnings
+          cargo check --locked --workspace --all-targets
+      - name: Expose only the exact successfully checked source blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, subprocess, urllib.request
+          changes = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'std-default-candidate.json').read_text())
+          changed = subprocess.check_output(['git', 'diff', '--name-only'], text=True).splitlines()
+          assert sorted(changed) == sorted(changes), changed
+          result = {}
+          for path, (before, candidate) in changes.items():
+              data = pathlib.Path(path).read_bytes()
+              expected = hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
+              request = urllib.request.Request(
+                  'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs',
+                  data=json.dumps({'content': base64.b64encode(data).decode('ascii'), 'encoding': 'base64'}).encode(),
+                  headers={
+                      'Accept': 'application/vnd.github+json',
+                      'Content-Type': 'application/json',
+                      'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                      'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)',
+                  })
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  stored = json.load(response)
+              assert stored['sha'] == expected, path
+              result[path] = {'before': before, 'candidate': candidate, 'verified': expected}
+          print('STD_DEFAULT_VERIFIED=' + json.dumps({
+              'base': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'files': result,
+          }), flush=True)
+
+  # Diagnostic traces do not change a limit or publish implementation files.
+  source-node-diagnostic:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'mutual structural recursion')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install and verify the SUITE.lock Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/string-source-elan-bin"
+          archive="$RUNNER_TEMP/string-source-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$RUNNER_TEMP/string-source-elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Materialize the isolated runtime preparation diagnostic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, subprocess, urllib.request
+          expected = 'f2b5000e8f7ea0a68dba50b223bde8e2adde7803'
+          before = {
+              'crates/fln/src/runtime.rs': 'b415e2c1fae1f9e0a17c76d131d390306179f230',
+              'crates/fln/src/lib.rs': 'bd07c3e9817aea8211ddb83f1e11fad979507899',
+              'crates/fln/tests/runtime_io_evaluation.rs': '35248c717e6818c9f537369b6bdf06c0cf37b57a',
+              'crates/fln/tests/runtime_io_evaluation/actual.rs': 'e82fb3a7f7010ee5799e66df99c55e2a8364a654',
+          }
+          for path, sha in before.items():
+              assert subprocess.check_output(['git', 'hash-object', path], text=True).strip() == sha, path
+          request = urllib.request.Request(
+              'https://api.github.com/repos/Dicklesworthstone/franken_lean/git/blobs/' + expected,
+              headers={'Accept': 'application/vnd.github+json',
+                       'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                       'User-Agent': 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)'})
+          with urllib.request.urlopen(request, timeout=60) as response:
+              record = json.load(response)
+          assert record['sha'] == expected and record['encoding'] == 'base64'
+          patch = base64.b64decode(record['content'])
+          assert hashlib.sha1(('blob ' + str(len(patch)) + '\0').encode() + patch).hexdigest() == expected
+          subprocess.run(['git', 'apply', '--check', '-'], input=patch, check=True)
+          subprocess.run(['git', 'apply', '-'], input=patch, check=True)
+      - name: Trace actual iterator preparation without repeating module admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/fln-node-diagnostic"
+          mkdir -p "$probe_dir"
+          cargo test --locked --release -p fln --test runtime_io_evaluation \
+            raw_actual_string_iterator_ingress_diagnostic_is_not_module_admission \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee "$probe_dir/iterator.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: source-node-diagnostic-${{ github.sha }}
+          path: ${{ runner.temp }}/fln-node-diagnostic
+          retention-days: 14
+          if-no-files-found: warn

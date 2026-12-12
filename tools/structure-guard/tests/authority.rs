@@ -64,6 +64,17 @@ fn the_baseline_authority_fixture_is_clean() {
 /// integration-test target.
 #[test]
 fn target_inventory_does_not_count_nested_modules_as_cargo_targets() {
+    // The baseline's own targets: a library per crate, plus the checker-reading
+    // guard's test and probe binary that FLN-STRUCT-042 requires.
+    assert_eq!(
+        {
+            let ws = TempWs::new("authority-target-baseline");
+            base(&ws);
+            ws.run().authority_inventory.targets
+        },
+        FIXTURE_CRATES.len() + 2,
+        "the baseline's targets are one library per crate plus the guard's test and probe"
+    );
     let ws = TempWs::new("authority-target-cardinality");
     base(&ws);
     ws.write(
@@ -78,7 +89,7 @@ fn target_inventory_does_not_count_nested_modules_as_cargo_targets() {
     assert!(out.findings.is_empty(), "unexpected: {:?}", out.findings);
     assert_eq!(
         out.authority_inventory.targets,
-        FIXTURE_CRATES.len() + 1,
+        FIXTURE_CRATES.len() + 3,
         "one integration-test root plus its module was not classified exactly"
     );
 }
@@ -372,9 +383,24 @@ fn symlinked_source_cannot_escape_the_scanned_closure() {
     let ws = TempWs::new("authority-symlink");
     base(&ws);
     let root = ws.materialize().expect("materialize retained fixture");
+    let outside = TempWs::new("authority-symlink-target");
+    outside.write(
+        "unscanned.rs",
+        "#![forbid(unsafe_code)]\npub fn outside_authority() {}\n",
+    );
+    let target = outside
+        .materialize()
+        .expect("materialize external symlink target");
+    assert!(
+        !target.starts_with(&root),
+        "the target is outside the scanned authority"
+    );
     // A symlink is the one fixture the recipe cannot express as file content.
-    std::os::unix::fs::symlink("/etc", root.join("crates/fln-kernel/src/escape"))
-        .expect("plant symlink");
+    let escape = root.join("crates/fln-kernel/src/escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &escape).expect("plant directory symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&target, &escape).expect("plant directory symlink");
     let out = structure_guard::checks::run(&root).expect("guard reports without following");
     assert!(
         out.findings
@@ -851,10 +877,15 @@ fn a_concurrent_governed_root_change_is_typed_inconclusive() {
 fn a_mismatched_effective_compiler_is_typed_inconclusive() {
     let ws = TempWs::new("authority-compiler-mismatch");
     base(&ws);
-    ws.write(
-        "SUITE.lock",
-        &SUITE_LOCK_FIXTURE.replace("rust-release 1.99.0-nightly", "rust-release 1.98.0-nightly"),
+    let mismatched = SUITE_LOCK_FIXTURE.replace(
+        "rust-release 1.102.0-nightly",
+        "rust-release 1.98.0-nightly",
     );
+    assert_ne!(
+        mismatched, SUITE_LOCK_FIXTURE,
+        "compiler mismatch was planted"
+    );
+    ws.write("SUITE.lock", &mismatched);
     let out = ws.run();
     assert_eq!(out.authority, Authority::Incomplete);
     assert_eq!(out.verdict(), "inconclusive");

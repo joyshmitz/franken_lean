@@ -1,4 +1,4 @@
-//! Bounded JSON-RPC dispatch for the LSP lifecycle and Full document sync.
+//! Bounded JSON-RPC dispatch for the LSP lifecycle and incremental document sync.
 //!
 //! JSON syntax, document-session authority, pending diagnostic waits, and
 //! deterministic wire encoding live in dedicated submodules. The dispatcher is
@@ -12,16 +12,30 @@ use crate::transport;
 
 #[cfg(test)]
 mod diagnostic_wait;
+#[cfg(test)]
+mod incremental;
+mod watch;
+mod workspace;
+pub use workspace::{
+    MessageSource, WorkspaceChecker, serve_workspace, serve_workspace_with_source,
+};
+mod documents;
+pub mod semantic;
+use documents::CheckSource;
+pub use documents::{
+    CheckOutcome, OnDocumentCheck, OpenDocumentSource, serve, serve_with_documents,
+};
 mod json;
+mod rpc;
 mod session;
 mod wait;
 mod wire;
 
 use json::{
     BooleanField, DecodedField, DiagnosticCount, Envelope, EnvelopeError, RawField, RequestId,
-    RequestIdField, VersionField, content_changes_text, diagnostic_count, direct_authority,
-    direct_request_id, direct_uri, direct_version, parse_envelope, save_text, text_document_text,
-    text_document_uri, text_document_version,
+    RequestIdField, VersionField, content_changes_text, content_changes_text_from,
+    diagnostic_count, direct_authority, direct_request_id, direct_uri, direct_version,
+    parse_envelope, save_text, text_document_text, text_document_uri, text_document_version,
 };
 use session::{DocumentSession, RetentionOutcome, SessionRefusal};
 use wait::{PendingDiagnosticWaits, WaitRefusal};
@@ -65,6 +79,75 @@ struct CheckedVersion {
     uri: String,
     version: i64,
     completion: DiagnosticCompletion,
+}
+
+enum DocumentEventOutcome {
+    Checked(CheckedVersion),
+    Cancelled { uri: String },
+}
+
+/// How an incoming framed LSP message interacts with an active document check
+/// for `(active_uri, active_version)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingCheckAction {
+    /// A newer edit (`didChange` with `version > active_version` or malformed
+    /// payload on `active_uri`) or `didClose` for `active_uri`: actively cancel
+    /// the in-flight region, drain it, and discard its result.
+    Supersedes,
+    /// An edit/notification targeting a different document: buffer in FIFO
+    /// arrival order and keep watching for a superseding event on `active_uri`.
+    NonBarrier,
+    /// A query, wait, explicit save on `active_uri`, cancel-request, shutdown,
+    /// exit, or unclassifiable frame: buffer in FIFO order and let the active
+    /// check complete before serving this message.
+    Barrier,
+}
+
+/// Read-only envelope classifier used by async transports (`asupersync`) to
+/// decide whether a newly arrived frame supersedes an in-flight check region.
+#[must_use]
+pub fn classify_incoming_for_active_check(
+    frame: &[u8],
+    active_uri: &str,
+    active_version: i64,
+) -> IncomingCheckAction {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return IncomingCheckAction::Barrier;
+    };
+    let Ok(envelope) = parse_envelope(text) else {
+        return IncomingCheckAction::Barrier;
+    };
+    if !matches!(&envelope.id, RequestIdField::Absent) {
+        return IncomingCheckAction::Barrier;
+    }
+    let DecodedField::Valid(method) = &envelope.method else {
+        return IncomingCheckAction::Barrier;
+    };
+    match method.as_str() {
+        "textDocument/didChange" => match decoded_uri(envelope.params) {
+            Ok(uri) if uri == active_uri => match decoded_version(envelope.params) {
+                Ok(version) if version > active_version => IncomingCheckAction::Supersedes,
+                // Malformed version on the active document triggers invalidation in
+                // handle_change; stale non-monotone versions are ignored and never
+                // cancel a newer check.
+                Err(_) => IncomingCheckAction::Supersedes,
+                Ok(_) => IncomingCheckAction::NonBarrier,
+            },
+            Ok(_) => IncomingCheckAction::NonBarrier,
+            Err(_) => IncomingCheckAction::Barrier,
+        },
+        "textDocument/didClose" => match decoded_uri(envelope.params) {
+            Ok(uri) if uri == active_uri => IncomingCheckAction::Supersedes,
+            Ok(_) => IncomingCheckAction::NonBarrier,
+            Err(_) => IncomingCheckAction::Barrier,
+        },
+        "textDocument/didOpen" | "textDocument/didSave" => match decoded_uri(envelope.params) {
+            Ok(uri) if uri == active_uri => IncomingCheckAction::Barrier,
+            Ok(_) => IncomingCheckAction::NonBarrier,
+            Err(_) => IncomingCheckAction::Barrier,
+        },
+        _ => IncomingCheckAction::Barrier,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,11 +230,28 @@ fn classify_callback_message(message: &str, document_uri: &str) -> CallbackMessa
 fn check_document(
     output: &mut dyn Write,
     uri: &str,
+    version: i64,
     content: &str,
-    on_did_open: &mut OnDidOpen<'_>,
-) -> io::Result<DiagnosticCompletion> {
+    on_did_open: &mut dyn CheckSource,
+    session: &DocumentSession,
+    allow_cancel: bool,
+) -> io::Result<Option<DiagnosticCompletion>> {
     write_protocol_message(output, file_progress_notification(uri, true))?;
-    let notifications = on_did_open(uri, content);
+    output.flush()?;
+    let notifications = match on_did_open.check_cancellable(
+        uri,
+        version,
+        content,
+        &session.sources(),
+        allow_cancel,
+    ) {
+        CheckOutcome::Complete(notifications) => notifications,
+        CheckOutcome::Cancelled => {
+            write_protocol_message(output, file_progress_notification(uri, false))?;
+            output.flush()?;
+            return Ok(None);
+        }
+    };
     let classes = notifications
         .iter()
         .map(|message| classify_callback_message(message, uri))
@@ -207,11 +307,12 @@ fn check_document(
         write_protocol_message(output, diagnostic_callback_failure_notification(uri))?;
     }
     write_protocol_message(output, file_progress_notification(uri, false))?;
-    Ok(if callback_valid {
+    output.flush()?;
+    Ok(Some(if callback_valid {
         completion
     } else {
         DiagnosticCompletion::Failed
-    })
+    }))
 }
 
 fn complete_waits(output: &mut dyn Write, ids: Vec<RequestId>) -> io::Result<()> {
@@ -282,10 +383,18 @@ fn invalidate_source_and_clear(
     waits: &mut PendingDiagnosticWaits,
     frontiers: &mut BTreeMap<String, DiagnosticFrontier>,
     uri: &str,
+    rejected_version: Option<i64>,
     reason: &str,
 ) -> io::Result<()> {
-    match session.invalidate_text(uri) {
+    let invalidation = match rejected_version {
+        Some(version) => session.reject_change(uri, version),
+        None => session.invalidate_text(uri),
+    };
+    match invalidation {
         Ok(()) | Err(SessionRefusal::NotOpen) => {}
+        Err(SessionRefusal::NonMonotone) => {
+            return write_warning(output, SessionRefusal::NonMonotone.message());
+        }
         Err(refusal) => write_warning(output, refusal.message())?,
     }
     write_protocol_message(output, clear_diagnostics_notification(uri))?;
@@ -325,13 +434,14 @@ fn decoded_open_text(params: RawField<'_>) -> Result<String, &'static str> {
     }
 }
 
-fn decoded_change_text(params: RawField<'_>) -> Result<String, &'static str> {
+fn decoded_change_text(params: RawField<'_>, source: Option<&str>) -> Result<String, &'static str> {
+    // Preserve the existing Full-replacement fast path, including the ability
+    // to check a snapshot even when the session cannot retain it. Ordered
+    // ranged/mixed batches use the same structural decoder and private edit
+    // transaction, never a second source authority.
     match content_changes_text(params) {
         DecodedField::Valid(text) => Ok(text),
-        DecodedField::Missing => Err("LSP didChange requires exactly one Full-sync content change"),
-        DecodedField::Invalid => {
-            Err("LSP didChange requires exactly one unambiguous, unranged Full-sync text change")
-        }
+        DecodedField::Missing | DecodedField::Invalid => content_changes_text_from(params, source),
     }
 }
 
@@ -361,8 +471,8 @@ fn handle_open(
     output: &mut dyn Write,
     session: &mut DocumentSession,
     params: RawField<'_>,
-    on_did_open: &mut OnDidOpen<'_>,
-) -> io::Result<Option<CheckedVersion>> {
+    on_did_open: &mut dyn CheckSource,
+) -> io::Result<Option<DocumentEventOutcome>> {
     let uri = match decoded_uri(params) {
         Ok(uri) => uri,
         Err(message) => {
@@ -388,12 +498,14 @@ fn handle_open(
     match session.open(uri.clone(), version, text.clone()) {
         Ok(retention) => {
             write_retention_outcome(output, retention)?;
-            let completion = check_document(output, &uri, &text, on_did_open)?;
-            Ok(Some(CheckedVersion {
-                uri,
-                version,
-                completion,
-            }))
+            match check_document(output, &uri, version, &text, on_did_open, session, true)? {
+                Some(completion) => Ok(Some(DocumentEventOutcome::Checked(CheckedVersion {
+                    uri,
+                    version,
+                    completion,
+                }))),
+                None => Ok(Some(DocumentEventOutcome::Cancelled { uri })),
+            }
         }
         Err(refusal) => {
             write_warning(output, refusal.message())?;
@@ -408,8 +520,8 @@ fn handle_change(
     waits: &mut PendingDiagnosticWaits,
     frontiers: &mut BTreeMap<String, DiagnosticFrontier>,
     params: RawField<'_>,
-    on_did_open: &mut OnDidOpen<'_>,
-) -> io::Result<Option<CheckedVersion>> {
+    on_did_open: &mut dyn CheckSource,
+) -> io::Result<Option<DocumentEventOutcome>> {
     let uri = match decoded_uri(params) {
         Ok(uri) => uri,
         Err(message) => {
@@ -424,14 +536,31 @@ fn handle_change(
     let version = match decoded_version(params) {
         Ok(version) => version,
         Err(message) => {
-            invalidate_source_and_clear(output, session, waits, frontiers, &uri, message)?;
+            invalidate_source_and_clear(output, session, waits, frontiers, &uri, None, message)?;
             return Ok(None);
         }
     };
-    let text = match decoded_change_text(params) {
+    // A stale event cannot invalidate newer retained source, even when its
+    // payload is malformed or its ranges no longer fit the current snapshot.
+    if session
+        .version(&uri)
+        .is_some_and(|current| version <= current)
+    {
+        write_warning(output, SessionRefusal::NonMonotone.message())?;
+        return Ok(None);
+    }
+    let text = match decoded_change_text(params, session.text(&uri)) {
         Ok(text) => text,
         Err(message) => {
-            invalidate_source_and_clear(output, session, waits, frontiers, &uri, message)?;
+            invalidate_source_and_clear(
+                output,
+                session,
+                waits,
+                frontiers,
+                &uri,
+                Some(version),
+                message,
+            )?;
             return Ok(None);
         }
     };
@@ -439,24 +568,25 @@ fn handle_change(
     match session.change(&uri, version, text.clone()) {
         Ok(retention) => {
             write_retention_outcome(output, retention)?;
-            let completion = check_document(output, &uri, &text, on_did_open)?;
-            Ok(Some(CheckedVersion {
-                uri,
-                version,
-                completion,
-            }))
+            match check_document(output, &uri, version, &text, on_did_open, session, true)? {
+                Some(completion) => Ok(Some(DocumentEventOutcome::Checked(CheckedVersion {
+                    uri,
+                    version,
+                    completion,
+                }))),
+                None => Ok(Some(DocumentEventOutcome::Cancelled { uri })),
+            }
         }
         Err(SessionRefusal::AccountingInvariant) => {
-            write_protocol_message(output, clear_diagnostics_notification(&uri))?;
-            fail_current_frontier(
+            invalidate_source_and_clear(
                 output,
                 session,
                 waits,
                 frontiers,
                 &uri,
-                "retained-source accounting failed before diagnostic publication",
+                Some(version),
+                SessionRefusal::AccountingInvariant.message(),
             )?;
-            write_warning(output, SessionRefusal::AccountingInvariant.message())?;
             Ok(None)
         }
         Err(refusal) => {
@@ -472,7 +602,7 @@ fn handle_save(
     waits: &mut PendingDiagnosticWaits,
     frontiers: &mut BTreeMap<String, DiagnosticFrontier>,
     params: RawField<'_>,
-    on_did_open: &mut OnDidOpen<'_>,
+    on_did_open: &mut dyn CheckSource,
 ) -> io::Result<Option<CheckedVersion>> {
     let uri = match decoded_uri(params) {
         Ok(uri) => uri,
@@ -490,7 +620,9 @@ fn handle_save(
         DecodedField::Valid(text) => match session.save_with_text(&uri, text.clone()) {
             Ok(retention) => {
                 write_retention_outcome(output, retention)?;
-                let completion = check_document(output, &uri, &text, on_did_open)?;
+                let completion =
+                    check_document(output, &uri, version, &text, on_did_open, session, false)?
+                        .unwrap_or(DiagnosticCompletion::Failed);
                 Ok(Some(CheckedVersion {
                     uri,
                     version,
@@ -532,7 +664,9 @@ fn handle_save(
                 )?;
                 return Ok(None);
             };
-            let completion = check_document(output, &uri, &text, on_did_open)?;
+            let completion =
+                check_document(output, &uri, version, &text, on_did_open, session, false)?
+                    .unwrap_or(DiagnosticCompletion::Failed);
             Ok(Some(CheckedVersion {
                 uri,
                 version,
@@ -546,6 +680,7 @@ fn handle_save(
                 waits,
                 frontiers,
                 &uri,
+                None,
                 "FrankenLean refused malformed didSave text; retained source was invalidated",
             )?;
             Ok(None)
@@ -730,6 +865,7 @@ fn is_notification_method(method: &str) -> bool {
             | "textDocument/didChange"
             | "textDocument/didSave"
             | "textDocument/didClose"
+            | "workspace/didChangeWatchedFiles"
     )
 }
 
@@ -744,6 +880,9 @@ fn is_request_method(method: &str) -> bool {
             | "$/lean/rpc/call"
             | "textDocument/completion"
             | "textDocument/definition"
+            | "textDocument/documentSymbol"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/semanticTokens/range"
             | "textDocument/hover"
             | "textDocument/waitForDiagnostics"
     )
@@ -791,10 +930,19 @@ fn running_request(output: &mut dyn Write, state: ServerState, id: &RequestId) -
     }
 }
 
-pub fn serve(
+fn serve_inner(
     input: &mut dyn BufRead,
     output: &mut dyn Write,
-    on_did_open: &mut OnDidOpen<'_>,
+    on_did_open: &mut dyn CheckSource,
+) -> io::Result<ServerOutcome> {
+    let mut source = workspace::BufReadMessageSource(input);
+    serve_inner_with_source(&mut source, output, on_did_open)
+}
+
+fn serve_inner_with_source(
+    input: &mut dyn MessageSource,
+    output: &mut dyn Write,
+    on_did_open: &mut dyn CheckSource,
 ) -> io::Result<ServerOutcome> {
     let mut state = ServerState::Uninitialized;
     let mut documents_opened = 0u64;
@@ -803,9 +951,11 @@ pub fn serve(
     let mut session = DocumentSession::new();
     let mut waits = PendingDiagnosticWaits::new();
     let mut frontiers = BTreeMap::new();
+    let mut file_watcher = watch::Registration::default();
+    let mut rpc_sessions = rpc::Sessions::default();
 
     loop {
-        let Some(message) = transport::read_message(input)? else {
+        let Some(message) = input.read_message()? else {
             return Ok(ServerOutcome {
                 clean: state == ServerState::ShuttingDown,
                 documents_opened,
@@ -814,7 +964,11 @@ pub fn serve(
             });
         };
         let text = match String::from_utf8(message) {
-            Ok(text) => text,
+            // Sessions are also checked at use, including after native queries.
+            Ok(text) => {
+                rpc_sessions.sweep(std::time::Instant::now());
+                text
+            }
             Err(_) => {
                 write_protocol_message(
                     output,
@@ -848,6 +1002,9 @@ pub fn serve(
             write_protocol_message(output, response)?;
             continue;
         }
+        if file_watcher.consume(output, &text, &envelope)? {
+            continue;
+        }
         let method = match method(&envelope, id) {
             Ok(method) => method,
             Err(response) => {
@@ -873,9 +1030,37 @@ pub fn serve(
             continue;
         }
 
+        let before = if on_did_open.tracks_dependencies()
+            && state == ServerState::Running
+            && id.is_none()
+            && matches!(
+                method.as_str(),
+                "textDocument/didOpen"
+                    | "textDocument/didChange"
+                    | "textDocument/didSave"
+                    | "textDocument/didClose"
+            ) {
+            Some(workspace::BeforeChange::capture(&session))
+        } else {
+            None
+        };
+        let mut checked_event = None;
+        let mut cancelled_current = false;
         match (method.as_str(), id, state) {
             ("initialize", Some(request_id), ServerState::Uninitialized) => {
-                write_protocol_message(output, initialize_response(request_id))?;
+                if on_did_open.semantic_queries()
+                    && let Err(problem) = rpc_sessions.configure(envelope.params)
+                {
+                    write_protocol_message(output, error_response(request_id, -32602, problem))?;
+                    continue;
+                }
+                file_watcher.configure(envelope.params, on_did_open.tracks_dependencies());
+                let response = if on_did_open.semantic_queries() {
+                    semantic::initialize_response(request_id)
+                } else {
+                    initialize_response(request_id)
+                };
+                write_protocol_message(output, response)?;
                 state = ServerState::Initializing;
             }
             ("initialize", Some(request_id), _) => {
@@ -886,6 +1071,7 @@ pub fn serve(
             }
             ("initialized", None, ServerState::Initializing) => {
                 state = ServerState::Running;
+                file_watcher.start(output)?;
             }
             ("initialized", None, _) => {
                 write_warning(
@@ -901,6 +1087,8 @@ pub fn serve(
                 )?;
                 write_protocol_message(output, null_response(request_id))?;
                 state = ServerState::ShuttingDown;
+                file_watcher.stop();
+                rpc_sessions.clear();
             }
             ("shutdown", Some(request_id), _) => {
                 if !running_request(output, state, request_id)? {
@@ -916,20 +1104,28 @@ pub fn serve(
                 });
             }
             ("textDocument/didOpen", None, ServerState::Running) => {
-                if let Some(checked) =
-                    handle_open(output, &mut session, envelope.params, on_did_open)?
-                {
-                    documents_opened = documents_opened.saturating_add(1);
-                    record_frontier(&mut frontiers, &checked);
-                    settle_waits(
-                        output,
-                        waits.complete_ready(&checked.uri, checked.version),
-                        checked.completion,
-                    )?;
+                match handle_open(output, &mut session, envelope.params, on_did_open)? {
+                    Some(DocumentEventOutcome::Checked(checked)) => {
+                        documents_opened = documents_opened.saturating_add(1);
+                        rpc_sessions.close(&checked.uri);
+                        checked_event = Some(checked.uri.clone());
+                        record_frontier(&mut frontiers, &checked);
+                        settle_waits(
+                            output,
+                            waits.complete_ready(&checked.uri, checked.version),
+                            checked.completion,
+                        )?;
+                    }
+                    Some(DocumentEventOutcome::Cancelled { uri }) => {
+                        documents_opened = documents_opened.saturating_add(1);
+                        rpc_sessions.close(&uri);
+                        cancelled_current = true;
+                    }
+                    None => {}
                 }
             }
             ("textDocument/didChange", None, ServerState::Running) => {
-                if let Some(checked) = handle_change(
+                match handle_change(
                     output,
                     &mut session,
                     &mut waits,
@@ -937,13 +1133,21 @@ pub fn serve(
                     envelope.params,
                     on_did_open,
                 )? {
-                    documents_changed = documents_changed.saturating_add(1);
-                    record_frontier(&mut frontiers, &checked);
-                    settle_waits(
-                        output,
-                        waits.complete_ready(&checked.uri, checked.version),
-                        checked.completion,
-                    )?;
+                    Some(DocumentEventOutcome::Checked(checked)) => {
+                        documents_changed = documents_changed.saturating_add(1);
+                        checked_event = Some(checked.uri.clone());
+                        record_frontier(&mut frontiers, &checked);
+                        settle_waits(
+                            output,
+                            waits.complete_ready(&checked.uri, checked.version),
+                            checked.completion,
+                        )?;
+                    }
+                    Some(DocumentEventOutcome::Cancelled { .. }) => {
+                        documents_changed = documents_changed.saturating_add(1);
+                        cancelled_current = true;
+                    }
+                    None => {}
                 }
             }
             ("textDocument/didSave", None, ServerState::Running) => {
@@ -956,6 +1160,7 @@ pub fn serve(
                     on_did_open,
                 )? {
                     documents_saved = documents_saved.saturating_add(1);
+                    checked_event = Some(checked.uri.clone());
                     record_frontier(&mut frontiers, &checked);
                     settle_waits(
                         output,
@@ -968,11 +1173,29 @@ pub fn serve(
                 if let Some(uri) =
                     handle_close(output, &mut session, &mut frontiers, envelope.params)?
                 {
+                    rpc_sessions.close(&uri);
                     fail_waits(
                         output,
                         waits.drain_uri(&uri),
                         "document closed before the requested diagnostics version was published",
                     )?;
+                }
+            }
+            ("workspace/didChangeWatchedFiles", None, ServerState::Running) => {
+                if on_did_open.tracks_dependencies() {
+                    match json::watched_file_uris(envelope.params) {
+                        Ok(uris) if !uris.is_empty() => workspace::refresh(
+                            output,
+                            &session,
+                            &mut waits,
+                            &mut frontiers,
+                            on_did_open,
+                            &uris,
+                            None,
+                        )?,
+                        Ok(_) => {}
+                        Err(message) => write_warning(output, message)?,
+                    }
                 }
             }
             ("textDocument/waitForDiagnostics", Some(request_id), state) => {
@@ -992,10 +1215,9 @@ pub fn serve(
             }
             ("$/lean/rpc/keepAlive", None, ServerState::Running)
             | ("$/lean/rpc/release", None, ServerState::Running) => {
-                write_warning(
-                    output,
-                    "FrankenLean ignored an RPC-session notification because Lean RPC sessions are not implemented",
-                )?;
+                if let Err((_, problem)) = rpc_sessions.notify(&method, envelope.params) {
+                    write_warning(output, &problem)?;
+                }
             }
             (method, None, state) if is_notification_method(method) => {
                 let message = match state {
@@ -1012,10 +1234,20 @@ pub fn serve(
             ("$/lean/plainGoal", Some(request_id), state)
             | ("$/lean/plainTermGoal", Some(request_id), state)
             | ("textDocument/hover", Some(request_id), state)
-            | ("textDocument/completion", Some(request_id), state)
-            | ("textDocument/definition", Some(request_id), state) => {
+            | ("textDocument/definition", Some(request_id), state)
+            | ("textDocument/documentSymbol", Some(request_id), state)
+            | ("textDocument/semanticTokens/full", Some(request_id), state)
+            | ("textDocument/semanticTokens/range", Some(request_id), state)
+            | ("textDocument/completion", Some(request_id), state) => {
                 if running_request(output, state, request_id)? {
-                    write_protocol_message(output, null_response(request_id))?;
+                    semantic::handle(
+                        output,
+                        &session,
+                        on_did_open,
+                        request_id,
+                        &method,
+                        envelope.params,
+                    )?;
                 }
             }
             ("$/lean/rpc/connect", Some(request_id), state)
@@ -1023,10 +1255,12 @@ pub fn serve(
                 if running_request(output, state, request_id)? {
                     write_protocol_message(
                         output,
-                        error_response(
+                        rpc_sessions.request(
+                            &method,
+                            envelope.params,
                             request_id,
-                            REQUEST_FAILED_CODE,
-                            "Lean RPC sessions are not implemented by this FrankenLean server",
+                            &session,
+                            on_did_open,
                         ),
                     )?;
                 }
@@ -1041,6 +1275,21 @@ pub fn serve(
             }
             (_, None, _) => {}
         }
+        if !cancelled_current && let Some(before) = before {
+            let changed = before.changed(&session, checked_event.as_deref());
+            if !changed.is_empty() {
+                workspace::refresh(
+                    output,
+                    &session,
+                    &mut waits,
+                    &mut frontiers,
+                    on_did_open,
+                    &changed,
+                    checked_event.as_deref(),
+                )?;
+            }
+        }
+        output.flush()?;
     }
 }
 
@@ -1098,12 +1347,12 @@ mod tests {
     }
 
     #[test]
-    fn clean_lifecycle_advertises_full_sync_and_utf16() {
+    fn clean_lifecycle_advertises_incremental_sync_and_utf16() {
         let (outcome, output, seen) = run_session(&[]);
         assert!(outcome.clean);
         assert!(seen.is_empty());
         assert!(output.contains("\"positionEncoding\":\"utf-16\""));
-        assert!(output.contains("\"change\":1"));
+        assert!(output.contains("\"change\":2"));
     }
 
     #[test]
@@ -1167,7 +1416,7 @@ mod tests {
         ]);
         assert!(outcome.clean);
         assert!(output.contains("\"id\":\"rpc\",\"error\":{\"code\":-32803"));
-        assert!(output.contains("Lean RPC sessions are not implemented"));
+        assert!(output.contains("Lean RPC requires a native semantic query provider"));
     }
 
     #[test]
@@ -1343,5 +1592,79 @@ mod tests {
         let output = String::from_utf8(output).expect("UTF-8 protocol output");
         assert!(outcome.clean);
         assert!(output.contains("\"id\":5,\"error\":{\"code\":-32002"));
+    }
+
+    #[test]
+    fn rejected_versions_fail_waits_before_later_requests_and_cannot_replay_old_source() {
+        let (outcome, output, seen) = run_session(&[
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///x","version":1,"text":"original"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"pending","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///x","version":5}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///x","version":5},"contentChanges":[{"text":"partial"},{"text":null}]}}"#,
+            r#"{"jsonrpc":"2.0","id":"rejected","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///x","version":5}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///x","version":4},"contentChanges":[{"text":"stale"}]}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file:///x"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"barrier","method":"textDocument/hover","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file:///x"},"text":"recovered"}}"#,
+            r#"{"jsonrpc":"2.0","id":"restored","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///x","version":5}}"#,
+        ]);
+        assert!(outcome.clean);
+        assert_eq!(outcome.documents_changed, 0);
+        assert_eq!(outcome.documents_saved, 1);
+        assert_eq!(
+            seen,
+            [
+                ("file:///x".to_string(), "original".to_string()),
+                ("file:///x".to_string(), "recovered".to_string()),
+            ]
+        );
+        let barrier = output.find(r#""id":"barrier","result":null"#).unwrap();
+        for id in ["pending", "rejected"] {
+            let failure = format!(
+                "\"id\":{},\"error\":{{\"code\":-32803",
+                crate::json_string(id)
+            );
+            assert!(
+                output.find(&failure).is_some_and(|index| index < barrier),
+                "{output}"
+            );
+            assert_eq!(
+                output
+                    .matches(&format!("\"id\":{}", crate::json_string(id)))
+                    .count(),
+                1
+            );
+        }
+        assert!(output.contains(r#""id":"restored","result":{}"#));
+    }
+
+    #[test]
+    fn failed_edit_only_settles_waits_through_its_version_and_for_its_document() {
+        let (outcome, output, seen) = run_session(&[
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///x","version":1,"text":"x"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///y","version":1,"text":"y"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"future-x","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///x","version":6}}"#,
+            r#"{"jsonrpc":"2.0","id":"future-y","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///y","version":2}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///x","version":5},"contentChanges":null}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///y","version":2},"contentChanges":[{"text":"Y"}]}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///x","version":6},"contentChanges":[{"text":"X"}]}}"#,
+        ]);
+        assert!(outcome.clean);
+        assert_eq!(outcome.documents_changed, 2);
+        assert_eq!(
+            seen.iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["x", "y", "Y", "X"]
+        );
+        for id in ["future-x", "future-y"] {
+            assert!(
+                output.contains(&format!(
+                    "\"id\":{},\"result\":{{}}",
+                    crate::json_string(id)
+                )),
+                "{output}"
+            );
+            assert!(!output.contains(&format!("\"id\":{},\"error\"", crate::json_string(id))));
+        }
     }
 }

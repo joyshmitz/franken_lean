@@ -116,6 +116,210 @@ fn reject_class(verdict: &Outcome<Verdict>) -> Option<RejectClass> {
 }
 
 #[test]
+fn equality_query_delta_policy_preserves_wrappers_congruence_and_admission() {
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let mut env = admit(&Environment::new(), &axiom("A", sort1()));
+    env = admit(&env, &axiom("a", constant("A")));
+    env = admit(&env, &defn("Hidden", sort1(), constant("A")));
+    env = admit(&env, &defn("Wrapper", sort1(), constant("Hidden")));
+    env = admit(
+        &env,
+        &axiom(
+            "F",
+            Expr::forall_e(n("T"), sort1(), sort1(), BinderInfo::Default),
+        ),
+    );
+    let before = env.clone();
+    let opaque = std::collections::BTreeSet::from([n("Hidden")]);
+    let policy = fln_kernel::DefEqUnfolding {
+        opaque_definitions: &opaque,
+        unfold_theorems: false,
+    };
+    for left in [constant("Hidden"), constant("Wrapper")] {
+        for (left, right) in [(left.clone(), constant("A")), (constant("A"), left)] {
+            for _ in 0..2 {
+                let restricted = fln_kernel::check_def_eq_with_unfolding(
+                    &env,
+                    &[],
+                    &left,
+                    &right,
+                    Budget::DEFAULT,
+                    policy,
+                );
+                assert_eq!(reject_class(&restricted), Some(RejectClass::NotDefEq));
+                assert!(check_def_eq(&env, &[], &left, &right, Budget::DEFAULT).is_accepted());
+            }
+        }
+    }
+    for (left, right) in [
+        (constant("Wrapper"), constant("Hidden")),
+        (
+            Expr::app(constant("F"), constant("Wrapper")),
+            Expr::app(constant("F"), constant("Hidden")),
+        ),
+    ] {
+        let verdict = fln_kernel::check_def_eq_with_unfolding(
+            &env,
+            &[],
+            &left,
+            &right,
+            Budget::DEFAULT,
+            policy,
+        );
+        assert!(verdict.is_accepted(), "{verdict:?}");
+    }
+    assert!(
+        check(
+            &env,
+            &defn("ordinaryAdmission", constant("Hidden"), constant("a")),
+            Budget::DEFAULT,
+        )
+        .is_accepted()
+    );
+    assert_eq!(env, before);
+}
+
+#[test]
+fn equality_query_delta_policy_retains_the_supplied_resource_limit() {
+    let env = admit(&Environment::new(), &axiom("A", sort1()));
+    let env = admit(&env, &defn("Hidden", sort1(), Expr::const_(n("A"), vec![])));
+    let opaque = std::collections::BTreeSet::from([n("Hidden")]);
+    let tiny = Budget::DEFAULT.narrowed(0, Budget::DEFAULT.depth);
+    let verdict = fln_kernel::check_def_eq_with_unfolding(
+        &env,
+        &[],
+        &Expr::const_(n("Hidden"), vec![]),
+        &Expr::const_(n("A"), vec![]),
+        tiny,
+        fln_kernel::DefEqUnfolding {
+            opaque_definitions: &opaque,
+            unfold_theorems: false,
+        },
+    );
+    let usage = exhausted_usage(&verdict);
+    assert_eq!(usage.reason, ResourceReason::ExecutionSteps);
+    assert_eq!(usage.allowed, tiny.steps);
+    assert!(usage.observed > tiny.steps);
+    assert_eq!(
+        verdict.cache_admission(),
+        CacheAdmission::Refused {
+            authority: Authority::NonAuthoritative,
+        },
+    );
+}
+
+#[test]
+fn typing_query_checks_original_carriers_arguments_and_expected_types() {
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let mut env = admit(&Environment::new(), &axiom("A", sort1()));
+    env = admit(&env, &axiom("a", constant("A")));
+    env = admit(&env, &defn("Hidden", sort1(), constant("A")));
+    env = admit(&env, &defn("Wrapper", sort1(), constant("Hidden")));
+    env = admit(&env, &axiom("hiddenValue", constant("Hidden")));
+    env = admit(
+        &env,
+        &axiom(
+            "consumeHidden",
+            Expr::forall_e(
+                n("x"),
+                constant("Hidden"),
+                constant("A"),
+                BinderInfo::Default,
+            ),
+        ),
+    );
+    let before = env.clone();
+    let opaque = std::collections::BTreeSet::from([n("Hidden")]);
+    let policy = fln_kernel::DefEqUnfolding {
+        opaque_definitions: &opaque,
+        unfold_theorems: false,
+    };
+    for (value, expected) in [
+        (constant("a"), constant("Hidden")),
+        (constant("a"), constant("Wrapper")),
+        (constant("hiddenValue"), constant("A")),
+        (
+            Expr::app(constant("consumeHidden"), constant("a")),
+            constant("A"),
+        ),
+    ] {
+        assert!(
+            check(
+                &env,
+                &defn("ordinary", expected.clone(), value.clone()),
+                Budget::DEFAULT,
+            )
+            .is_accepted()
+        );
+        assert!(
+            fln_kernel::check_type_with_unfolding(
+                &env,
+                &[],
+                &value,
+                &expected,
+                Budget::DEFAULT,
+                policy,
+            )
+            .is_rejected()
+        );
+    }
+    for (value, expected) in [
+        (constant("hiddenValue"), constant("Hidden")),
+        (constant("hiddenValue"), constant("Wrapper")),
+        (
+            Expr::app(constant("consumeHidden"), constant("hiddenValue")),
+            constant("A"),
+        ),
+    ] {
+        let verdict = fln_kernel::check_type_with_unfolding(
+            &env,
+            &[],
+            &value,
+            &expected,
+            Budget::DEFAULT,
+            policy,
+        );
+        assert!(verdict.is_accepted(), "{verdict:?}");
+    }
+    let malformed_type = Expr::app(
+        Expr::lam(n("x"), constant("A"), constant("A"), BinderInfo::Default),
+        prop(),
+    );
+    assert!(
+        fln_kernel::check_type_with_unfolding(
+            &env,
+            &[],
+            &constant("a"),
+            &malformed_type,
+            Budget::DEFAULT,
+            policy,
+        )
+        .is_rejected(),
+        "beta reduction must not erase an ill-typed expected type"
+    );
+    let tiny = Budget::DEFAULT.narrowed(0, Budget::DEFAULT.depth);
+    let exhausted = fln_kernel::check_type_with_unfolding(
+        &env,
+        &[],
+        &constant("hiddenValue"),
+        &constant("Hidden"),
+        tiny,
+        policy,
+    );
+    let usage = exhausted_usage(&exhausted);
+    assert_eq!(usage.reason, ResourceReason::ExecutionSteps);
+    assert_eq!(usage.allowed, tiny.steps);
+    assert!(usage.observed > usage.allowed);
+    assert_eq!(
+        exhausted.cache_admission(),
+        CacheAdmission::Refused {
+            authority: Authority::NonAuthoritative,
+        }
+    );
+    assert_eq!(env, before);
+}
+
+#[test]
 fn kr104_kr972_a_sort_typed_axiom_is_admitted() {
     let env = Environment::new();
     let verdict = check(&env, &axiom("A", sort1()), Budget::DEFAULT);
@@ -241,6 +445,212 @@ fn kr102_free_variables_are_telescope_bound_or_rejected() {
         verdict.is_accepted(),
         "a fresh fvar introduced by a valid binder telescope must type; got {verdict:?}"
     );
+}
+
+#[test]
+fn declaration_headers_cannot_capture_checker_locals() {
+    // The input's free variable remains free even when its name is also used
+    // while opening the first binder. Only a bound-variable occurrence may
+    // refer to that binder in a declaration submitted for admission.
+    let free = Expr::fvar(FVarId(Name::num(n("_kernel"), 1)));
+    let open_type = Expr::forall_e(n("A"), sort1(), free, BinderInfo::Default);
+    let closed_type = Expr::forall_e(
+        n("A"),
+        sort1(),
+        Expr::bvar(0).expect("packs"),
+        BinderInfo::Default,
+    );
+    let base = |type_: Expr| ConstantVal {
+        name: n("header"),
+        level_params: vec![],
+        type_,
+    };
+    let mut declarations = vec![Declaration::Axiom(AxiomVal {
+        base: base(open_type.clone()),
+        is_unsafe: false,
+    })];
+    for safety in [
+        DefinitionSafety::Safe,
+        DefinitionSafety::Partial,
+        DefinitionSafety::Unsafe,
+    ] {
+        let definition = DefinitionVal {
+            base: base(open_type.clone()),
+            value: prop(),
+            hints: ReducibilityHints::Regular(1),
+            safety,
+            all: vec![n("header")],
+        };
+        declarations.push(Declaration::Defn(definition.clone()));
+        if safety != DefinitionSafety::Safe {
+            declarations.push(Declaration::Mutual(vec![definition]));
+        }
+    }
+    let env = Environment::new();
+    for declaration in declarations {
+        let verdict = check(&env, &declaration, Budget::DEFAULT);
+        assert_eq!(
+            reject_class(&verdict),
+            Some(RejectClass::UnknownFVar),
+            "{declaration:?}: {verdict:?}"
+        );
+    }
+    assert!(check(&env, &axiom("closed", closed_type), Budget::DEFAULT).is_accepted());
+}
+
+#[test]
+fn declaration_bodies_cannot_capture_checker_locals() {
+    let env = Environment::new();
+    let type_ = Expr::forall_e(n("A"), sort1(), sort1(), BinderInfo::Default);
+    for safety in [
+        DefinitionSafety::Safe,
+        DefinitionSafety::Partial,
+        DefinitionSafety::Unsafe,
+    ] {
+        // Safe/partial single declarations share a checker with their header;
+        // unsafe and mutual bodies have a fresh checker over the scratch env.
+        for mutual in [false, true] {
+            if mutual && safety == DefinitionSafety::Safe {
+                continue;
+            }
+            let ordinal = if mutual || safety == DefinitionSafety::Unsafe {
+                1
+            } else {
+                2
+            };
+            let definition = |value| DefinitionVal {
+                base: ConstantVal {
+                    name: n("body"),
+                    level_params: vec![],
+                    type_: type_.clone(),
+                },
+                value: Expr::lam(n("A"), sort1(), value, BinderInfo::Default),
+                hints: ReducibilityHints::Regular(1),
+                safety,
+                all: vec![n("body")],
+            };
+            let wrap = |definition| {
+                if mutual {
+                    Declaration::Mutual(vec![definition])
+                } else {
+                    Declaration::Defn(definition)
+                }
+            };
+            let open = definition(Expr::fvar(FVarId(Name::num(n("_kernel"), ordinal))));
+            let verdict = check(&env, &wrap(open), Budget::DEFAULT);
+            assert_eq!(
+                reject_class(&verdict),
+                Some(RejectClass::UnknownFVar),
+                "{safety:?}, mutual={mutual}: {verdict:?}"
+            );
+            let closed = definition(Expr::bvar(0).expect("packs"));
+            assert!(
+                check(&env, &wrap(closed), Budget::DEFAULT).is_accepted(),
+                "{safety:?}, mutual={mutual}"
+            );
+        }
+    }
+}
+
+#[test]
+fn theorem_opaque_and_let_values_require_closed_input() {
+    let env = admit(&Environment::new(), &axiom("P", prop()));
+    let p = Expr::const_(n("P"), vec![]);
+    let type_ = Expr::forall_e(n("h"), p.clone(), p.clone(), BinderInfo::Default);
+    for closed in [false, true] {
+        let value = Expr::mdata(
+            KVMap::new(),
+            Expr::lam(
+                n("h"),
+                p.clone(),
+                if closed {
+                    Expr::bvar(0).expect("packs")
+                } else {
+                    Expr::fvar(FVarId(Name::num(n("_kernel"), 2)))
+                },
+                BinderInfo::Default,
+            ),
+        );
+        let base = ConstantVal {
+            name: n("proof"),
+            level_params: vec![],
+            type_: type_.clone(),
+        };
+        for declaration in [
+            Declaration::Thm(TheoremVal {
+                base: base.clone(),
+                value: value.clone(),
+                all: vec![n("proof")],
+            }),
+            Declaration::Opaque(OpaqueVal {
+                base,
+                value,
+                is_unsafe: false,
+                all: vec![n("proof")],
+            }),
+        ] {
+            let verdict = check(&env, &declaration, Budget::DEFAULT);
+            if closed {
+                assert!(verdict.is_accepted(), "{declaration:?}: {verdict:?}");
+            } else {
+                assert_eq!(
+                    reject_class(&verdict),
+                    Some(RejectClass::UnknownFVar),
+                    "{declaration:?}: {verdict:?}"
+                );
+            }
+        }
+        let value = Expr::let_e(
+            n("A"),
+            sort1(),
+            prop(),
+            if closed {
+                Expr::bvar(0).expect("packs")
+            } else {
+                Expr::fvar(FVarId(Name::num(n("_kernel"), 1)))
+            },
+            false,
+        );
+        let verdict = check(&env, &defn("letValue", sort1(), value), Budget::DEFAULT);
+        if closed {
+            assert!(verdict.is_accepted(), "{verdict:?}");
+        } else {
+            assert_eq!(
+                reject_class(&verdict),
+                Some(RejectClass::UnknownFVar),
+                "{verdict:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unsafe_axiom_headers_use_the_declared_safety() {
+    let unsafe_axiom = |name: &str, type_: Expr, is_unsafe| {
+        Declaration::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: vec![],
+                type_,
+            },
+            is_unsafe,
+        })
+    };
+    let env = admit(
+        &Environment::new(),
+        &unsafe_axiom("UnsafeType", sort1(), true),
+    );
+    let type_ = Expr::const_(n("UnsafeType"), vec![]);
+    let safe = check(
+        &env,
+        &unsafe_axiom("safe", type_.clone(), false),
+        Budget::DEFAULT,
+    );
+    assert_eq!(reject_class(&safe), Some(RejectClass::SafetyViolation));
+    let allowed = unsafe_axiom("unsafe", type_, true);
+    assert!(check(&env, &allowed, Budget::DEFAULT).is_accepted());
+    let observed = fln_kernel::observe_unfolds(&env, &allowed, Budget::DEFAULT, false);
+    assert!(observed.outcome.is_accepted());
 }
 
 #[test]
@@ -459,6 +869,144 @@ fn kr312_function_eta() {
         BinderInfo::Default,
     );
     assert!(check_def_eq(&env, &[], &expanded, &f, Budget::DEFAULT).is_accepted());
+}
+
+/// A regular head whose unused first argument is costly to compare. The pin's
+/// `is_def_eq_args` (type_checker.cpp:786) visits the last argument first, so a
+/// mismatch there reaches delta without opening this chain of safe aliases.
+fn regular_argument_order_environment() -> (Environment, Expr) {
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let a_type = constant("A");
+    let mut env = admit(&Environment::new(), &axiom("A", sort1()));
+    env = admit(&env, &axiom("a", a_type.clone()));
+    env = admit(&env, &axiom("b", a_type.clone()));
+    let mut delayed = constant("a");
+    for index in 0..256 {
+        let name = format!("delayed{index}");
+        env = admit(&env, &defn(&name, a_type.clone(), delayed));
+        delayed = constant(&name);
+    }
+    let binary_type = Expr::forall_e(
+        n("unused"),
+        a_type.clone(),
+        Expr::forall_e(
+            n("tag"),
+            a_type.clone(),
+            a_type.clone(),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    for (name, body) in [
+        ("ignore", constant("a")),
+        ("keepTag", Expr::bvar(0).expect("packs")),
+    ] {
+        env = admit(
+            &env,
+            &defn(
+                name,
+                binary_type.clone(),
+                Expr::lam(
+                    n("unused"),
+                    a_type.clone(),
+                    Expr::lam(n("tag"), a_type.clone(), body, BinderInfo::Default),
+                    BinderInfo::Default,
+                ),
+            ),
+        );
+    }
+    env = admit(
+        &env,
+        &axiom(
+            "P",
+            Expr::forall_e(n("x"), a_type, sort1(), BinderInfo::Default),
+        ),
+    );
+    (env, delayed)
+}
+
+#[test]
+fn kr309_regular_arguments_compare_last_first_before_unfolding() {
+    let (mut env, delayed) = regular_argument_order_environment();
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let ignore = |first, tag| Expr::app(Expr::app(constant("ignore"), first), tag);
+    let budget = Budget::DEFAULT.narrowed(512, 32);
+    let costly = check_def_eq(&env, &[], &delayed, &constant("b"), budget);
+    assert_eq!(
+        exhausted_usage(&costly).reason,
+        ResourceReason::ExecutionSteps,
+        "the unused argument really exceeds this query's unchanged step budget"
+    );
+    let left = ignore(delayed, constant("a"));
+    let right = ignore(constant("b"), constant("b"));
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        let outcome = check_def_eq(&env, &[], left, right, budget);
+        assert!(
+            outcome.is_accepted(),
+            "KR-309: a trailing mismatch must reach equal bodies before forcing the unused argument: {outcome:?}"
+        );
+    }
+
+    // Exercise actual declaration admission, not only the public query API.
+    // Both sides occur as arguments of an opaque type family, so checking the
+    // body's inferred type meets the same regular-head comparison.
+    env = admit(&env, &axiom("witness", Expr::app(constant("P"), left)));
+    let declaration = defn(
+        "convertedWitness",
+        Expr::app(constant("P"), right),
+        constant("witness"),
+    );
+    let outcome = check(&env, &declaration, budget);
+    assert!(
+        outcome.is_accepted(),
+        "KR-309 must complete the declaration's body conversion at the same budget: {outcome:?}"
+    );
+}
+
+#[test]
+fn kr309_failed_regular_congruence_still_checks_bodies_and_resources() {
+    let (mut env, delayed) = regular_argument_order_environment();
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let apply = |name, first, tag| Expr::app(Expr::app(constant(name), first), tag);
+    let budget = Budget::DEFAULT.narrowed(512, 32);
+    let left = apply("keepTag", delayed.clone(), constant("a"));
+    let right = apply("keepTag", constant("b"), constant("b"));
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        let outcome = check_def_eq(&env, &[], left, right, budget);
+        assert_eq!(
+            reject_class(&outcome),
+            Some(RejectClass::NotDefEq),
+            "failed congruence must unfold and compare the unequal bodies: {outcome:?}"
+        );
+    }
+    env = admit(&env, &axiom("tagWitness", Expr::app(constant("P"), left)));
+    let outcome = check(
+        &env,
+        &defn(
+            "falseWitness",
+            Expr::app(constant("P"), right),
+            constant("tagWitness"),
+        ),
+        budget,
+    );
+    assert_eq!(
+        reject_class(&outcome),
+        Some(RejectClass::DefinitionTypeMismatch),
+        "a false declaration must remain rejected after the shortcut declines: {outcome:?}"
+    );
+
+    // When the costly comparison is last, it really is visited. Its exhaustion
+    // cannot be mistaken for a failed shortcut and followed by equal bodies.
+    let left = apply("ignore", constant("a"), delayed);
+    let right = apply("ignore", constant("b"), constant("b"));
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        let outcome = check_def_eq(&env, &[], left, right, budget);
+        assert_eq!(
+            exhausted_usage(&outcome).reason,
+            ResourceReason::ExecutionSteps,
+            "KR-309 must retain typed exhaustion in the argument it actually visits"
+        );
+    }
 }
 
 #[test]
@@ -1059,6 +1607,133 @@ fn kr204_projection_of_a_constructor_reduces_to_the_field() {
         Some(RejectClass::NotDefEq),
         "proj S 0 must not equal the second field d1"
     );
+}
+
+/// KR-204 with an outer projection still pending. An inner projection's field
+/// is the next projection's structure, and the pin's non-cheap `reduce_proj`
+/// (vendor/lean4-src/src/kernel/type_checker.cpp:396) takes the full `whnf` of
+/// every structure, delta included. Here each exposed field is a DEFINITION
+/// whose value is a constructor, so the nest reaches `E.b` only by unfolding
+/// between projections. K1 used to unfold only the innermost scrutinee and
+/// applied the outer projection to the unreduced definition, which stuck. As a
+/// recursor major nothing retries that result, so the iota rule never fired.
+/// This is the shape behind the Mathlib rejections of
+/// `List.sublists'_singleton` (`Array.toList` of a `List.foldr._f` field under
+/// a `List.length` recursion) and `Equiv.Perm.signAux_swap_zero_one'`, both
+/// accepted by the pinned kernel.
+#[test]
+fn kr204_a_field_under_a_pending_projection_is_delta_reduced_before_projection() {
+    let env = add_enum_e_axioms(&add_enum_e(&Environment::new()));
+    let e = Expr::const_(n("E"), vec![]);
+    let e_a = Expr::const_(nn("E", "a"), vec![]);
+    let e_b = Expr::const_(nn("E", "b"), vec![]);
+    // Outer := ⟨E⟩, Middle := ⟨Outer⟩, Inner := ⟨Middle⟩.
+    let env = add_structure(&env, "Outer", "Outer.mk", sort1(), std::slice::from_ref(&e));
+    let outer = Expr::const_(n("Outer"), vec![]);
+    let env = add_structure(
+        &env,
+        "Middle",
+        "Middle.mk",
+        sort1(),
+        std::slice::from_ref(&outer),
+    );
+    let middle = Expr::const_(n("Middle"), vec![]);
+    let env = add_structure(
+        &env,
+        "Inner",
+        "Inner.mk",
+        sort1(),
+        std::slice::from_ref(&middle),
+    );
+    let ctor_app = |ctor: &str, field: Expr| Expr::app(Expr::const_(n(ctor), vec![]), field);
+    // wrapOuter : Outer := Outer.mk E.b; wrapMiddle : Middle := Middle.mk wrapOuter.
+    let env = admit(
+        &env,
+        &defn("wrapOuter", outer, ctor_app("Outer.mk", e_b.clone())),
+    );
+    let wrap_outer = Expr::const_(n("wrapOuter"), vec![]);
+    let env = admit(
+        &env,
+        &defn(
+            "wrapMiddle",
+            middle,
+            ctor_app("Middle.mk", wrap_outer.clone()),
+        ),
+    );
+    let wrap_middle = Expr::const_(n("wrapMiddle"), vec![]);
+
+    // One pending layer: `(Middle.mk wrapOuter).0.0` exposes `wrapOuter`
+    // under `.0`. Two: `(Inner.mk wrapMiddle).0.0.0` exposes `wrapMiddle`,
+    // then `wrapOuter`, each under a further pending projection.
+    let one_pending = Expr::proj(
+        n("Outer"),
+        0,
+        Expr::proj(n("Middle"), 0, ctor_app("Middle.mk", wrap_outer)),
+    );
+    let two_pending = Expr::proj(
+        n("Outer"),
+        0,
+        Expr::proj(
+            n("Middle"),
+            0,
+            Expr::proj(n("Inner"), 0, ctor_app("Inner.mk", wrap_middle)),
+        ),
+    );
+
+    // `select x := E.rec (fun _ => E) E.a E.b x`, which is `E.b` exactly when
+    // its major reduces to `E.b`.
+    let select = |major: Expr| {
+        let mut app = Expr::const_(nn("E", "rec"), vec![Level::one()]);
+        for arg in [
+            Expr::lam(n("_"), e.clone(), e.clone(), BinderInfo::Default),
+            e_a.clone(),
+            e_b.clone(),
+            major,
+        ] {
+            app = Expr::app(app, arg);
+        }
+        app
+    };
+    let m_of = |arg: Expr| Expr::app(Expr::const_(n("M"), vec![]), arg);
+    let ca = Expr::const_(n("ca"), vec![]);
+    let cb = Expr::const_(n("cb"), vec![]);
+
+    for (label, major) in [("one pending", one_pending), ("two pending", two_pending)] {
+        assert!(
+            check_def_eq(&env, &[], &select(major.clone()), &e_b, Budget::DEFAULT).is_accepted(),
+            "{label}: the recursor major reduces to E.b, so iota fires"
+        );
+        assert_eq!(
+            reject_class(&check_def_eq(
+                &env,
+                &[],
+                &select(major.clone()),
+                &e_a,
+                Budget::DEFAULT
+            )),
+            Some(RejectClass::NotDefEq),
+            "{label}: the reduced major is E.b, never E.a"
+        );
+        // Declaration level, the Mathlib failure class: `cb : M E.b` checks
+        // against the declared `M (select major)` only through that iota.
+        let verdict = check(
+            &env,
+            &defn("viaPending", m_of(select(major.clone())), cb.clone()),
+            Budget::DEFAULT,
+        );
+        assert!(verdict.is_accepted(), "{label}: {verdict:?}");
+        // The false equation at the other minor stays rejected.
+        let wrong = check(
+            &env,
+            &defn("viaPendingWrong", m_of(select(major)), ca.clone()),
+            Budget::DEFAULT,
+        );
+        assert_eq!(
+            reject_class(&wrong),
+            Some(RejectClass::DefinitionTypeMismatch),
+            "{label}: `ca : M E.a` must not check against `M E.b` — {wrong:?}"
+        );
+    }
 }
 
 #[test]
@@ -5257,26 +5932,21 @@ fn kr700_restricted_elimination_and_kr317_k_flags_are_regenerated() {
     );
 }
 
-#[test]
-fn kr317_a_k_target_block_admits_with_k_true() {
-    // `MyTrue : Prop` with one nullary constructor is a K-target that still
-    // eliminates LARGE (empty to_check ⇒ KR-701 passes): the generated
-    // recursor carries k=true and the elim level parameter. An
-    // always-false K-targeting mutant rejects this acceptance.
+fn mytrue_block(ctor: &str) -> Declaration {
     let mytrue = || Expr::const_(n("MyTrue"), vec![]);
     let ind = InductiveVal {
         base: cval(n("MyTrue"), vec![], prop()),
         num_params: 0,
         num_indices: 0,
         all: vec![n("MyTrue")],
-        ctors: vec![nn("MyTrue", "intro")],
+        ctors: vec![nn("MyTrue", ctor)],
         num_nested: 0,
         is_rec: false,
         is_unsafe: false,
         is_reflexive: false,
     };
     let intro = ConstructorVal {
-        base: cval(nn("MyTrue", "intro"), vec![], mytrue()),
+        base: cval(nn("MyTrue", ctor), vec![], mytrue()),
         induct: n("MyTrue"),
         cidx: 0,
         num_params: 0,
@@ -5290,8 +5960,8 @@ fn kr317_a_k_target_block_admits_with_k_true() {
         n("motive"),
         motive_ty.clone(),
         Expr::forall_e(
-            n("intro"),
-            Expr::app(bv(0), Expr::const_(nn("MyTrue", "intro"), vec![])),
+            n(ctor),
+            Expr::app(bv(0), Expr::const_(nn("MyTrue", ctor), vec![])),
             Expr::forall_e(
                 n("t"),
                 mytrue(),
@@ -5306,8 +5976,8 @@ fn kr317_a_k_target_block_admits_with_k_true() {
         n("motive"),
         motive_ty,
         Expr::lam(
-            n("intro"),
-            Expr::app(bv(0), Expr::const_(nn("MyTrue", "intro"), vec![])),
+            n(ctor),
+            Expr::app(bv(0), Expr::const_(nn("MyTrue", ctor), vec![])),
             bv(0),
             BinderInfo::Default,
         ),
@@ -5321,22 +5991,40 @@ fn kr317_a_k_target_block_admits_with_k_true() {
         num_motives: 1,
         num_minors: 1,
         rules: vec![RecursorRule {
-            ctor: nn("MyTrue", "intro"),
+            ctor: nn("MyTrue", ctor),
             nfields: 0,
             rhs,
         }],
         k: true,
         is_unsafe: false,
     };
-    let verdict = check(
-        &Environment::new(),
-        &block_decl(vec![ind], vec![intro], vec![rec]),
-        Budget::DEFAULT,
-    );
+    block_decl(vec![ind], vec![intro], vec![rec])
+}
+
+#[test]
+fn kr317_a_k_target_block_admits_with_k_true() {
+    // `MyTrue : Prop` with one nullary constructor is a K-target that still
+    // eliminates LARGE (empty to_check ⇒ KR-701 passes): the generated
+    // recursor carries k=true and the elim level parameter. An
+    // always-false K-targeting mutant rejects this acceptance.
+    let verdict = check(&Environment::new(), &mytrue_block("intro"), Budget::DEFAULT);
     assert!(
         verdict.is_accepted(),
         "MyTrue is a K-target with large elimination; got {verdict:?}"
     );
+}
+
+#[test]
+fn recursor_name_collision_with_a_constructor_is_rejected() {
+    // Both the constructor and its faithfully regenerated recursor have the
+    // name MyTrue.rec. Even a byte-exact decoded recursor cannot occupy it.
+    let verdict = check(&Environment::new(), &mytrue_block("rec"), Budget::DEFAULT);
+    assert_eq!(
+        reject_class(&verdict),
+        Some(RejectClass::AlreadyDeclared),
+        "{verdict:?}"
+    );
+    assert!(reject_message(&verdict).contains("MyTrue.rec"));
 }
 
 #[test]
@@ -6210,10 +6898,12 @@ fn kr977_mutual_definition_shape_is_nonempty_uniform_and_nonsafe() {
 
 #[test]
 fn kr973_kr975_kr976_nonsafe_definitions_check_and_safe_references_are_gated() {
-    // Pin add_definition/add_mutual semantics: a PARTIAL definition may
-    // reference itself (header → add → body in the scratch env); a SAFE
-    // definition may reference neither partial nor unsafe declarations
-    // (KR-976/KR-975), while an UNSAFE definition may reference unsafe ones.
+    // Pin add_definition/add_mutual semantics, measured against the pinned
+    // kernel (fln-tio5): a PARTIAL definition may reference itself or another
+    // partial one only as a mutual block (`add_mutual`); as a `defnDecl` it is
+    // checked by a default safe checker with no pre-add. A SAFE definition may
+    // reference neither partial nor unsafe declarations (KR-976/KR-975), while
+    // an UNSAFE definition may reference unsafe ones and recurse.
     let env = admit(&Environment::new(), &axiom("A", sort1()));
     let a = || Expr::const_(n("A"), vec![]);
     let mk_defn = |name: &str, safety: DefinitionSafety, value: Expr| {
@@ -6241,10 +6931,19 @@ fn kr973_kr975_kr976_nonsafe_definitions_check_and_safe_references_are_gated() {
         BinderInfo::Default,
     );
     let partial_decl = mk_defn("selfRec", DefinitionSafety::Partial, self_body.clone());
-    let verdict = check(&env, &partial_decl, Budget::DEFAULT);
+    assert_eq!(
+        reject_class(&check(&env, &partial_decl, Budget::DEFAULT)),
+        Some(RejectClass::UnknownConstant),
+        "a self-recursive partial defnDecl is refused, as the pin refuses it"
+    );
+    let as_mutual = |declaration: &Declaration| match declaration {
+        Declaration::Defn(value) => Declaration::Mutual(vec![value.clone()]),
+        other => other.clone(),
+    };
+    let verdict = check(&env, &as_mutual(&partial_decl), Budget::DEFAULT);
     assert!(
         verdict.is_accepted(),
-        "self-recursive partial definitions admit via the scratch env; got {verdict:?}"
+        "a self-recursive partial definition admits as a one-member mutual block; got {verdict:?}"
     );
     // The SAME body as a SAFE definition rejects: no pre-add, unknown constant
     // (rename to keep the one-name law out of the picture).
@@ -6297,6 +6996,23 @@ fn kr973_kr975_kr976_nonsafe_definitions_check_and_safe_references_are_gated() {
         reject_class(&check(&env, &safe_uses_partial, Budget::DEFAULT)),
         Some(RejectClass::SafetyViolation),
         "a safe definition must not reference a partial one (KR-976)"
+    );
+    // The pin gives a partial `defnDecl` the same safe checker, so it may not
+    // reference a partial definition either; as a mutual block it may.
+    let partial_uses_partial = mk_defn(
+        "partialUsesPartial",
+        DefinitionSafety::Partial,
+        Expr::const_(n("selfRec"), vec![]),
+    );
+    assert_eq!(
+        reject_class(&check(&env, &partial_uses_partial, Budget::DEFAULT)),
+        Some(RejectClass::SafetyViolation),
+        "a partial defnDecl must not reference a partial definition"
+    );
+    let verdict = check(&env, &as_mutual(&partial_uses_partial), Budget::DEFAULT);
+    assert!(
+        verdict.is_accepted(),
+        "a partial mutual block may reference a partial definition; got {verdict:?}"
     );
     let unsafe_id = mk_defn(
         "unsafeId",
@@ -6768,6 +7484,25 @@ fn kr608_nested_block_admits_with_byte_exact_translated_regeneration() {
         verdict.is_accepted(),
         "nested MyTree block must admit under the FULL ruleset; got {verdict:?}"
     );
+}
+
+#[test]
+fn recursor_name_collision_after_nested_restoration_is_rejected() {
+    let occupied = nn("MyTree", "rec_1");
+    let env = mylist_env()
+        .add_decl(ConstantInfo::Axiom(AxiomVal {
+            base: cval(occupied, vec![], sort1()),
+            is_unsafe: false,
+        }))
+        .expect("publish existing axiom");
+    let (types, ctors, recursors) = mytree_block();
+    let verdict = check(&env, &block_decl(types, ctors, recursors), Budget::DEFAULT);
+    assert_eq!(
+        reject_class(&verdict),
+        Some(RejectClass::AlreadyDeclared),
+        "{verdict:?}"
+    );
+    assert!(reject_message(&verdict).contains("MyTree.rec_1"));
 }
 
 #[test]
@@ -8331,4 +9066,695 @@ fn kr608_duplicate_reachability_mints_one_auxiliary() {
         "deduplication must not lose the cascaded auxiliary: {}",
         reject_message(&verdict)
     );
+}
+
+/// A recursor chain defers the recursor it meets in its own whnf, and only
+/// that one. `outer := E.rec M E.a E.b wrapQ` starts a chain on `wrapQ`, whose
+/// whnf unfolds to `Q.rec … f h` for a K-like `Q : (E → E) → Prop` with
+/// `Q.mk : Q (fun y => y)`. K conversion then compares `Q f` with
+/// `Q (fun y => y)`, opening a binder `y₀` to compare the bodies
+/// `E.rec M E.a E.b y₀` and `y₀`. The recursor under that binder is not the
+/// chain's: deferring it handed a frame and major naming `y₀` to the chain after
+/// the binder was closed, where nothing it computed could be cached and the
+/// retry met the same deferral again. The same shape in
+/// `ByteArray.utf8DecodeChar?_utf8EncodeChar_append` exhausted a
+/// 1,000,000,000-step budget; scoped to the chain's own depth, K1 checks it in
+/// 1,121,479 steps. Here the comparison must end in `NotDefEq`, since `f` is not
+/// the identity, well inside a small budget.
+#[test]
+fn kr316_a_recursor_under_a_binder_is_not_deferred_to_an_enclosing_chain() {
+    let env = add_enum_e(&Environment::new());
+    let e = || Expr::const_(n("E"), vec![]);
+    let e_to_e = || Expr::forall_e(n("y"), e(), e(), BinderInfo::Default);
+    let identity = || {
+        Expr::lam(
+            n("y"),
+            e(),
+            Expr::bvar(0).expect("packs"),
+            BinderInfo::Default,
+        )
+    };
+    let e_rec = |major: Expr| {
+        let mut app = Expr::const_(nn("E", "rec"), vec![Level::one()]);
+        for arg in [
+            Expr::lam(n("_"), e(), e(), BinderInfo::Default),
+            Expr::const_(nn("E", "a"), vec![]),
+            Expr::const_(nn("E", "b"), vec![]),
+            major,
+        ] {
+            app = Expr::app(app, arg);
+        }
+        app
+    };
+    let q = || Expr::const_(n("Q"), vec![]);
+    let env = add_info(
+        &env,
+        ConstantInfo::Induct(InductiveVal {
+            base: ConstantVal {
+                name: n("Q"),
+                level_params: vec![],
+                type_: Expr::forall_e(n("f"), e_to_e(), prop(), BinderInfo::Default),
+            },
+            num_params: 0,
+            num_indices: 1,
+            all: vec![n("Q")],
+            ctors: vec![nn("Q", "mk")],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }),
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Ctor(ConstructorVal {
+            base: ConstantVal {
+                name: nn("Q", "mk"),
+                level_params: vec![],
+                type_: Expr::app(q(), identity()),
+            },
+            induct: n("Q"),
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+    );
+    // ∀ (motive : ∀ f, Q f → Sort u) (c : motive id Q.mk) (f) (h : Q f), motive f h
+    let u = n("u");
+    let motive_ty = Expr::forall_e(
+        n("f"),
+        e_to_e(),
+        Expr::forall_e(
+            n("h"),
+            Expr::app(q(), Expr::bvar(0).expect("packs")),
+            Expr::sort(Level::param(u.clone())),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let rec_ty = Expr::forall_e(
+        n("motive"),
+        motive_ty.clone(),
+        Expr::forall_e(
+            n("c"),
+            Expr::app(
+                Expr::app(Expr::bvar(0).expect("packs"), identity()),
+                Expr::const_(nn("Q", "mk"), vec![]),
+            ),
+            Expr::forall_e(
+                n("f"),
+                e_to_e(),
+                Expr::forall_e(
+                    n("h"),
+                    Expr::app(q(), Expr::bvar(0).expect("packs")),
+                    Expr::app(
+                        Expr::app(Expr::bvar(3).expect("packs"), Expr::bvar(1).expect("packs")),
+                        Expr::bvar(0).expect("packs"),
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let rhs = Expr::lam(
+        n("motive"),
+        motive_ty,
+        Expr::lam(
+            n("c"),
+            Expr::app(
+                Expr::app(Expr::bvar(0).expect("packs"), identity()),
+                Expr::const_(nn("Q", "mk"), vec![]),
+            ),
+            Expr::bvar(0).expect("packs"),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Rec(RecursorVal {
+            base: ConstantVal {
+                name: nn("Q", "rec"),
+                level_params: vec![u],
+                type_: rec_ty,
+            },
+            all: vec![n("Q")],
+            num_params: 0,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: nn("Q", "mk"),
+                nfields: 0,
+                rhs,
+            }],
+            k: true,
+            is_unsafe: false,
+        }),
+    );
+    let f = Expr::lam(
+        n("y"),
+        e(),
+        e_rec(Expr::bvar(0).expect("packs")),
+        BinderInfo::Default,
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n("h"),
+                level_params: vec![],
+                type_: Expr::app(q(), f.clone()),
+            },
+            is_unsafe: false,
+        }),
+    );
+    let mut q_rec = Expr::const_(nn("Q", "rec"), vec![Level::one()]);
+    for arg in [
+        Expr::lam(
+            n("f"),
+            e_to_e(),
+            Expr::lam(
+                n("h"),
+                Expr::app(q(), Expr::bvar(0).expect("packs")),
+                e(),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        Expr::const_(nn("E", "a"), vec![]),
+        f,
+        Expr::const_(n("h"), vec![]),
+    ] {
+        q_rec = Expr::app(q_rec, arg);
+    }
+    let env = add_info(
+        &env,
+        ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n("wrapQ"),
+                level_params: vec![],
+                type_: e(),
+            },
+            value: q_rec,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![n("wrapQ")],
+        }),
+    );
+    let outer = e_rec(Expr::const_(n("wrapQ"), vec![]));
+    let verdict = check_def_eq(
+        &env,
+        &[],
+        &outer,
+        &Expr::const_(nn("E", "a"), vec![]),
+        Budget::DEFAULT.narrowed(100_000, 64),
+    );
+    assert_eq!(
+        reject_class(&verdict),
+        Some(RejectClass::NotDefEq),
+        "a recursor under the K check's binder must be reduced in its own scope: {verdict:?}"
+    );
+}
+
+/// A comparison that a recursor chain's whnf starts is its own judgment, and
+/// the chain's deferral stops at it even at the chain's own depth.
+/// `outer := E.rec M E.a E.b wrapQ` starts a chain on `wrapQ`, whose whnf
+/// unfolds to `Q.rec M' E.b g h` for a K-like `Q : E → Prop` with
+/// `Q.mk : Q (S.mk E.a).1`, and `h : Q g` for `g := (E.rec M'' (S.mk E.a)
+/// (S.mk E.b) z).1`, stuck. K conversion compares `Q g` with `Q (S.mk E.a).1`,
+/// so two projections at one index, which defeq reduces with its cheap whnf;
+/// that whnf consults no cache, and it meets the recursor in `g`'s scrutinee.
+/// With the deferral reaching into the comparison, the chain normalized that
+/// major, found the recursor stuck, cached it, replayed its whnf, and met the
+/// same deferral again: the retry never ended. `Raw₀.Const.get_eq_getValue`
+/// and `Vector.swap_swap` exhausted their budgets this way. Here `z` is
+/// opaque, so K conversion fails, both recursors stay stuck, and the
+/// comparison must end in `NotDefEq` well inside a small budget.
+#[test]
+fn kr316_a_recursor_met_by_a_comparison_is_not_deferred_to_an_enclosing_chain() {
+    let env = add_enum_e(&Environment::new());
+    let e = || Expr::const_(n("E"), vec![]);
+    let e_a = || Expr::const_(nn("E", "a"), vec![]);
+    let e_b = || Expr::const_(nn("E", "b"), vec![]);
+    let bv = |i| Expr::bvar(i).expect("packs");
+    let env = add_structure(&env, "S", "S.mk", sort1(), &[e()]);
+    let s_ty = || Expr::const_(n("S"), vec![]);
+    let s_mk = |field: Expr| Expr::app(Expr::const_(n("S.mk"), vec![]), field);
+    let e_rec = |motive_result: Expr, a: Expr, b: Expr, major: Expr| {
+        let mut app = Expr::const_(nn("E", "rec"), vec![Level::one()]);
+        for arg in [
+            Expr::lam(n("_"), e(), motive_result, BinderInfo::Default),
+            a,
+            b,
+            major,
+        ] {
+            app = Expr::app(app, arg);
+        }
+        app
+    };
+    let q = || Expr::const_(n("Q"), vec![]);
+    let q_index = Expr::proj(n("S"), 0, s_mk(e_a()));
+    let env = add_info(
+        &env,
+        ConstantInfo::Induct(InductiveVal {
+            base: ConstantVal {
+                name: n("Q"),
+                level_params: vec![],
+                type_: Expr::forall_e(n("x"), e(), prop(), BinderInfo::Default),
+            },
+            num_params: 0,
+            num_indices: 1,
+            all: vec![n("Q")],
+            ctors: vec![nn("Q", "mk")],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }),
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Ctor(ConstructorVal {
+            base: ConstantVal {
+                name: nn("Q", "mk"),
+                level_params: vec![],
+                type_: Expr::app(q(), q_index.clone()),
+            },
+            induct: n("Q"),
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }),
+    );
+    // ∀ (motive : ∀ x, Q x → Sort u) (c : motive (S.mk E.a).1 Q.mk) (x) (h : Q x), motive x h
+    let u = n("u");
+    let motive_ty = Expr::forall_e(
+        n("x"),
+        e(),
+        Expr::forall_e(
+            n("h"),
+            Expr::app(q(), bv(0)),
+            Expr::sort(Level::param(u.clone())),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let minor_ty = || {
+        Expr::app(
+            Expr::app(bv(0), q_index.clone()),
+            Expr::const_(nn("Q", "mk"), vec![]),
+        )
+    };
+    let rec_ty = Expr::forall_e(
+        n("motive"),
+        motive_ty.clone(),
+        Expr::forall_e(
+            n("c"),
+            minor_ty(),
+            Expr::forall_e(
+                n("x"),
+                e(),
+                Expr::forall_e(
+                    n("h"),
+                    Expr::app(q(), bv(0)),
+                    Expr::app(Expr::app(bv(3), bv(1)), bv(0)),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let rhs = Expr::lam(
+        n("motive"),
+        motive_ty,
+        Expr::lam(n("c"), minor_ty(), bv(0), BinderInfo::Default),
+        BinderInfo::Default,
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Rec(RecursorVal {
+            base: ConstantVal {
+                name: nn("Q", "rec"),
+                level_params: vec![u],
+                type_: rec_ty,
+            },
+            all: vec![n("Q")],
+            num_params: 0,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: nn("Q", "mk"),
+                nfields: 0,
+                rhs,
+            }],
+            k: true,
+            is_unsafe: false,
+        }),
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n("z"),
+                level_params: vec![],
+                type_: e(),
+            },
+            is_unsafe: false,
+        }),
+    );
+    let g = Expr::proj(
+        n("S"),
+        0,
+        e_rec(
+            s_ty(),
+            s_mk(e_a()),
+            s_mk(e_b()),
+            Expr::const_(n("z"), vec![]),
+        ),
+    );
+    let env = add_info(
+        &env,
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n("h"),
+                level_params: vec![],
+                type_: Expr::app(q(), g.clone()),
+            },
+            is_unsafe: false,
+        }),
+    );
+    let mut q_rec = Expr::const_(nn("Q", "rec"), vec![Level::one()]);
+    for arg in [
+        Expr::lam(
+            n("x"),
+            e(),
+            Expr::lam(n("h"), Expr::app(q(), bv(0)), e(), BinderInfo::Default),
+            BinderInfo::Default,
+        ),
+        e_b(),
+        g,
+        Expr::const_(n("h"), vec![]),
+    ] {
+        q_rec = Expr::app(q_rec, arg);
+    }
+    let env = add_info(
+        &env,
+        ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n("wrapQ"),
+                level_params: vec![],
+                type_: e(),
+            },
+            value: q_rec,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![n("wrapQ")],
+        }),
+    );
+    let outer = e_rec(e(), e_a(), e_b(), Expr::const_(n("wrapQ"), vec![]));
+    let verdict = check_def_eq(
+        &env,
+        &[],
+        &outer,
+        &e_a(),
+        Budget::DEFAULT.narrowed(100_000, 64),
+    );
+    assert_eq!(
+        reject_class(&verdict),
+        Some(RejectClass::NotDefEq),
+        "a recursor met by the K check's comparison must start its own chain: {verdict:?}"
+    );
+}
+
+/// KR-307 under KR-973: an unsafe declaration unfolds the unsafe definitions
+/// it may reference, as the pin's `is_delta` does for any definition.
+/// `mkBox : Box := n₀` for an unsafe `Box : Type := N` needs `Box` unfolded to
+/// see that `n₀ : N` fits; this is the shape of `Lean.mkPtrMap : PtrMap α β`,
+/// which K1 rejected. A safe declaration still may not reference `Box`.
+#[test]
+fn kr973_an_unsafe_declaration_unfolds_the_unsafe_definitions_it_references() {
+    let unsafe_defn = |name: &str, type_: Expr, value: Expr| {
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: vec![],
+                type_,
+            },
+            value,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Unsafe,
+            all: vec![n(name)],
+        })
+    };
+    let env = admit(&Environment::new(), &axiom("N", sort1()));
+    let env = admit(&env, &axiom("n0", Expr::const_(n("N"), vec![])));
+    let env = admit(
+        &env,
+        &unsafe_defn("Box", sort1(), Expr::const_(n("N"), vec![])),
+    );
+    let boxed = Expr::const_(n("Box"), vec![]);
+    let n0 = Expr::const_(n("n0"), vec![]);
+    let verdict = check(
+        &env,
+        &unsafe_defn("mkBox", boxed.clone(), n0.clone()),
+        Budget::DEFAULT,
+    );
+    assert!(verdict.is_accepted(), "{verdict:?}");
+    assert_eq!(
+        reject_class(&check(&env, &defn("safeBox", boxed, n0), Budget::DEFAULT)),
+        Some(RejectClass::SafetyViolation),
+        "a safe declaration still may not reference an unsafe definition"
+    );
+}
+
+// ---- fln-hvrk: lazy delta leaves a projection's structure unreduced ------------------
+
+/// Bead fln-hvrk. The pin's `lazy_delta_reduction_step` continues every unfold with
+/// `whnf_core(.., false, true)`: a projection's structure is reduced without delta.
+/// `wrap x := (c_N x).0` is an abbreviation, so lazy delta unfolds both sides of
+/// `wrap d =?= wrap (idD d)` rather than comparing their arguments. Each `(c_N _).0` then
+/// stays stuck, and the projection pair compares `c_N d =?= c_N (idD d)` by arguments,
+/// which costs one unfold of `idD`. Reducing the projections' structures instead opens the
+/// whole chain of `N` definitions on both sides. K1 did exactly that on
+/// `goCache._mutual.eq_def`, which it could not answer even at 200M steps.
+#[test]
+fn lazy_delta_leaves_a_projection_structure_unreduced_as_the_pin_does() {
+    const CHAIN: u32 = 2_000;
+    let env = admit(&Environment::new(), &axiom("D", sort1()));
+    let d_ty = Expr::const_(n("D"), vec![]);
+    let env = add_structure(&env, "S", "mk", sort1(), std::slice::from_ref(&d_ty));
+    let s_ty = Expr::const_(n("S"), vec![]);
+    let arrow = |codomain: &Expr| {
+        Expr::forall_e(n("x"), d_ty.clone(), codomain.clone(), BinderInfo::Default)
+    };
+    let x = Expr::bvar(0).expect("packs");
+    let lam = |body: Expr| Expr::lam(n("x"), d_ty.clone(), body, BinderInfo::Default);
+    let definition = |name: &str, type_: Expr, value: Expr, hints| {
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: vec![],
+                type_,
+            },
+            value,
+            hints,
+            safety: DefinitionSafety::Safe,
+            all: vec![n(name)],
+        })
+    };
+    let call = |name: &str, arg: Expr| Expr::app(Expr::const_(n(name), vec![]), arg);
+
+    let mut env = admit(
+        &env,
+        &definition(
+            "c0",
+            arrow(&s_ty),
+            lam(call("mk", x.clone())),
+            ReducibilityHints::Regular(1),
+        ),
+    );
+    for i in 1..=CHAIN {
+        let previous = format!("c{}", i - 1);
+        env = admit(
+            &env,
+            &definition(
+                &format!("c{i}"),
+                arrow(&s_ty),
+                lam(call(&previous, x.clone())),
+                ReducibilityHints::Regular(i + 1),
+            ),
+        );
+    }
+    let last = format!("c{CHAIN}");
+    let env = admit(
+        &env,
+        &definition(
+            "wrap",
+            arrow(&d_ty),
+            lam(Expr::proj(n("S"), 0, call(&last, x.clone()))),
+            ReducibilityHints::Abbrev,
+        ),
+    );
+    let env = admit(
+        &env,
+        &definition(
+            "idD",
+            arrow(&d_ty),
+            lam(x.clone()),
+            ReducibilityHints::Regular(1),
+        ),
+    );
+    let env = admit(&env, &axiom("P", arrow(&sort1())));
+    let env = admit(&env, &axiom("d", d_ty.clone()));
+    let d = Expr::const_(n("d"), vec![]);
+    let env = admit(&env, &axiom("p", call("P", call("wrap", d.clone()))));
+
+    let budget = Budget::DEFAULT.narrowed(3_000, Budget::DEFAULT.depth);
+
+    // Both sides unfold `wrap`.
+    let probe = defn(
+        "probe",
+        call("P", call("wrap", call("idD", d.clone()))),
+        Expr::const_(n("p"), vec![]),
+    );
+    let verdict = check(&env, &probe, budget);
+    assert!(
+        verdict.is_accepted(),
+        "the projection pair decides this in a few steps, without opening the chain: {verdict:?}"
+    );
+
+    // Both sides are bare projections. The pin's defeq pre-pass (`is_def_eq_core`)
+    // reduces every pair with the cheap `whnf_core`, so neither `(c_N d).0` nor
+    // `(c_N (idD d)).0` has its structure reduced; neither is a definition, so
+    // lazy delta stops at once, and the projection pair compares `c_N d =?=
+    // c_N (idD d)` by arguments. A full `whnf_core` in the pre-pass opens the
+    // chain on both sides first.
+    //
+    // (This test used to probe `wrap d` against a lone projection here and
+    // assert the chain stayed closed. The pin does not keep it closed there: with
+    // one side a definition, `try_unfold_proj_app` reduces the projection with the
+    // full `whnf_core`, which puts its structure through `whnf`. K1 lacked that
+    // step, and the assertion recorded the gap as the pin's behaviour; see
+    // `lazy_delta_reduces_a_projection_application_before_unfolding_the_other_side`.)
+    let env = admit(
+        &env,
+        &axiom(
+            "r",
+            call("P", Expr::proj(n("S"), 0, call(&last, d.clone()))),
+        ),
+    );
+    let pair = defn(
+        "probe_projection_pair",
+        call(
+            "P",
+            Expr::proj(n("S"), 0, call(&last, call("idD", d.clone()))),
+        ),
+        Expr::const_(n("r"), vec![]),
+    );
+    let verdict = check(&env, &pair, budget);
+    assert!(
+        verdict.is_accepted(),
+        "two projections are compared by their structures' arguments and the chain stays closed: {verdict:?}"
+    );
+}
+
+// ---- fln-e44s: a projection application is reduced before the other side unfolds ------
+
+/// Bead fln-e44s. The pin's `lazy_delta_reduction_step`, with exactly one side a
+/// definition, first tries `try_unfold_proj_app` on the other side:
+/// `expensive_term =?= instFoo.1 a` reduces `instFoo.1 a` rather than unfold
+/// `expensive_term`. Here `e_N` is a chain of `N` definitions ending in an axiom
+/// `g`, and `inst : F := mk e_N`, so `inst.0 d` reduces to `e_N d` in a few steps
+/// and the two sides then share a head; unfolding `e_N d` instead walks the whole
+/// chain. K1 lacked the step, and `Char.succ?_eq._proof_1_13` walked `Nat.add`'s
+/// recursion against an instance projection for 19.1M steps (the pin: 45 ms).
+/// Both arms of lazy delta, with the definition on either side.
+#[test]
+fn lazy_delta_reduces_a_projection_application_before_unfolding_the_other_side() {
+    const CHAIN: u32 = 2_000;
+    let env = admit(&Environment::new(), &axiom("D", sort1()));
+    let d_ty = Expr::const_(n("D"), vec![]);
+    let endo = Expr::forall_e(n("x"), d_ty.clone(), d_ty.clone(), BinderInfo::Default);
+    let env = add_structure(&env, "F", "mkF", sort1(), std::slice::from_ref(&endo));
+    let f_ty = Expr::const_(n("F"), vec![]);
+    let definition = |name: &str, type_: Expr, value: Expr, hints| {
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: vec![],
+                type_,
+            },
+            value,
+            hints,
+            safety: DefinitionSafety::Safe,
+            all: vec![n(name)],
+        })
+    };
+    let constant = |name: &str| Expr::const_(n(name), vec![]);
+    let mut env = admit(&env, &axiom("g", endo.clone()));
+    env = admit(
+        &env,
+        &definition(
+            "e0",
+            endo.clone(),
+            constant("g"),
+            ReducibilityHints::Regular(1),
+        ),
+    );
+    for i in 1..=CHAIN {
+        env = admit(
+            &env,
+            &definition(
+                &format!("e{i}"),
+                endo.clone(),
+                constant(&format!("e{}", i - 1)),
+                ReducibilityHints::Regular(i + 1),
+            ),
+        );
+    }
+    let last = format!("e{CHAIN}");
+    let env = admit(
+        &env,
+        &definition(
+            "inst",
+            f_ty,
+            Expr::app(constant("mkF"), constant(&last)),
+            ReducibilityHints::Regular(1),
+        ),
+    );
+    let env = admit(
+        &env,
+        &axiom(
+            "P",
+            Expr::forall_e(n("x"), d_ty.clone(), sort1(), BinderInfo::Default),
+        ),
+    );
+    let env = admit(&env, &axiom("d", d_ty));
+    let d = constant("d");
+    let expensive = Expr::app(constant(&last), d.clone());
+    let projected = Expr::app(Expr::proj(n("F"), 0, constant("inst")), d);
+    let p_of = |e: &Expr| Expr::app(constant("P"), e.clone());
+    let env = admit(&env, &axiom("p", p_of(&expensive)));
+    let env = admit(&env, &axiom("q", p_of(&projected)));
+
+    let budget = Budget::DEFAULT.narrowed(1_000, Budget::DEFAULT.depth);
+    for (name, type_, value) in [
+        ("probe_projection_declared", p_of(&projected), "p"),
+        ("probe_projection_inferred", p_of(&expensive), "q"),
+    ] {
+        let verdict = check(&env, &defn(name, type_, constant(value)), budget);
+        assert!(
+            verdict.is_accepted(),
+            "{name}: the projection application is reduced and the chain stays closed: {verdict:?}"
+        );
+    }
 }

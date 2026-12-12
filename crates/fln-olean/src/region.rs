@@ -323,6 +323,20 @@ pub struct OpaqueExtensionBlock {
     pub entries: Vec<Vec<u8>>,
 }
 
+/// One fully audited extension block whose payload bytes are retained only
+/// when selected. Block order, structural names, entry counts and exact byte
+/// charges are preserved even for omitted payloads. Selection does not grant
+/// permission to skip graph validation or its cumulative capture allowance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedExtensionBlock {
+    pub name: Name,
+    /// `Some`, including an empty vector, exactly when the block was selected.
+    pub entries: Option<Vec<Vec<u8>>>,
+    pub entry_count: usize,
+    /// Total bytes full capture would produce for this block's entries.
+    pub payload_bytes: usize,
+}
+
 /// One losslessly decoded `Lean.Import` row at the pinned epoch.
 ///
 /// The field inventory and physical pointer/scalar split come from
@@ -533,6 +547,75 @@ impl<'a> OleanView<'a> {
             .any(|region| region.base_addr == other.header.base_addr)
     }
 
+    /// Whether both declaration arrays are the same objects in an earlier,
+    /// self-contained view's immutable storage.
+    ///
+    /// A successful declaration decode of `earlier` can then be reused under
+    /// the same declaration budget. This does not validate this view's header,
+    /// region, graph or other `ModuleData` fields; those checks still belong to
+    /// the caller. A false result requires the ordinary declaration decoder.
+    ///
+    /// Matching stored addresses alone is insufficient: the dependency must
+    /// borrow the exact same bytes at the same parsed base. The earlier view
+    /// must have no dependencies, so every pointer its decoder followed stays
+    /// inside that region. `parse_with_dependencies` rejects overlapping
+    /// regions and collisions with local file offsets, so no later region can
+    /// shadow those pointers.
+    pub fn reuses_module_constant_arrays(&self, earlier: &OleanView<'_>) -> RResult<bool> {
+        // Headers are public, so a caller may have changed the current base
+        // since parsing established disjoint address ranges. The earlier base
+        // is bound to its original bytes by the dependency match below.
+        if earlier.has_dependency_regions()
+            || self.header.base_addr != Self::parse(self.bytes)?.header.base_addr
+        {
+            return Ok(false);
+        }
+        let Some(dependency) = self.dependencies.iter().find(|region| {
+            std::ptr::eq(region.bytes, earlier.bytes)
+                && region.base_addr == earlier.header.base_addr
+                && region.payload_offset == earlier.payload_offset
+                && region.payload_len == earlier.payload_len
+        }) else {
+            return Ok(false);
+        };
+        let previous = earlier.module_arrays()?;
+        let current = self.module_arrays()?;
+        for ((previous_offset, previous_len), (current_offset, current_len)) in [
+            (previous.const_names, current.const_names),
+            (previous.constants, current.constants),
+        ] {
+            if previous_len != current_len
+                || dependency.base_addr.checked_add(previous_offset) != Some(current_offset)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Return `(base_addr, payload_start, payload_end)` for `earlier`'s payload
+    /// when `self` was parsed with `earlier`'s exact region as a dependency.
+    ///
+    /// When `earlier` is decoded as its own primary view, heap
+    /// `DataValue::OfSyntax` handles inside `earlier`'s payload are recorded
+    /// as file-relative offsets in `[payload_start, payload_end)`. When `self`
+    /// decodes the same compacted object through its dependency list, `deref`
+    /// records the absolute compacted address `base_addr + offset`.
+    pub(crate) fn dependency_syntax_rebase(
+        &self,
+        earlier: &OleanView<'_>,
+    ) -> Option<(u64, u64, u64)> {
+        let region = self.dependencies.iter().find(|region| {
+            std::ptr::eq(region.bytes, earlier.bytes)
+                && region.base_addr == earlier.header.base_addr
+                && region.payload_offset == earlier.payload_offset
+                && region.payload_len == earlier.payload_len
+        })?;
+        let start = region.payload_offset as u64;
+        let end = start.checked_add(region.payload_len as u64)?;
+        Some((region.base_addr, start, end))
+    }
+
     /// Parse one module-system sidecar with the compacted regions it may
     /// reference, in load order.
     ///
@@ -613,11 +696,17 @@ impl<'a> OleanView<'a> {
     }
 
     /// Full-surface integrity audit through the SHARED region engine
-    /// (`fln_rt::region::audit`): every object in the payload — reachable or
-    /// not — checked against the category laws at the stored base, read-only.
-    /// [`walk`](Self::walk) remains the reachability/module-policy check;
-    /// this is the §6.4 single-code-path integrity authority the runtime's
-    /// own loader enforces.
+    /// (`fln_rt::region::audit_with_dependencies`): every object in the
+    /// payload — reachable or not — checked against the category laws at the
+    /// stored base, read-only. [`walk`](Self::walk) remains the
+    /// reachability/module-policy check; this is the §6.4 single-code-path
+    /// integrity authority the runtime's own loader enforces.
+    ///
+    /// A view built by [`parse_with_dependencies`](Self::parse_with_dependencies)
+    /// is audited in that same address space: ordinary pointers may land in an
+    /// earlier part's payload, every other law is unchanged. A standalone view
+    /// has no dependencies, which is exactly `fln_rt::region::audit`. The
+    /// earlier parts are not re-audited here; each is audited as its own view.
     pub fn shared_audit(&self) -> RResult<fln_rt::region::RegionReport> {
         let payload_offset = self.payload_offset as u64;
         let payload = self.read_bytes(payload_offset, self.payload_len as u64)?;
@@ -626,7 +715,16 @@ impl<'a> OleanView<'a> {
                 base_addr: self.header.base_addr,
             },
         )?;
-        fln_rt::region::audit(payload, base).map_err(|fault| {
+        let mut dependencies = Vec::with_capacity(self.dependencies.len());
+        for region in &self.dependencies {
+            let (start, _end) =
+                Self::address_range(region.base_addr, region.payload_offset, region.payload_len)?;
+            dependencies.push(fln_rt::region::RegionDependency {
+                base: start,
+                len: region.payload_len,
+            });
+        }
+        fln_rt::region::audit_with_dependencies(payload, base, &dependencies).map_err(|fault| {
             shared_fault(
                 fault,
                 payload_offset,
@@ -651,6 +749,27 @@ impl<'a> OleanView<'a> {
             };
             address >= start && end <= region_end
         })
+    }
+
+    fn checked_off(&self, base: u64, delta: u64) -> RResult<u64> {
+        base.checked_add(delta).ok_or(RegionError::Truncated {
+            wanted_end: u64::MAX,
+            len: (self.payload_offset + self.payload_len) as u64,
+        })
+    }
+
+    fn checked_slot(&self, base: u64, header_bytes: u64, index: u64) -> RResult<u64> {
+        let stride = index.checked_mul(8).ok_or(RegionError::Truncated {
+            wanted_end: u64::MAX,
+            len: (self.payload_offset + self.payload_len) as u64,
+        })?;
+        let delta = header_bytes
+            .checked_add(stride)
+            .ok_or(RegionError::Truncated {
+                wanted_end: u64::MAX,
+                len: (self.payload_offset + self.payload_len) as u64,
+            })?;
+        self.checked_off(base, delta)
     }
 
     pub(crate) fn read_u64(&self, off: u64) -> RResult<u64> {
@@ -776,6 +895,21 @@ impl<'a> OleanView<'a> {
         Err(RegionError::PtrOutOfBounds { ptr, resolved })
     }
 
+    /// Does a location returned by [`deref`](Self::deref) name an object
+    /// stored in THIS file's payload, rather than one owned by a dependency
+    /// region?
+    ///
+    /// `deref` answers in two number spaces: a file offset for this payload,
+    /// and the absolute compacted address for a dependency. The two cannot
+    /// meet, because [`parse_with_dependencies`](Self::parse_with_dependencies)
+    /// refuses any dependency range that starts below this file's length, so a
+    /// payload-range test is exact. A view with no dependencies owns every
+    /// location `deref` can return.
+    pub(crate) fn owns(&self, location: u64) -> bool {
+        let start = self.payload_offset as u64;
+        location >= start && location - start < self.payload_len as u64
+    }
+
     /// Read a compacted `lean_object` header at a file offset: `m_rc` (i32),
     /// then the packed bitfield word `m_cs_sz:16 | m_other:8 | m_tag:8`
     /// (low-to-high, per the generated `LEAN_OBJECT_FIELDS` order).
@@ -802,8 +936,27 @@ impl<'a> OleanView<'a> {
     /// header, string, and bignum. Iterative and budgeted: hostile depth or
     /// size becomes a typed error, never a stack fault.
     pub fn walk(&self, budget: WalkBudget) -> RResult<WalkReport> {
+        #[derive(Default)]
+        struct OffsetHasher(u64);
+        impl std::hash::Hasher for OffsetHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+                }
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (i >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
         let mut report = WalkReport::default();
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut seen: HashSet<u64, std::hash::BuildHasherDefault<OffsetHasher>> =
+            HashSet::default();
         let mut stack: Vec<u64> = vec![self.root_ptr()?];
         while let Some(ptr) = stack.pop() {
             if ptr & 1 == 1 {
@@ -837,26 +990,34 @@ impl<'a> OleanView<'a> {
                     });
                 }
                 for i in 0..other as u64 {
-                    stack.push(self.read_u64(off + 8 + 8 * i)?);
+                    stack.push(self.read_u64(self.checked_slot(off, 8, i)?)?);
                 }
-                self.read_bytes(off + min, extent - min)?;
+                self.read_bytes(self.checked_off(off, min)?, extent - min)?;
             } else if tag == abi::TAG_ARRAY {
                 report.arrays += 1;
-                let size = self.read_u64(off + 8)?;
-                let capacity = self.read_u64(off + 16)?;
+                let size = self.read_u64(self.checked_off(off, 8)?)?;
+                let capacity = self.read_u64(self.checked_off(off, 16)?)?;
                 if size > capacity {
                     return Err(RegionError::DecodeShape {
                         offset: off,
                         reason: "array size > capacity",
                     });
                 }
+                // Charge the full capacity allocation (capacity * 8 bytes),
+                // matching TAG_SCALAR_ARRAY and the shared engine (fln-abaz
+                // finding 5), so spare capacity cannot extend past EOF unseen.
+                let cap_bytes = capacity.checked_mul(8).ok_or(RegionError::DecodeShape {
+                    offset: off,
+                    reason: "array capacity overflows the address space",
+                })?;
+                self.read_bytes(self.checked_off(off, 24)?, cap_bytes)?;
                 for i in 0..size {
-                    stack.push(self.read_u64(off + 24 + 8 * i)?);
+                    stack.push(self.read_u64(self.checked_slot(off, 24, i)?)?);
                 }
             } else if tag == abi::TAG_SCALAR_ARRAY {
                 report.scalar_arrays += 1;
-                let size = self.read_u64(off + 8)?;
-                let capacity = self.read_u64(off + 16)?;
+                let size = self.read_u64(self.checked_off(off, 8)?)?;
+                let capacity = self.read_u64(self.checked_off(off, 16)?)?;
                 if size > capacity {
                     return Err(RegionError::DecodeShape {
                         offset: off,
@@ -880,7 +1041,7 @@ impl<'a> OleanView<'a> {
                     offset: off,
                     reason: "scalar-array extent overflows the address space",
                 })?;
-                self.read_bytes(off + 24, extent)?;
+                self.read_bytes(self.checked_off(off, 24)?, extent)?;
             } else if tag == abi::TAG_STRING {
                 report.strings += 1;
                 self.check_string(off)?;
@@ -890,20 +1051,20 @@ impl<'a> OleanView<'a> {
             } else if tag == abi::TAG_THUNK {
                 report.thunks += 1;
                 for i in 0..2u64 {
-                    let p = self.read_u64(off + 8 + 8 * i)?;
+                    let p = self.read_u64(self.checked_slot(off, 8, i)?)?;
                     if p != 0 {
                         stack.push(p);
                     }
                 }
             } else if tag == abi::TAG_TASK {
                 report.tasks += 1;
-                let p = self.read_u64(off + 8)?;
+                let p = self.read_u64(self.checked_off(off, 8)?)?;
                 if p != 0 {
                     stack.push(p);
                 }
             } else if tag == abi::TAG_REF {
                 report.refs += 1;
-                stack.push(self.read_u64(off + 8)?);
+                stack.push(self.read_u64(self.checked_off(off, 8)?)?);
             } else if tag == abi::TAG_CLOSURE {
                 return Err(RegionError::ClosureUnsupported { offset: off });
             } else {
@@ -916,8 +1077,8 @@ impl<'a> OleanView<'a> {
     }
 
     pub(crate) fn check_string(&self, off: u64) -> RResult<()> {
-        let size = self.read_u64(off + 8)?;
-        let capacity = self.read_u64(off + 16)?;
+        let size = self.read_u64(self.checked_off(off, 8)?)?;
+        let capacity = self.read_u64(self.checked_off(off, 16)?)?;
         if size == 0 || size > capacity {
             return Err(RegionError::StringIntegrity {
                 offset: off,
@@ -927,8 +1088,12 @@ impl<'a> OleanView<'a> {
         // Pin `lean_string_object` (`lean.h:203-209`): `m_length` is the UTF-8
         // scalar count, the same field `lean_string_length` boxes. A mismatch
         // is a malformed object, not a different length convention.
-        let stored_length = self.read_u64(off + 24)?;
-        let bytes = self.read_bytes(off + 32, size)?;
+        let stored_length = self.read_u64(self.checked_off(off, 24)?)?;
+        let data_off = self.checked_off(off, 32)?;
+        // Validate that the full declared capacity fits inside the region so
+        // oversized slack cannot extend past EOF unseen (fln-abaz finding 5).
+        let cap_bytes = self.read_bytes(data_off, capacity)?;
+        let bytes = &cap_bytes[..size as usize];
         if bytes[bytes.len() - 1] != 0 {
             return Err(RegionError::StringIntegrity {
                 offset: off,
@@ -960,7 +1125,7 @@ impl<'a> OleanView<'a> {
         // and the limb block INLINE immediately after the object — the last is
         // the one that stops an mpz from pointing its limbs into another object
         // and decoding foreign bytes as a number.
-        let word = self.read_u64(off + 8)?;
+        let word = self.read_u64(self.checked_off(off, 8)?)?;
         let mpz_size = ((word >> 32) as u32) as i32;
         let limbs = mpz_size.unsigned_abs() as u64;
         let Ok(alloc) = u32::try_from((word as u32) as i32) else {
@@ -969,7 +1134,7 @@ impl<'a> OleanView<'a> {
         if limbs == 0 || alloc < mpz_size.unsigned_abs() {
             return Err(RegionError::MpzIntegrity { offset: off });
         }
-        let limb_ptr = self.read_u64(off + 16)?;
+        let limb_ptr = self.read_u64(self.checked_off(off, 16)?)?;
         let limb_off = self
             .deref(limb_ptr)
             .map_err(|_| RegionError::MpzIntegrity { offset: off })?;
@@ -995,13 +1160,13 @@ impl<'a> OleanView<'a> {
     /// object (limbs copied right after the object; one rewritten pointer).
     pub(crate) fn mpz_limbs(&self, off: u64) -> RResult<(bool, Vec<u64>)> {
         self.check_mpz(off)?;
-        let word = self.read_u64(off + 8)?;
+        let word = self.read_u64(self.checked_off(off, 8)?)?;
         let mpz_size = ((word >> 32) as u32) as i32;
         let n = mpz_size.unsigned_abs() as u64;
-        let limb_off = self.deref(self.read_u64(off + 16)?)?;
+        let limb_off = self.deref(self.read_u64(self.checked_off(off, 16)?)?)?;
         let mut limbs = Vec::with_capacity(n as usize);
         for i in 0..n {
-            limbs.push(self.read_u64(limb_off + 8 * i)?);
+            limbs.push(self.read_u64(self.checked_slot(limb_off, 0, i)?)?);
         }
         Ok((mpz_size < 0, limbs))
     }
@@ -1026,8 +1191,8 @@ impl<'a> OleanView<'a> {
             });
         }
         self.check_string(off)?;
-        let size = self.read_u64(off + 8)?;
-        let bytes = self.read_bytes(off + 32, size)?;
+        let size = self.read_u64(self.checked_off(off, 8)?)?;
+        let bytes = self.read_bytes(self.checked_off(off, 32)?, size)?;
         // check_string proved UTF-8; decode defensively anyway.
         match std::str::from_utf8(&bytes[..bytes.len() - 1]) {
             Ok(s) => Ok(s.to_owned()),
@@ -1067,9 +1232,9 @@ impl<'a> OleanView<'a> {
                         });
                     }
                     budget.visit()?;
-                    let s = self.read_string_obj(self.read_u64(off + 16)?)?;
+                    let s = self.read_string_obj(self.read_u64(self.checked_off(off, 16)?)?)?;
                     components.push(NameComponent::Str(s));
-                    ptr = self.read_u64(off + 8)?;
+                    ptr = self.read_u64(self.checked_off(off, 8)?)?;
                 }
                 2 => {
                     // Name.num (pre : Name) (i : Nat) + cached hash scalar
@@ -1079,7 +1244,7 @@ impl<'a> OleanView<'a> {
                             reason: "Name.num arity",
                         });
                     }
-                    let nat = self.read_u64(off + 16)?;
+                    let nat = self.read_u64(self.checked_off(off, 16)?)?;
                     let component = if nat & 1 == 1 {
                         nat >> 1
                     } else {
@@ -1095,7 +1260,7 @@ impl<'a> OleanView<'a> {
                         limbs.first().copied().unwrap_or(0)
                     };
                     components.push(NameComponent::Num(component));
-                    ptr = self.read_u64(off + 8)?;
+                    ptr = self.read_u64(self.checked_off(off, 8)?)?;
                 }
                 _ => {
                     return Err(RegionError::DecodeShape {
@@ -1162,7 +1327,7 @@ impl<'a> OleanView<'a> {
         // extraConstNames is pointer field 3: imports, constNames, constants,
         // extraConstNames, entries.
         let (array_off, len) = self.decode_array_view(
-            self.read_u64(off + 8 + 8 * 3)?,
+            self.read_u64(self.checked_slot(off, 8, 3)?)?,
             "extraConstNames not an array",
             &mut budget,
         )?;
@@ -1174,7 +1339,10 @@ impl<'a> OleanView<'a> {
                 reason: "extraConstNames length exceeds addressable storage",
             })?;
         for index in 0..len {
-            names.push(self.read_name(self.read_u64(array_off + 24 + 8 * index)?, &mut budget)?);
+            names.push(self.read_name(
+                self.read_u64(self.checked_slot(array_off, 24, index)?)?,
+                &mut budget,
+            )?);
         }
         Ok(names)
     }
@@ -1198,8 +1366,14 @@ impl<'a> OleanView<'a> {
             });
         }
         Ok(ModuleArrays {
-            const_names: self.array_view(self.read_u64(off + 16)?, "constNames not an array")?,
-            constants: self.array_view(self.read_u64(off + 24)?, "constants not an array")?,
+            const_names: self.array_view(
+                self.read_u64(self.checked_off(off, 16)?)?,
+                "constNames not an array",
+            )?,
+            constants: self.array_view(
+                self.read_u64(self.checked_off(off, 24)?)?,
+                "constants not an array",
+            )?,
         })
     }
 
@@ -1212,8 +1386,8 @@ impl<'a> OleanView<'a> {
                 reason: what,
             });
         }
-        let len = self.read_u64(off + 8)?;
-        let capacity = self.read_u64(off + 16)?;
+        let len = self.read_u64(self.checked_off(off, 8)?)?;
+        let capacity = self.read_u64(self.checked_off(off, 16)?)?;
         // The walk already refuses size > capacity. This reader is the
         // ModuleData path; without the same law it would treat the next
         // object's bytes as extra elements whenever the file was long
@@ -1224,24 +1398,15 @@ impl<'a> OleanView<'a> {
                 reason: "array size > capacity",
             });
         }
-        // The length is attacker-controlled and must be proven to fit BEFORE it
-        // reaches a caller, because callers size allocations from it. Without this,
-        // a 24-byte array object claiming 2^40 elements makes the decoder allocate
-        // terabytes and abort — a process death rather than the typed RegionError
-        // this module promises for every malformed input. Charging the storage here
-        // means the length is bounded by the file, so an allocation derived from it
-        // is bounded too.
-        let elements = len.checked_mul(8).ok_or(RegionError::DecodeShape {
+        // The length/capacity are attacker-controlled and must be proven to fit
+        // BEFORE reaching a caller, because callers size allocations from them.
+        // Charging `capacity * 8` (which dominates `len * 8`) also ensures
+        // spare capacity cannot run past EOF unseen.
+        let elements = capacity.checked_mul(8).ok_or(RegionError::DecodeShape {
             offset: off,
             reason: "array length overflows its element storage",
         })?;
-        self.read_bytes(
-            off.checked_add(24).ok_or(RegionError::Truncated {
-                wanted_end: u64::MAX,
-                len: self.bytes.len() as u64,
-            })?,
-            elements,
-        )?;
+        self.read_bytes(self.checked_off(off, 24)?, elements)?;
         Ok((off, len))
     }
 
@@ -1274,6 +1439,28 @@ impl<'a> OleanView<'a> {
         budget: WalkBudget,
         max_payload_bytes: usize,
     ) -> RResult<Vec<OpaqueExtensionBlock>> {
+        self.selected_extension_payloads(budget, max_payload_bytes, |_| true)
+            .map(|blocks| {
+                blocks
+                    .into_iter()
+                    .map(|block| OpaqueExtensionBlock {
+                        name: block.name,
+                        entries: block.entries.expect("every extension block was selected"),
+                    })
+                    .collect()
+            })
+    }
+
+    /// Audit every extension entry and retain exact payloads only for selected
+    /// blocks. Omitted entries have the same byte charge and graph validation
+    /// as full capture, including dependency objects and unreachable objects.
+    /// The selector runs once per block; it changes neither order nor limits.
+    pub fn selected_extension_payloads(
+        &self,
+        budget: WalkBudget,
+        max_payload_bytes: usize,
+        selected: impl Fn(&Name) -> bool,
+    ) -> RResult<Vec<SelectedExtensionBlock>> {
         // Establish the complete ModuleData shape before interpreting fields.
         self.module_data(budget)?;
         self.walk(budget)?;
@@ -1324,7 +1511,7 @@ impl<'a> OleanView<'a> {
                 reason: "ModuleData contract lacks entries",
             })?;
         let (array, count) = self.decode_array_view(
-            self.read_u64(root + 8 + 8 * entries_index as u64)?,
+            self.read_u64(self.checked_slot(root, 8, entries_index as u64)?)?,
             "entries not an array",
             &mut walk_budget,
         )?;
@@ -1332,34 +1519,51 @@ impl<'a> OleanView<'a> {
         let mut blocks = Vec::new();
         for index in 0..count {
             walk_budget.visit()?;
-            let pair = self.deref(self.read_u64(array + 24 + 8 * index)?)?;
-            let name = self.read_name(self.read_u64(pair + 8)?, &mut walk_budget)?;
+            let pair = self.deref(self.read_u64(self.checked_slot(array, 24, index)?)?)?;
+            let name =
+                self.read_name(self.read_u64(self.checked_off(pair, 8)?)?, &mut walk_budget)?;
             let (entries, length) = self.decode_array_view(
-                self.read_u64(pair + 16)?,
+                self.read_u64(self.checked_off(pair, 16)?)?,
                 "extension payload not an array",
                 &mut walk_budget,
             )?;
-            let mut payloads = Vec::new();
+            let entry_count = usize::try_from(length).map_err(|_| RegionError::DecodeShape {
+                offset: entries,
+                reason: "extension entry count does not fit the host address space",
+            })?;
+            let mut payloads = selected(&name).then(Vec::new);
+            let before = remaining;
             for ordinal in 0..length {
                 walk_budget.visit()?;
-                let pointer = self.read_u64(entries + 24 + 8 * ordinal)?;
-                let payload = capture
-                    .capture(pointer, remaining)
-                    .map_err(|fault| match fault {
-                        fln_rt::region::RegionFault::CaptureBudgetExhausted {
-                            required, ..
-                        } => RegionError::PayloadBudgetExhausted {
+                let pointer = self.read_u64(self.checked_slot(entries, 24, ordinal)?)?;
+                let map_capture_fault = |fault| match fault {
+                    fln_rt::region::RegionFault::CaptureBudgetExhausted { required, .. } => {
+                        RegionError::PayloadBudgetExhausted {
                             required: (max_payload_bytes - remaining).saturating_add(required),
                             budget: max_payload_bytes,
-                        },
-                        other => map_fault(other),
-                    })?;
-                remaining -= payload.len();
-                payloads.push(payload);
+                        }
+                    }
+                    other => map_fault(other),
+                };
+                let bytes = if let Some(payloads) = &mut payloads {
+                    let payload = capture
+                        .capture(pointer, remaining)
+                        .map_err(map_capture_fault)?;
+                    let bytes = payload.len();
+                    payloads.push(payload);
+                    bytes
+                } else {
+                    capture
+                        .captured_size(pointer, remaining)
+                        .map_err(map_capture_fault)?
+                };
+                remaining -= bytes;
             }
-            blocks.push(OpaqueExtensionBlock {
+            blocks.push(SelectedExtensionBlock {
                 name,
                 entries: payloads,
+                entry_count,
+                payload_bytes: before - remaining,
             });
         }
         Ok(blocks)
@@ -1389,15 +1593,16 @@ impl<'a> OleanView<'a> {
                 reason: "root is not a ModuleData constructor",
             });
         }
-        let field = |i: u64| self.read_u64(off + 8 + 8 * i);
-        let module_scalar_base = off + field_size("base_addr") * (1 + u64::from(other));
+        let field = |i: u64| self.read_u64(self.checked_slot(off, 8, i)?);
+        let module_scalar_base =
+            self.checked_off(off, field_size("base_addr") * (1 + u64::from(other)))?;
         let is_module_index = bool_scalar_index(format::MODULE_DATA_FIELDS, "isModule").ok_or(
             RegionError::RootShape {
                 reason: "ModuleData contract lacks isModule",
             },
         )?;
         let is_module = self.read_canonical_bool(
-            module_scalar_base + is_module_index,
+            self.checked_off(module_scalar_base, is_module_index)?,
             "noncanonical ModuleData.isModule Bool",
         )?;
 
@@ -1436,7 +1641,7 @@ impl<'a> OleanView<'a> {
         let mut imports = Vec::new();
         for i in 0..imp_len {
             budget.visit()?;
-            let p = self.read_u64(imp_off + 24 + 8 * i)?;
+            let p = self.read_u64(self.checked_slot(imp_off, 24, i)?)?;
             let io = self.deref(p)?;
             let (itag, iother, ics_sz) = self.obj_header(io)?;
             if itag != 0
@@ -1448,18 +1653,19 @@ impl<'a> OleanView<'a> {
                     reason: "Import shape",
                 });
             }
-            let scalar_base = io + field_size("base_addr") * (1 + u64::from(iother));
-            let module = self.read_name(self.read_u64(io + 8)?, &mut budget)?;
+            let scalar_base =
+                self.checked_off(io, field_size("base_addr") * (1 + u64::from(iother)))?;
+            let module = self.read_name(self.read_u64(self.checked_off(io, 8)?)?, &mut budget)?;
             let import_all = self.read_canonical_bool(
-                scalar_base + import_all_index,
+                self.checked_off(scalar_base, import_all_index)?,
                 "noncanonical Import.importAll Bool",
             )?;
             let is_exported = self.read_canonical_bool(
-                scalar_base + is_exported_index,
+                self.checked_off(scalar_base, is_exported_index)?,
                 "noncanonical Import.isExported Bool",
             )?;
             let is_meta = self.read_canonical_bool(
-                scalar_base + is_meta_index,
+                self.checked_off(scalar_base, is_meta_index)?,
                 "noncanonical Import.isMeta Bool",
             )?;
             imports.push(ModuleImport {
@@ -1475,8 +1681,11 @@ impl<'a> OleanView<'a> {
         let mut const_names = Vec::new();
         for i in 0..cn_len {
             const_names.push(
-                self.read_name(self.read_u64(cn_off + 24 + 8 * i)?, &mut budget)?
-                    .to_display_string(),
+                self.read_name(
+                    self.read_u64(self.checked_slot(cn_off, 24, i)?)?,
+                    &mut budget,
+                )?
+                .to_display_string(),
             );
         }
 
@@ -1492,7 +1701,7 @@ impl<'a> OleanView<'a> {
         let mut extensions = Vec::new();
         for i in 0..en_len {
             budget.visit()?;
-            let p = self.read_u64(en_off + 24 + 8 * i)?;
+            let p = self.read_u64(self.checked_slot(en_off, 24, i)?)?;
             let po = self.deref(p)?;
             let (ptag, pother, _) = self.obj_header(po)?;
             if ptag != 0 || pother != 2 {
@@ -1502,10 +1711,10 @@ impl<'a> OleanView<'a> {
                 });
             }
             let name = self
-                .read_name(self.read_u64(po + 8)?, &mut budget)?
+                .read_name(self.read_u64(self.checked_off(po, 8)?)?, &mut budget)?
                 .to_display_string();
             let (_, payloads) = self.decode_array_view(
-                self.read_u64(po + 16)?,
+                self.read_u64(self.checked_off(po, 16)?)?,
                 "extension payload not an array",
                 &mut budget,
             )?;
@@ -1713,6 +1922,93 @@ mod dependency_address_dispatch_tests {
     }
 
     #[test]
+    fn declaration_array_reuse_requires_both_arrays_and_the_same_backing_region() {
+        let base = format::REGION_ALIGN as u64;
+        let public = empty_module(base);
+        let public_view = OleanView::parse(&public).expect("public view");
+        let public_arrays = public_view.module_arrays().expect("public arrays");
+        let original_server = empty_module(2 * base);
+        let root = {
+            let view = OleanView::parse(&original_server).expect("server view");
+            view.deref(view.root_ptr().expect("root"))
+                .expect("root offset") as usize
+        };
+        let slot = |field| {
+            let index = format::MODULE_DATA_FIELDS
+                .iter()
+                .filter(|field| field.lean_type != "Bool")
+                .position(|candidate| candidate.name == field)
+                .expect("generated field");
+            root + 8 * (index + 1)
+        };
+
+        // Equal empty arrays in another region still require their own decode.
+        let server_view =
+            OleanView::parse_with_dependencies(&original_server, &[&public]).expect("server view");
+        assert!(
+            !server_view
+                .reuses_module_constant_arrays(&public_view)
+                .unwrap()
+        );
+
+        let bindings = [
+            (slot("constNames"), base + public_arrays.const_names.0),
+            (slot("constants"), base + public_arrays.constants.0),
+        ];
+        for binding in &bindings {
+            let mut server = original_server.clone();
+            server[binding.0..binding.0 + 8].copy_from_slice(&binding.1.to_le_bytes());
+            let view = OleanView::parse_with_dependencies(&server, &[&public]).unwrap();
+            assert!(
+                !view.reuses_module_constant_arrays(&public_view).unwrap(),
+                "one shared array does not validate the other"
+            );
+        }
+
+        let mut server = original_server.clone();
+        for (slot, pointer) in bindings {
+            server[slot..slot + 8].copy_from_slice(&pointer.to_le_bytes());
+        }
+        let server_view = OleanView::parse_with_dependencies(&server, &[&public]).unwrap();
+        assert!(
+            server_view
+                .reuses_module_constant_arrays(&public_view)
+                .unwrap()
+        );
+        let copied_public = public.clone();
+        let copied_view = OleanView::parse(&copied_public).unwrap();
+        assert!(
+            !server_view
+                .reuses_module_constant_arrays(&copied_view)
+                .unwrap(),
+            "equal stored addresses in a different allocation are not a reuse proof"
+        );
+
+        // Even unused dependencies make the earlier address space unsuitable
+        // for the self-contained-region proof. Overlap is rejected at parsing.
+        let other = empty_module(3 * base);
+        let earlier_with_dependencies =
+            OleanView::parse_with_dependencies(&public, &[&other]).unwrap();
+        assert!(
+            !server_view
+                .reuses_module_constant_arrays(&earlier_with_dependencies)
+                .unwrap()
+        );
+        assert!(OleanView::parse_with_dependencies(&server, &[&public, &copied_public]).is_err());
+
+        // A minimal server whose root itself refers to the public ModuleData.
+        // Mutating its public header can overlap an earlier object's address
+        // while both declaration arrays still resolve to the earlier region.
+        let mut root_only = original_server[..format::OLEAN_HEADER_SIZE + 8].to_vec();
+        root_only[format::OLEAN_HEADER_SIZE..]
+            .copy_from_slice(&public_view.root_ptr().unwrap().to_le_bytes());
+        let mut view = OleanView::parse_with_dependencies(&root_only, &[&public]).unwrap();
+        assert!(view.reuses_module_constant_arrays(&public_view).unwrap());
+        view.header.base_addr = base;
+        assert!(!view.reuses_module_constant_arrays(&public_view).unwrap());
+    }
+
+    #[test]
     fn companion_capture_faults_identify_the_dependency_object_address() {
         let base = format::REGION_ALIGN as u64;
         let mut public = empty_module(base);
@@ -1733,6 +2029,14 @@ mod dependency_address_dispatch_tests {
             .unwrap()
             .extension_payloads(WalkBudget::default(), 1024)
             .unwrap_err();
+        assert_eq!(
+            OleanView::parse_with_dependencies(&private, &[&public])
+                .unwrap()
+                .selected_extension_payloads(WalkBudget::default(), 1024, |_| false)
+                .unwrap_err(),
+            error,
+            "omitting all payloads still audits unreachable dependency objects"
+        );
         assert!(
             matches!(error, RegionError::NonPersistentRc { offset, rc: 1 } if offset == base + object as u64)
         );
@@ -1764,6 +2068,53 @@ mod dependency_address_dispatch_tests {
         sidecar_view
             .walk(WalkBudget::default())
             .expect("reachable walk");
+    }
+
+    /// The shared full-surface audit of a sidecar runs in the sidecar's real
+    /// dependency address space: a stored pointer into the public region is in
+    /// bounds there and only there, and nothing else about the law moves.
+    #[test]
+    fn sidecar_shared_audit_resolves_pointers_in_the_dependency_address_space() {
+        let public_base = format::REGION_ALIGN as u64;
+        let sidecar_base = public_base * 2;
+        let public = empty_module(public_base);
+        let public_view = OleanView::parse(&public).expect("public");
+        let public_root = public_view.root_ptr().expect("public root word");
+        let mut sidecar = empty_module(sidecar_base);
+        let root_word = OleanView::parse(&sidecar).expect("sidecar").payload_offset;
+        sidecar[root_word..root_word + 8].copy_from_slice(&public_root.to_le_bytes());
+
+        assert!(
+            matches!(
+                OleanView::parse(&sidecar).unwrap().shared_audit(),
+                Err(RegionError::PtrOutOfBounds { ptr, .. }) if ptr == public_root
+            ),
+            "standalone, the sidecar's pointer into the public region is out of bounds"
+        );
+        let chained = OleanView::parse_with_dependencies(&sidecar, &[&public]).expect("sidecar");
+        let report = chained
+            .shared_audit()
+            .expect("in the dependency address space the same pointer is in bounds");
+        assert_eq!(report.root, public_root);
+        public_view
+            .shared_audit()
+            .expect("the dependency itself still audits standalone");
+
+        let past_public = public_view
+            .header
+            .base_addr
+            .checked_add((public_view.payload_offset + public_view.payload_len) as u64)
+            .unwrap();
+        sidecar[root_word..root_word + 8].copy_from_slice(&past_public.to_le_bytes());
+        assert!(
+            matches!(
+                OleanView::parse_with_dependencies(&sidecar, &[&public])
+                    .unwrap()
+                    .shared_audit(),
+                Err(RegionError::PtrOutOfBounds { ptr, .. }) if ptr == past_public
+            ),
+            "one word past the dependency payload is still out of bounds"
+        );
     }
 
     #[test]
@@ -1806,5 +2157,66 @@ mod dependency_address_dispatch_tests {
 
         assert!(sidecar_view.object_precedes(first, second));
         assert!(!sidecar_view.object_precedes(second, first));
+    }
+
+    #[test]
+    fn near_u64_max_dependency_object_returns_truncated_never_overflows() {
+        // Place a valid 64 KiB-aligned dependency right below u64::MAX so an
+        // object sits at 0xffff_ffff_ffff_fff0 (8 bytes before end). Before
+        // checked offset arithmetic, `off + 16` in `read_name` panicked in
+        // debug builds and wrapped around u64::MAX in release builds.
+        let dep_base: u64 = 0xffff_ffff_ffff_0000;
+        let mut dep = empty_module(dep_base);
+        dep.resize(0xfff8, 0);
+        // Write a Name.str header (rc=0, cs_sz=32, other=2, tag=1) at 0xfff0.
+        let hdr_word: u64 = ((1u64 << 24) | (2u64 << 16) | 32u64) << 32;
+        dep[0xfff0..0xfff8].copy_from_slice(&hdr_word.to_le_bytes());
+
+        let sidecar = empty_module(format::REGION_ALIGN as u64 * 2);
+        let view = OleanView::parse_with_dependencies(&sidecar, &[&dep]).expect("sidecar");
+        let mut budget = DecodeBudget::new(WalkBudget::default());
+        let err = view
+            .read_name(0xffff_ffff_ffff_fff0, &mut budget)
+            .expect_err("truncated Name.str near u64::MAX must refuse cleanly");
+        assert!(
+            matches!(err, RegionError::Truncated { .. }),
+            "expected Truncated, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_array_and_string_with_capacity_past_eof_are_refused() {
+        let base = format::REGION_ALIGN as u64;
+        let mut module = empty_module(base);
+        let view = OleanView::parse(&module).expect("valid empty module");
+        let arrays = view.module_arrays().expect("arrays");
+        // Corrupt the empty `constNames` array's capacity (offset +16) to a
+        // huge value past EOF while keeping size == 0.
+        let cap_off = (arrays.const_names.0 + 16) as usize;
+        module[cap_off..cap_off + 8].copy_from_slice(&1_000_000u64.to_le_bytes());
+        let corrupted = OleanView::parse(&module).expect("header still valid");
+        assert!(
+            corrupted.walk(WalkBudget::default()).is_err(),
+            "walk must reject TAG_ARRAY whose capacity runs past EOF"
+        );
+        assert!(
+            corrupted.module_arrays().is_err(),
+            "array_view must reject TAG_ARRAY whose capacity runs past EOF"
+        );
+
+        // Also craft a TAG_STRING with valid size=1 (NUL) but capacity=1_000_000 past EOF.
+        let mut str_mod = empty_module(base);
+        let str_off = str_mod.len();
+        let str_hdr: u64 = (u64::from(abi::TAG_STRING) << 24 | 1u64) << 32;
+        str_mod.extend_from_slice(&str_hdr.to_le_bytes()); // header (rc=0)
+        str_mod.extend_from_slice(&1u64.to_le_bytes()); // size = 1
+        str_mod.extend_from_slice(&1_000_000u64.to_le_bytes()); // capacity past EOF
+        str_mod.extend_from_slice(&0u64.to_le_bytes()); // m_length = 0 scalars
+        str_mod.extend_from_slice(&[0u8; 8]); // NUL terminator + padding
+        let str_view = OleanView::parse(&str_mod).expect("header valid");
+        assert!(
+            str_view.check_string(str_off as u64).is_err(),
+            "check_string must reject TAG_STRING whose capacity runs past EOF"
+        );
     }
 }

@@ -1,0 +1,281 @@
+//! Named, closed candidates for let-rec/where helpers. No environment mutation.
+//! The inlined owner remains the same checked term; these independently checked
+//! closures expose the pin's owner.helper source interface after admission.
+use super::*;
+use fln_syntax::source::{ByteSpan, SourceInfo};
+use std::collections::HashMap;
+
+pub(in crate::source) const MAX_LIFTED_FUNCTIONS: usize = 256;
+
+/// A compiler-issued matrix row and a real source identifier within it. Neither
+/// matching names nor synthetic/default positions identify one declaration.
+#[derive(Clone, PartialEq, Eq)]
+struct Origin {
+    row: Name,
+    identifier: ByteSpan,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::source) struct Lifting {
+    pub parent: Option<Name>,
+    /// The typed self of the initial ordinary let-rec candidate. Delayed
+    /// notation may omit this provisional capture only while retaining an
+    /// independent obligation that its eventual value does not read it.
+    pub active_local_self: Option<FVarId>,
+    names: HashSet<Name>,
+    origins: HashMap<Name, Origin>,
+    matrix_rows: HashSet<Name>,
+    pub active_matrix_row: Option<Name>,
+    pub(super) closed: Vec<Closed>,
+}
+
+#[derive(Clone)]
+pub(super) struct Closed {
+    pub name: Name,
+    pub term: Typed,
+    pub context: LocalContext,
+}
+
+impl Lifting {
+    pub fn roots(&self) -> impl Iterator<Item = Expr> + '_ {
+        self.closed
+            .iter()
+            .flat_map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
+    }
+}
+
+impl Context {
+    pub(in crate::source) fn register_local_function_row(
+        &mut self,
+        row: &Name,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.tick()?;
+        self.local_function_lifting.matrix_rows.insert(row.clone());
+        Ok(())
+    }
+
+    pub(in crate::source) fn enter_local_function_row(&mut self, row: &Name) -> Option<Name> {
+        let row = self
+            .local_function_lifting
+            .matrix_rows
+            .contains(row)
+            .then(|| row.clone());
+        std::mem::replace(&mut self.local_function_lifting.active_matrix_row, row)
+    }
+
+    pub(super) fn reserve_local_function_name(
+        &mut self,
+        short: &Name,
+        identifier: &Syntax,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        self.tick()?;
+        // An enclosing structural/well-founded lowering may elaborate the
+        // same source twice and specialize it to private recursion callbacks.
+        // Those compiler-local closures retain the existing inline behavior;
+        // they are not a sound owner.helper interface without closure of the
+        // enclosing recursive group. Do not publish a specialized impostor.
+        if self.recursion.is_some()
+            || self.well_founded.is_some()
+            || self.mutual_structural_member.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(parent) = &self.local_function_lifting.parent else {
+            return Ok(None);
+        };
+        let mut name = parent.append_core(short);
+        if self.collect_partial_locals() && self.auxiliary_declarations_are_private() {
+            let user = self.auxiliary_user_name(&name)?;
+            name = self.source_scope.private_name(&user);
+        }
+        let origin = if self.collect_partial_locals()
+            && let Some(row) = self.local_function_lifting.active_matrix_row.clone()
+            && let Syntax::Ident {
+                info: SourceInfo::Original { pos, end_pos, .. },
+                ..
+            } = identifier
+            && pos < end_pos
+        {
+            Some(Origin {
+                row,
+                identifier: ByteSpan::new(*pos, *end_pos)
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?,
+            })
+        } else {
+            None
+        };
+        let repeated = self.local_function_lifting.names.contains(&name);
+        if self.txn.env.contains(&name)
+            || repeated
+                && !origin.as_ref().is_some_and(|origin| {
+                    self.local_function_lifting.origins.get(&name) == Some(origin)
+                })
+        {
+            return Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "a fresh local recursive declaration name",
+            });
+        }
+        if !repeated {
+            if self.local_function_lifting.names.len() >= MAX_LIFTED_FUNCTIONS {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            self.local_function_lifting.names.insert(name.clone());
+            if let Some(origin) = origin {
+                self.local_function_lifting
+                    .origins
+                    .insert(name.clone(), origin);
+            }
+        }
+        Ok(Some(name))
+    }
+
+    pub(in crate::source) fn lift_local_functions(
+        &mut self,
+        owner: &Declaration,
+    ) -> Result<Vec<Declaration>, NatDefinitionElabError> {
+        let safety = match owner {
+            Declaration::Defn(value) => value.safety,
+            Declaration::Thm(_) | Declaration::Opaque(_) | Declaration::Axiom(_) => {
+                DefinitionSafety::Safe
+            }
+            _ if self.local_function_lifting.closed.is_empty() => return Ok(Vec::new()),
+            _ => {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "local helper lifting for an independently checked declaration",
+                });
+            }
+        };
+        let closed = std::mem::take(&mut self.local_function_lifting.closed);
+        let mut result = Vec::new();
+        for Closed {
+            name,
+            term,
+            context,
+        } in closed
+        {
+            self.tick()?;
+            let mut term = self.finish(term)?;
+            // Instance synthesis in the continuation can reveal captures that
+            // were absent when the opaque local value was first produced.
+            // Recompute transitive captures against its exact saved telescope.
+            let mut reads = self.elimination_reads(&term.value)?;
+            reads.extend(self.elimination_reads(&term.type_)?);
+            let mut captures = Vec::new();
+            for local in context.decls().iter().rev() {
+                self.tick()?;
+                if reads.contains(&local.id) {
+                    let domain = self.instantiate(&local.type_)?;
+                    reads.extend(self.elimination_reads(&domain)?);
+                    if let Some(value) = &local.value {
+                        let value = self.instantiate(value)?;
+                        reads.extend(self.elimination_reads(&value)?);
+                    }
+                    captures.push(local.clone());
+                }
+            }
+            for local in captures {
+                self.tick()?;
+                let domain = self.instantiate(&local.type_)?;
+                term.value = Expr::lam(
+                    local.user_name.clone(),
+                    domain.clone(),
+                    term.value
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    local.binder_info,
+                );
+                term.type_ = Expr::forall_e(
+                    local.user_name,
+                    domain,
+                    term.type_
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    local.binder_info,
+                );
+            }
+            if term.value.has_fvar()
+                || term.type_.has_fvar()
+                || term.value.has_loose_bvars()
+                || term.type_.has_loose_bvars()
+            {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            // Explicit parameters belong to the owner, not every helper.
+            // An unused owner universe must not force an unused-helper error.
+            let explicit = self.explicit_levels;
+            self.explicit_levels = 0;
+            let level_params = self.declaration_levels(&[term.type_.clone(), term.value.clone()]);
+            self.explicit_levels = explicit;
+            let level_params = level_params?;
+            let base = ConstantVal {
+                name: name.clone(),
+                level_params,
+                type_: term.type_,
+            };
+            let sort = self
+                .known_type(&base.type_)?
+                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            let proof = matches!(self.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_always_zero());
+            if proof && safety == DefinitionSafety::Safe {
+                result.push(Declaration::Thm(fln_env::constants::TheoremVal {
+                    base,
+                    value: term.value,
+                    all: vec![name],
+                }));
+            } else {
+                result.push(Declaration::Defn(DefinitionVal {
+                    base,
+                    value: term.value,
+                    hints: ReducibilityHints::Regular(1),
+                    safety,
+                    all: vec![name],
+                }));
+            }
+        }
+        // Admit `<f>._sunfold` beside every non-Prop-typed safe structurally recursive
+        // definition (`Lean/Elab/PreDefinition/Structural/SmartUnfolding.lean:66-74`),
+        // after the owner itself has been admitted so self-calls resolve against `f`.
+        if let Declaration::Defn(definition) = owner
+            && definition.safety == DefinitionSafety::Safe
+            && !self
+                .txn
+                .env
+                .contains(&Name::str(definition.base.name.clone(), "_sunfold"))
+        {
+            let is_prop_type = self
+                .known_type(&definition.base.type_)
+                .ok()
+                .flatten()
+                .and_then(|sort| self.whnf(&sort).ok())
+                .is_some_and(
+                    |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
+                );
+            if !is_prop_type
+                && let Some(sunfold) =
+                    super::super::recursion::structural_smart_unfolding(&self.txn.env, definition)
+            {
+                result.push(Declaration::Defn(sunfold));
+            }
+        }
+        // A course-of-values definition's executable companion is admitted after every
+        // lifted helper its original body may call.
+        if let Declaration::Defn(definition) = owner
+            && definition.safety == DefinitionSafety::Safe
+            && self.course_definitions.contains(&definition.base.name)
+            && !self
+                .txn
+                .env
+                .contains(&Name::str(definition.base.name.clone(), "_unsafe_rec"))
+            && let Some(companion) = super::super::recursion::structural_companion(definition)
+        {
+            result.push(Declaration::Mutual(vec![companion]));
+        }
+        if let Declaration::Defn(definition) = owner
+            && definition.safety == DefinitionSafety::Safe
+            && let Some(companion) = self.close_well_founded_executable(definition)?
+        {
+            result.push(Declaration::Mutual(vec![companion]));
+        }
+        Ok(result)
+    }
+}

@@ -2,12 +2,14 @@
 //!
 //! Substitution is simultaneous: a parameter found in the subject is replaced by
 //! the corresponding value, but parameters inside replacement values are copied
-//! verbatim. That is the KR-105 operation needed before the checker can unfold a
-//! declaration without borrowing K1's heap nodes or substitution implementation.
+//! verbatim. Changed maximum ancestors use the pin's smart constructors; the
+//! untouched subject is not normalized. That is the KR-105 operation needed
+//! before unfolding without borrowing K1's nodes or substitution implementation.
 
-use std::collections::BTreeMap;
+mod reachable;
 
 use crate::term::{TermBudget, TermLimit, TermStop};
+use crate::whnf::memo::{FastHashMap, FastHashSet};
 use crate::wire::{
     ExprId, ExprNode, LevelId, LevelNode, WireExpr, WireLevel, WireName, expression_owned_units,
     level_owned_units, usize_units,
@@ -149,11 +151,24 @@ impl<'a> Control<'a> {
     }
 }
 
-enum LevelPlan {
-    Ready(LevelNode),
-    Parameter,
-    Meta,
-    Replacement(usize),
+#[derive(Clone, Copy)]
+struct MappedLevel {
+    root: LevelId,
+    changed: bool,
+}
+
+enum BuiltLevel {
+    Existing(LevelId),
+    Fresh(LevelNode),
+}
+
+#[derive(Clone, Copy)]
+struct LevelFacts {
+    /// Identity of the literal structure, never of a normalized/equivalent level.
+    identity: LevelId,
+    base: LevelId,
+    offset: u32,
+    nonzero: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -188,12 +203,30 @@ impl<'a> ReplacementValues<'a> {
     }
 }
 
+enum ParamLookup<'a> {
+    Small(&'a [WireName]),
+    Map(FastHashMap<&'a WireName, usize>),
+}
+
+impl<'a> ParamLookup<'a> {
+    #[inline]
+    fn get(&self, name: &WireName) -> Option<usize> {
+        match self {
+            Self::Small(params) => params.iter().position(|p| p == name),
+            Self::Map(map) => map.get(name).copied(),
+        }
+    }
+}
+
 struct Instantiator<'a, 'c> {
-    parameters: BTreeMap<&'a WireName, usize>,
+    parameters: ParamLookup<'a>,
     values: ReplacementValues<'a>,
     control: Control<'c>,
     levels: Vec<LevelNode>,
-    replacement_maps: Vec<Option<Vec<LevelId>>>,
+    level_facts: Vec<LevelFacts>,
+    level_identities: FastHashMap<LevelNode, LevelId>,
+    /// Each replacement's copied root, once copied.
+    replacement_maps: Vec<Option<LevelId>>,
 }
 
 impl<'a, 'c> Instantiator<'a, 'c> {
@@ -211,16 +244,31 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         }
 
         let mut control = Control::new(budget, cancelled);
-        let mut lookup = BTreeMap::new();
-        for (index, parameter) in parameters.iter().enumerate() {
-            control.step(index)?;
-            if let Some(first) = lookup.insert(parameter, index) {
-                return Ok(Err(InstantiationRefusal::DuplicateParameter {
-                    first,
-                    second: index,
-                }));
+        let lookup = if parameters.len() <= 8 {
+            for (index, parameter) in parameters.iter().enumerate() {
+                control.step(index)?;
+                if let Some(first) = parameters[..index].iter().position(|p| p == parameter) {
+                    return Ok(Err(InstantiationRefusal::DuplicateParameter {
+                        first,
+                        second: index,
+                    }));
+                }
             }
-        }
+            ParamLookup::Small(parameters)
+        } else {
+            let mut map = FastHashMap::default();
+            map.reserve(parameters.len());
+            for (index, parameter) in parameters.iter().enumerate() {
+                control.step(index)?;
+                if let Some(first) = map.insert(parameter, index) {
+                    return Ok(Err(InstantiationRefusal::DuplicateParameter {
+                        first,
+                        second: index,
+                    }));
+                }
+            }
+            ParamLookup::Map(map)
+        };
 
         let mut replacement_maps = Vec::new();
         replacement_maps.resize_with(values.len(), || None);
@@ -229,16 +277,19 @@ impl<'a, 'c> Instantiator<'a, 'c> {
             values,
             control,
             levels: Vec::new(),
+            level_facts: Vec::new(),
+            level_identities: FastHashMap::default(),
             replacement_maps,
         }))
     }
 
+    #[cfg(test)]
     fn prior_level(
-        mapping: &[LevelId],
+        mapping: &[MappedLevel],
         input: InstantiationInput,
         parent: usize,
         child: LevelId,
-    ) -> Result<LevelId, Halt> {
+    ) -> Result<MappedLevel, Halt> {
         if child.index() >= parent {
             return Err(Halt::Fault(InstantiationFault::NonBackwardLevelReference {
                 input,
@@ -260,8 +311,136 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         self.control.admit_arena_node(observed, at)?;
         let id = LevelId::from_index(self.levels.len())
             .ok_or_else(|| self.control.arena_nodes(observed, at))?;
+        // The output stays a literal arena. These auxiliary identities make
+        // structural comparisons and successor/nonzero queries constant-time
+        // without repeatedly traversing shared or deep universe subterms.
+        let (key, successor, nonzero) = match &node {
+            LevelNode::Succ(child) => {
+                let facts = self.facts(*child)?;
+                (
+                    LevelNode::Succ(facts.identity),
+                    // The u32 arena ceiling bounds every successor chain.
+                    Some((facts.base, facts.offset.saturating_add(1))),
+                    true,
+                )
+            }
+            LevelNode::Max(left, right) => {
+                let left = self.facts(*left)?;
+                let right = self.facts(*right)?;
+                (
+                    LevelNode::Max(left.identity, right.identity),
+                    None,
+                    left.nonzero || right.nonzero,
+                )
+            }
+            LevelNode::IMax(left, right) => {
+                let left = self.facts(*left)?;
+                let right = self.facts(*right)?;
+                (
+                    LevelNode::IMax(left.identity, right.identity),
+                    None,
+                    right.nonzero,
+                )
+            }
+            _ => (node.clone(), None, false),
+        };
+        let identity = *self.level_identities.entry(key).or_insert(id);
+        let (base, offset) = successor.unwrap_or((identity, 0));
         self.levels.push(node);
+        self.level_facts.push(LevelFacts {
+            identity,
+            base,
+            offset,
+            nonzero,
+        });
         Ok(id)
+    }
+
+    fn facts(&self, id: LevelId) -> Result<LevelFacts, Halt> {
+        self.level_facts.get(id.index()).copied().ok_or(Halt::Fault(
+            InstantiationFault::MissingLevel {
+                input: InstantiationInput::Subject,
+                index: id.index(),
+            },
+        ))
+    }
+
+    fn node(&self, id: LevelId) -> Result<&LevelNode, Halt> {
+        self.levels
+            .get(id.index())
+            .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
+                input: InstantiationInput::Subject,
+                index: id.index(),
+            }))
+    }
+
+    fn is_zero(&self, id: LevelId) -> Result<bool, Halt> {
+        Ok(matches!(self.node(id)?, LevelNode::Zero))
+    }
+
+    /// The pin's mk_max, not its universe normalizer. In particular, absorption
+    /// inspects only immediate Max children and equality is purely structural.
+    fn rebuild_max(&self, left: LevelId, right: LevelId) -> Result<BuiltLevel, Halt> {
+        let l = self.facts(left)?;
+        let r = self.facts(right)?;
+        if self.is_zero(l.base)? && self.is_zero(r.base)? {
+            return Ok(BuiltLevel::Existing(if l.offset >= r.offset {
+                left
+            } else {
+                right
+            }));
+        }
+        if l.identity == r.identity || self.is_zero(right)? {
+            return Ok(BuiltLevel::Existing(left));
+        }
+        if self.is_zero(left)? {
+            return Ok(BuiltLevel::Existing(right));
+        }
+        if let LevelNode::Max(a, b) = self.node(right)?
+            && (self.facts(*a)?.identity == l.identity || self.facts(*b)?.identity == l.identity)
+        {
+            return Ok(BuiltLevel::Existing(right));
+        }
+        if let LevelNode::Max(a, b) = self.node(left)?
+            && (self.facts(*a)?.identity == r.identity || self.facts(*b)?.identity == r.identity)
+        {
+            return Ok(BuiltLevel::Existing(left));
+        }
+        if l.base == r.base {
+            return Ok(BuiltLevel::Existing(if l.offset > r.offset {
+                left
+            } else {
+                right
+            }));
+        }
+        Ok(BuiltLevel::Fresh(LevelNode::Max(left, right)))
+    }
+
+    /// update_max invokes these constructors only after a child changes.
+    /// Replacement levels are already values and must not enter this route.
+    /// Authority: vendor/lean4-src/src/kernel/level.cpp, mk_max/mk_imax and
+    /// update_max/instantiate. No implementation is shared with the primary.
+    fn rebuild(&self, node: LevelNode) -> Result<BuiltLevel, Halt> {
+        match node {
+            LevelNode::Max(left, right) => self.rebuild_max(left, right),
+            LevelNode::IMax(left, right) => {
+                let l = self.facts(left)?;
+                let r = self.facts(right)?;
+                if r.nonzero {
+                    self.rebuild_max(left, right)
+                } else if self.is_zero(right)?
+                    || self.is_zero(left)?
+                    || (l.offset == 1 && self.is_zero(l.base)?)
+                {
+                    Ok(BuiltLevel::Existing(right))
+                } else if l.identity == r.identity {
+                    Ok(BuiltLevel::Existing(left))
+                } else {
+                    Ok(BuiltLevel::Fresh(LevelNode::IMax(left, right)))
+                }
+            }
+            _ => Ok(BuiltLevel::Fresh(node)),
+        }
     }
 
     fn replacement_root(&self, index: usize) -> Result<LevelId, Halt> {
@@ -280,196 +459,142 @@ impl<'a, 'c> Instantiator<'a, 'c> {
             }))
     }
 
+    /// Copy the level a replacement's root denotes into the output, once per
+    /// replacement. Only the root's own subtree is walked: the arena it lives in
+    /// may hold many other levels (a WHNF cursor's shared arena does), and
+    /// copying them all made every instantiation cost that whole arena.
     fn copy_replacement(&mut self, value_index: usize) -> Result<LevelId, Halt> {
+        if let Some(mapped) = self.replacement_maps.get(value_index).copied().flatten() {
+            return Ok(mapped);
+        }
         let root = self.replacement_root(value_index)?;
-        if let Some(mapping) = self
-            .replacement_maps
-            .get(value_index)
-            .and_then(Option::as_ref)
-        {
-            return mapping.get(root.index()).copied().ok_or(Halt::Fault(
-                InstantiationFault::MissingLevel {
-                    input: InstantiationInput::Replacement { index: value_index },
-                    index: root.index(),
-                },
-            ));
-        }
-
+        let nodes = self.replacement_nodes(value_index)?;
         let input = InstantiationInput::Replacement { index: value_index };
-        let source_len = self.replacement_nodes(value_index)?.len();
-        let mut mapping = Vec::new();
-        for index in 0..source_len {
-            self.control.step(index)?;
-            let (plan, units) = {
-                let node = self
-                    .replacement_nodes(value_index)?
-                    .get(index)
-                    .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
-                        input,
-                        index,
-                    }))?;
-                let plan = match node {
-                    LevelNode::Zero => LevelPlan::Ready(LevelNode::Zero),
-                    LevelNode::Succ(child) => LevelPlan::Ready(LevelNode::Succ(Self::prior_level(
-                        &mapping, input, index, *child,
-                    )?)),
-                    LevelNode::Max(left, right) => LevelPlan::Ready(LevelNode::Max(
-                        Self::prior_level(&mapping, input, index, *left)?,
-                        Self::prior_level(&mapping, input, index, *right)?,
-                    )),
-                    LevelNode::IMax(left, right) => LevelPlan::Ready(LevelNode::IMax(
-                        Self::prior_level(&mapping, input, index, *left)?,
-                        Self::prior_level(&mapping, input, index, *right)?,
-                    )),
-                    LevelNode::Parameter(_) => LevelPlan::Parameter,
-                    LevelNode::Meta(_) => LevelPlan::Meta,
-                };
-                (plan, level_owned_units(node))
+        let missing = |index| Halt::Fault(InstantiationFault::MissingLevel { input, index });
+        let mut mapping: FastHashMap<usize, LevelId> = FastHashMap::default();
+        let mut work = vec![(root.index(), false)];
+        while let Some((index, built)) = work.pop() {
+            if mapping.contains_key(&index) {
+                continue;
+            }
+            let node = nodes.get(index).ok_or_else(|| missing(index))?;
+            let children = match node {
+                LevelNode::Succ(child) => [Some(*child), None],
+                LevelNode::Max(left, right) | LevelNode::IMax(left, right) => {
+                    [Some(*left), Some(*right)]
+                }
+                LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_) => [None, None],
             };
-            self.control.output(units, index)?;
-            let node = match plan {
-                LevelPlan::Ready(node) => node,
-                LevelPlan::Parameter => {
-                    let LevelNode::Parameter(name) = self
-                        .replacement_nodes(value_index)?
-                        .get(index)
-                        .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
+            if !built {
+                self.control.step(index)?;
+                work.push((index, true));
+                for child in children.into_iter().flatten() {
+                    if child.index() >= index {
+                        return Err(Halt::Fault(InstantiationFault::NonBackwardLevelReference {
                             input,
-                            index,
-                        }))?
-                    else {
-                        return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                            input,
-                            index,
+                            parent: index,
+                            child: child.index(),
                         }));
-                    };
-                    LevelNode::Parameter(name.clone())
+                    }
+                    work.push((child.index(), false));
                 }
-                LevelPlan::Meta => {
-                    let LevelNode::Meta(name) = self
-                        .replacement_nodes(value_index)?
-                        .get(index)
-                        .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
-                            input,
-                            index,
-                        }))?
-                    else {
-                        return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                            input,
-                            index,
-                        }));
-                    };
-                    LevelNode::Meta(name.clone())
-                }
-                LevelPlan::Replacement(_) => {
-                    return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                        input,
-                        index,
-                    }));
-                }
+                continue;
+            }
+            let mapped = |child: &LevelId| {
+                mapping
+                    .get(&child.index())
+                    .copied()
+                    .ok_or_else(|| missing(child.index()))
             };
-            let id = self.push_level(node, index)?;
-            mapping.push(id);
+            let copied = match node {
+                LevelNode::Zero => LevelNode::Zero,
+                LevelNode::Succ(child) => LevelNode::Succ(mapped(child)?),
+                LevelNode::Max(left, right) => LevelNode::Max(mapped(left)?, mapped(right)?),
+                LevelNode::IMax(left, right) => LevelNode::IMax(mapped(left)?, mapped(right)?),
+                LevelNode::Parameter(name) => LevelNode::Parameter(name.clone()),
+                LevelNode::Meta(name) => LevelNode::Meta(name.clone()),
+            };
+            self.control.output(level_owned_units(node), index)?;
+            let id = self.push_level(copied, index)?;
+            mapping.insert(index, id);
         }
 
-        let mapped_root = mapping.get(root.index()).copied().ok_or(Halt::Fault(
-            InstantiationFault::MissingLevel {
-                input,
-                index: root.index(),
-            },
-        ))?;
+        let mapped_root = mapping
+            .get(&root.index())
+            .copied()
+            .ok_or_else(|| missing(root.index()))?;
         let Some(slot) = self.replacement_maps.get_mut(value_index) else {
             return Err(Halt::Fault(InstantiationFault::MissingReplacement {
                 index: value_index,
             }));
         };
-        *slot = Some(mapping);
+        *slot = Some(mapped_root);
         Ok(mapped_root)
     }
 
+    #[cfg(test)]
     fn map_subject_levels(&mut self, source: &[LevelNode]) -> Result<Vec<LevelId>, Halt> {
         let input = InstantiationInput::Subject;
         let mut mapping = Vec::new();
         for index in 0..source.len() {
             self.control.step(index)?;
-            let plan = {
-                let node =
-                    source
-                        .get(index)
-                        .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
-                            input,
-                            index,
-                        }))?;
-                match node {
-                    LevelNode::Zero => LevelPlan::Ready(LevelNode::Zero),
-                    LevelNode::Succ(child) => LevelPlan::Ready(LevelNode::Succ(Self::prior_level(
-                        &mapping, input, index, *child,
-                    )?)),
-                    LevelNode::Max(left, right) => LevelPlan::Ready(LevelNode::Max(
-                        Self::prior_level(&mapping, input, index, *left)?,
-                        Self::prior_level(&mapping, input, index, *right)?,
-                    )),
-                    LevelNode::IMax(left, right) => LevelPlan::Ready(LevelNode::IMax(
-                        Self::prior_level(&mapping, input, index, *left)?,
-                        Self::prior_level(&mapping, input, index, *right)?,
-                    )),
-                    LevelNode::Parameter(name) => self
-                        .parameters
-                        .get(name)
-                        .copied()
-                        .map(LevelPlan::Replacement)
-                        .unwrap_or(LevelPlan::Parameter),
-                    LevelNode::Meta(_) => LevelPlan::Meta,
-                }
-            };
-
-            if let LevelPlan::Replacement(value_index) = plan {
-                mapping.push(self.copy_replacement(value_index)?);
+            let node = source
+                .get(index)
+                .ok_or(Halt::Fault(InstantiationFault::MissingLevel {
+                    input,
+                    index,
+                }))?;
+            if let LevelNode::Parameter(name) = node
+                && let Some(value_index) = self.parameters.get(name)
+            {
+                mapping.push(MappedLevel {
+                    root: self.copy_replacement(value_index)?,
+                    // This API carries replacement values, not the pin's
+                    // cross-input allocation identity. Selecting a binding
+                    // rebuilds its ancestor path even for an equal structure.
+                    changed: true,
+                });
                 continue;
             }
-
-            let units = level_owned_units(source.get(index).ok_or(Halt::Fault(
-                InstantiationFault::MissingLevel { input, index },
-            ))?);
-            self.control.output(units, index)?;
-            let node =
-                match plan {
-                    LevelPlan::Ready(node) => node,
-                    LevelPlan::Parameter => {
-                        let LevelNode::Parameter(name) = source.get(index).ok_or(Halt::Fault(
-                            InstantiationFault::MissingLevel { input, index },
-                        ))?
-                        else {
-                            return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                                input,
-                                index,
-                            }));
-                        };
-                        LevelNode::Parameter(name.clone())
-                    }
-                    LevelPlan::Meta => {
-                        let LevelNode::Meta(name) = source.get(index).ok_or(Halt::Fault(
-                            InstantiationFault::MissingLevel { input, index },
-                        ))?
-                        else {
-                            return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                                input,
-                                index,
-                            }));
-                        };
-                        LevelNode::Meta(name.clone())
-                    }
-                    LevelPlan::Replacement(_) => {
-                        return Err(Halt::Fault(InstantiationFault::MissingLevel {
-                            input,
-                            index,
-                        }));
-                    }
-                };
-            let id = self.push_level(node, index)?;
-            mapping.push(id);
+            let (mapped, changed) = match node {
+                LevelNode::Succ(child) => {
+                    let child = Self::prior_level(&mapping, input, index, *child)?;
+                    (LevelNode::Succ(child.root), child.changed)
+                }
+                LevelNode::Max(left, right) | LevelNode::IMax(left, right) => {
+                    let left = Self::prior_level(&mapping, input, index, *left)?;
+                    let right = Self::prior_level(&mapping, input, index, *right)?;
+                    let mapped = if matches!(node, LevelNode::Max(..)) {
+                        LevelNode::Max(left.root, right.root)
+                    } else {
+                        LevelNode::IMax(left.root, right.root)
+                    };
+                    (mapped, left.changed || right.changed)
+                }
+                _ => {
+                    self.control.output(level_owned_units(node), index)?;
+                    mapping.push(MappedLevel {
+                        root: self.push_level(node.clone(), index)?,
+                        changed: false,
+                    });
+                    continue;
+                }
+            };
+            let built = if changed {
+                self.rebuild(mapped)?
+            } else {
+                BuiltLevel::Fresh(mapped)
+            };
+            let root = match built {
+                BuiltLevel::Existing(root) => root,
+                BuiltLevel::Fresh(mapped) => {
+                    self.control.output(level_owned_units(node), index)?;
+                    self.push_level(mapped, index)?
+                }
+            };
+            mapping.push(MappedLevel { root, changed });
         }
-        Ok(mapping)
+        Ok(mapping.into_iter().map(|mapped| mapped.root).collect())
     }
 
     fn validate_child(parent: usize, child: ExprId) -> Result<(), Halt> {
@@ -519,6 +644,7 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         }
     }
 
+    #[cfg(test)]
     fn copy_expressions(
         &mut self,
         term: &WireExpr,
@@ -527,21 +653,14 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         let mut nodes = Vec::new();
         for index in 0..term.nodes().len() {
             self.control.step(index)?;
-            let units = {
-                let node = term
-                    .nodes()
-                    .get(index)
-                    .ok_or(Halt::Fault(InstantiationFault::MissingExpression { index }))?;
-                Self::validate_expression(index, node)?;
-                expression_owned_units(node)
-            };
-            self.control.output(units, index)?;
-
             let source = term
                 .nodes()
                 .get(index)
-                .cloned()
                 .ok_or(Halt::Fault(InstantiationFault::MissingExpression { index }))?;
+            Self::validate_expression(index, source)?;
+            let units = expression_owned_units(source);
+            self.control.output(units, index)?;
+
             let node = match source {
                 ExprNode::Sort { level } => ExprNode::Sort {
                     level: level_map.get(level.index()).copied().ok_or(Halt::Fault(
@@ -552,8 +671,8 @@ impl<'a, 'c> Instantiator<'a, 'c> {
                     ))?,
                 },
                 ExprNode::Constant { name, levels } => {
-                    let mut mapped = Vec::new();
-                    for level in levels {
+                    let mut mapped = crate::wire::SmallLevels::with_capacity(levels.len());
+                    for &level in levels {
                         mapped.push(level_map.get(level.index()).copied().ok_or(Halt::Fault(
                             InstantiationFault::MissingLevel {
                                 input: InstantiationInput::Subject,
@@ -562,11 +681,11 @@ impl<'a, 'c> Instantiator<'a, 'c> {
                         ))?);
                     }
                     ExprNode::Constant {
-                        name,
+                        name: name.clone(),
                         levels: mapped,
                     }
                 }
-                node => node,
+                other => other.clone(),
             };
 
             let observed = usize_units(nodes.len()).saturating_add(1);
@@ -605,18 +724,13 @@ pub fn instantiate_level_parameters_with(
         Ok(Err(refusal)) => return InstantiationOutcome::Refused(refusal),
         Err(halt) => return halted(halt),
     };
-    let mapping = match instantiator.map_subject_levels(level.nodes()) {
-        Ok(mapping) => mapping,
+    let root = match instantiator.map_subject_root(
+        level.nodes(),
+        level.root(),
+        &mut FastHashMap::default(),
+    ) {
+        Ok(root) => root,
         Err(halt) => return halted(halt),
-    };
-    let root = match mapping.get(level.root().index()).copied() {
-        Some(root) => root,
-        None => {
-            return InstantiationOutcome::InternalFault(InstantiationFault::MissingLevel {
-                input: InstantiationInput::Subject,
-                index: level.root().index(),
-            });
-        }
     };
     InstantiationOutcome::Complete(WireLevel::from_parts(instantiator.levels, root))
 }
@@ -678,25 +792,17 @@ fn instantiate_term_from_values_with(
         Ok(Err(refusal)) => return InstantiationOutcome::Refused(refusal),
         Err(halt) => return halted(halt),
     };
-    let level_map = match instantiator.map_subject_levels(term.levels()) {
-        Ok(mapping) => mapping,
+    let (nodes, root) = match instantiator.copy_subject_root(term) {
+        Ok(result) => result,
         Err(halt) => return halted(halt),
     };
-    let nodes = match instantiator.copy_expressions(term, &level_map) {
-        Ok(nodes) => nodes,
-        Err(halt) => return halted(halt),
-    };
-    let root = match ExprId::from_index(term.root().index())
-        .filter(|root| nodes.get(root.index()).is_some())
-    {
-        Some(root) => root,
-        None => {
-            return InstantiationOutcome::InternalFault(InstantiationFault::MissingExpression {
-                index: term.root().index(),
-            });
-        }
-    };
-    InstantiationOutcome::Complete(WireExpr::from_parts(nodes, instantiator.levels, root))
+    let output_units = instantiator.control.output_units;
+    InstantiationOutcome::Complete(WireExpr::from_parts_with_units(
+        nodes,
+        instantiator.levels,
+        root,
+        output_units,
+    ))
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@
 | Compatibility | Drop-in at six binary surfaces: source language, `.olean` (read *and* byte-compatible write), the `lean_object` C ABI (`lean.h` twin — existing native plugins load), `.ilean`/artifact chain, the `Lean.*` Meta API, and LSP + `$/lean/*` (vscode-lean4 connects unmodified). |
 | Kernel | ≤ 12 KLOC `forbid(unsafe)` dual-engine checker (certified small-step + NbE accelerator, cross-checked), plus an independent in-repo checker and foreign witnesses. Disagreement halts; it never outvotes. |
 | Receipts | Every checked declaration can emit a compressed proof certificate; attested checks append to a transparency log; `fln check-olean` re-checks all of mathlib in minutes on a kernel sharing no code with the thing it checks. |
-| Determinism | Same input closure ⇒ same environment, same diagnostics, same artifacts, at any thread count — an invariant, tested at {1, 8, 32} threads on every commit **over the Prelude**; the corpus-scale comparison is a separate on-demand lane run at the pin (corpus matrix observations recorded: 1, latest observed 2026-07-26), so corpus schedule-independence is one observation rather than a measured invariant (beads `fln-8zsq`, `fln-corpus-thread-matrix-93te`). `--reproducible` yields bit-identical artifacts across the certified platform matrix. |
+| Determinism | Same input closure ⇒ same environment, same diagnostics, same artifacts, at any thread count — an invariant, tested at {1, 8, 32} threads on every commit **over the Prelude**; the corpus-scale comparison is a separate on-demand lane run at the pin (corpus matrix observations recorded: 1, latest observed 2026-12-12), so corpus schedule-independence is one observation rather than a measured invariant (beads `fln-8zsq`, `fln-corpus-thread-matrix-93te`). `--reproducible` yields bit-identical artifacts across the certified platform matrix. |
 | Incrementality | The environment is a Merkle DAG of content-addressed declarations. A leaf edit re-elaborates its *true dependency cone* (seconds), not its file cone (hours). Whitespace, comments, and reordering invalidate nothing. |
 | Server | One daemon, one shared immutable import heap. The ≈60 s × N workers × GBs × N multiplication becomes once-per-daemon; warm attach ≤ 2 s; thousands of O(1) proof-state forks per daemon. |
 | Metaprogramming | The entire tactic ecosystem (mathlib, aesop, downstream) runs unmodified on Golem, our register VM whose values *are* ABI objects — one calling convention across interpreted code, JIT'd code, Reference-built plugins, and native builtins. |
@@ -41,24 +41,24 @@
 | Provenance | Every declaration, instance selection, simp firing, and kernel verdict is a node in a typed causal graph: impact cones, semantic blame slices, semantic diff, `fln why-trusts`, and conflict-aware semantic merge that re-checks through the kernel. |
 | Evidence | Compatibility is never a percentage: per-surface evidence levels L0–L4, per-release levels R0–R5, a machine-checked claim matrix, and documentation CI that rejects wording stronger than the evidence permits. |
 | Safety | `forbid(unsafe_code)` everywhere except three named, ledgered boundary crates. The kernel crate contains zero project-authored unsafe. |
-| Dependencies | **Closed universe.** `std` + the pinned nightly + the FrankenSuite (asupersync, frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown, fastmcp_rust, atp). No serde, no tokio, no LLVM, no gmp-sys. Ever. |
+| Dependencies | **Closed, governed universe.** `std` + the pinned nightly + the FrankenSuite (asupersync, frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown, fastmcp_rust, atp) and its reviewed transitive closure, pinned and allowlisted per package. Today `fln-cli` links the locked asupersync runtime for Lake builds and LSP. No `fln-*` crate depends directly on serde, tokio, LLVM or gmp-sys. Suite dependencies such as serde enter through the reviewed allowlist. |
 
 ---
 
 ## Quick example
 
 ```bash
-# It's a drop-in: your project, your editor, your lakefile, unchanged.
+# 1.0 target: a drop-in, so your project, editor and lakefile stay unchanged. Today: see "Live today" below.
 cd my-mathlib-project        # lakefile.lean, lean-toolchain, everything as-is
-lake build                   # decl-granular incremental over a content-addressed store
+lake build                   # defaults unavailable; +Module:olean checks modules, +Module:ir adds supported native IR
 code .                       # vscode-lean4 connects to the daemon and cannot tell
 
 # The Independent Judge: re-check every mathlib olean on a foreign-blooded kernel
-fln check-olean ~/.elan/toolchains/*/lib/lean4/library --all --receipts
+fln check-olean --receipts receipts.jsonl ~/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean
 #   → minutes, with proof certificates and a transparency-logged receipt set
 
 # What does this theorem actually trust?
-fln why-trusts Mathlib.Analysis.SpecialFunctions.Log.Basic.log_pos
+fln why-trusts Mathlib.Analysis.SpecialFunctions.Log.Basic.log_pos .lake/build/lib/lean
 #   → axioms: propext, Classical.choice · native_decide: none · plugins: none
 
 # Why did that rebuild?
@@ -68,7 +68,7 @@ fln build explain Mathlib/Order/Basic.lean
 # The proof panel where your agents actually live (tmux/SSH)
 fln goals MyFile.lean:142
 
-# Semantic, not textual, diff of a change
+# Semantic, not textual, diff of a change (1.0 target; today: fln diff LEFT.olean RIGHT.olean)
 fln diff --level interface HEAD~1
 #   → "proof-only change" is a checkable claim, not a reviewer's guess
 
@@ -100,7 +100,7 @@ No single trick makes this a leapfrog. The **composition** of eight bets does, e
 These are the constitutional, non-negotiable constraints the whole system is built under. They read like restrictions; they are the moat.
 
 1. **The Oracle-Only Law.** No upstream implementation code executes as a component of FrankenLean, ever — not the C++ kernel, not the self-hosted `Lean.*` elaborator sources, not stage0. The Reference (`leanprover/lean4` at the pinned epoch tag) appears in exactly one place: inside the Tribunal, as the differential oracle, fixture generator, and census-extraction source. The only Lean code FrankenLean ever *executes* is user code — because executing user metaprograms is what the Lean language *is*.
-2. **The dependency universe is closed.** Allowed: `std`, the pinned Rust nightly, and the Dicklesworthstone-owned FrankenSuite: [`asupersync`](https://github.com/Dicklesworthstone/asupersync) (runtime, lab, RaptorQ, networking, capabilities), [`frankensqlite`](https://github.com/Dicklesworthstone/frankensqlite) (durable store), [`franken_networkx`](https://github.com/Dicklesworthstone/franken_networkx) (graph algorithms + the CGSE determinism doctrine), [`frankensearch`](https://github.com/Dicklesworthstone/frankensearch), [`frankentui`](https://github.com/Dicklesworthstone/frankentui), [`franken_markdown`](https://github.com/Dicklesworthstone/franken_markdown), [`fastmcp_rust`](https://github.com/Dicklesworthstone/fastmcp_rust), and [`atp`](https://github.com/Dicklesworthstone/atp). Everything else — bignum, allocator, region codec, Pratt engine, unifier, instance engine, IR pipeline, interpreter, JIT, discrimination automata, e-graph core, SAT solver and its proof checker, certificate formats, libm — is built in-house.
+2. **The dependency universe is closed.** Allowed: `std`, the pinned Rust nightly, and the Dicklesworthstone-owned FrankenSuite: [`asupersync`](https://github.com/Dicklesworthstone/asupersync) (runtime, lab, RaptorQ, networking, capabilities), [`frankensqlite`](https://github.com/Dicklesworthstone/frankensqlite) (durable store), [`franken_networkx`](https://github.com/Dicklesworthstone/franken_networkx) (graph algorithms + the CGSE determinism doctrine), [`frankensearch`](https://github.com/Dicklesworthstone/frankensearch), [`frankentui`](https://github.com/Dicklesworthstone/frankentui), [`franken_markdown`](https://github.com/Dicklesworthstone/franken_markdown), [`fastmcp_rust`](https://github.com/Dicklesworthstone/fastmcp_rust), and [`atp`](https://github.com/Dicklesworthstone/atp), together with their reviewed transitive closure under a per-package allowlist. Everything else — bignum, allocator, region codec, Pratt engine, unifier, instance engine, IR pipeline, interpreter, JIT, discrimination automata, e-graph core, SAT solver and its proof checker, certificate formats, libm — is built in-house.
 3. **Zero mandatory external tools.** Two optional tools, both inherited from the Reference's own contract: a system C compiler *only* for `--backend c` (the native Iron backend needs none) and system `git` *only* for Lake-compatible dependency fetching. No GMP, no libuv, no CaDiCaL, no LaTeX, no vendored C of any kind, ever.
 4. **Memory safety is structural.** `#![forbid(unsafe_code)]` in every authoritative crate; project-authored `unsafe` lives only in three named boundary crates (`fln-unsafe-abi`, `fln-unsafe-region`, `fln-unsafe-jit`) with a ledger row per site. The kernel crate is `forbid(unsafe_code)` — the TCB contains zero project-authored unsafe. No unsafe crate can call into the kernel or export anything launderable into a checked declaration; CI proves both structurally.
 5. **Determinism as a contract, not a hope.** Same input closure ⇒ same environment, same diagnostics, same artifacts, at any thread count, on any schedule. Wherever an order is semantically free, a registered CGSE policy pins it, and the pinned choice is part of the reproducibility closure.
@@ -162,19 +162,19 @@ The full specification lives in [`COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_L
 
 Honest framing. FrankenLean is not the first project to re-check Lean's kernel; it is the first program to rebuild the *entire toolchain* — elaborator, VM, ABI, formats, build system, server — as one native, deterministic, drop-in system.
 
-| | `franken_lean` | Lean 4 (Reference) | lean4lean / lean4checker | nanoda-class kernels |
+| | `franken_lean` (1.0 target; today's state in [IMPLEMENTATION_STATUS](IMPLEMENTATION_STATUS.md)) | Lean 4 (Reference) | lean4lean / lean4checker | nanoda-class kernels |
 |---|---|---|---|---|
 | Scope | Full toolchain: parser → elaborator → kernel → VM → build → server | Full toolchain | Kernel re-check only | Kernel re-check only |
 | Implementation | Native Rust, `cargo build` from cold checkout | C++ + self-hosted Lean + stage0 generated C | Lean (verified rules) / Lean | Rust |
 | Bootstrap | **None** | stage0 treadmill, updated near-nightly | rides the Reference | n/a |
 | Kernel TCB | ≤ 12 KLOC forbid-unsafe Rust + owned bignum, dual-engine + independent checker + receipts | ~300 KB C++ + GMP + libm | verified rules (kernel only) | small Rust (kernel only) |
-| Runs mathlib's tactics | ✓ unmodified, on our VM | ✓ | ✗ | ✗ |
-| `.olean` write / ABI / LSP | ✓ / ✓ / ✓ (byte-compatible) | ✓ / ✓ / ✓ | ✗ | ✗ |
-| Deterministic parallel elaboration | ✓ invariant, tested per commit | ✗ (`Elab.async` is schedule-sensitive) | n/a | n/a |
-| Incremental granularity | Declaration (true dependency cone) | File (import cone) | n/a | n/a |
-| Server import cost | Once per daemon, shared pages | ≈60 s + GBs *per worker* | n/a | n/a |
-| External tools | 0 mandatory (cc/git optional) | cc mandatory for executables; git; CaDiCaL for `bv_decide` | — | — |
-| Proof certificates / transparency log | ✓ by default | ✗ | export formats exist | partial |
+| Runs mathlib's tactics | target: ✓ unmodified, on our VM. Today: no mathlib tactic has run on Golem | ✓ | ✗ | ✗ |
+| `.olean` write / ABI / LSP | target: ✓ / ✓ / ✓ (byte-compatible). Today: pinned-format `.olean` emission for checked modules (`lake build +Module:olean`) and an LSP serving diagnostics, goals, hover, completion and definition for supported syntax; byte-identity with the Reference's output for the same source is not claimed | ✓ / ✓ / ✓ | ✗ | ✗ |
+| Deterministic parallel elaboration | target: ✓ invariant, tested per commit. Today: `fln-elab`'s deterministic scheduler is tested on its own, but no front door uses it; `--jobs` parallelises `.olean` import admission only | ✗ (`Elab.async` is schedule-sensitive) | n/a | n/a |
+| Incremental granularity | target: Declaration (true dependency cone). Today: module-granular import-reuse cache; declaration-granular Ledger invalidation remains open | File (import cone) | n/a | n/a |
+| Server import cost | target: Once per daemon, shared pages. Today: per-process reuse-verified rebuild with in-process `LeanImportBaseCache`; shared-page daemon remains open | ≈60 s + GBs *per worker* | n/a | n/a |
+| External tools | target: 0 mandatory (`cc`/`git` optional). Today: non-`prelude` builds load pinned Reference `Init` `.olean`s via `LEAN_PATH`/`~/.elan` until G3 builds `Init` from source; `cc`/`git` remain optional | cc mandatory for executables; git; CaDiCaL for `bv_decide` | — | — |
+| Proof certificates / transparency log | target: ✓ by default. Today: receipts on request (`fln check-olean --receipts`) and sealed `.olean` capsules rechecked by the kernel and independent checker; certificate replay acceleration and a transparency log remain open | ✗ | export formats exist | partial |
 
 ## The `fln` CLI
 
@@ -187,13 +187,14 @@ lake build && lake test
 lean --server                      # the daemon behind the standard wire dialect
 
 # The Independent Judge
-fln check-olean <path|project> --receipts    # re-check oleans on the foreign kernel
-fln verify-capsule proof.flnpack             # verify a sealed capsule (also: browser/WASM)
+fln check-olean --receipts receipts.jsonl <dir>    # re-check oleans on the foreign kernel
+fln seal-capsule --output proof.flnpack capsule-modules/  # check and pack a closed module set
+fln verify-capsule --require-semantic --json proof.flnpack # re-check its declarations offline
 
 # Trust & provenance
 fln audit --tcb                    # axioms, native_decide sites, plugins, façade classes
-fln why-trusts Mathlib.Data.Real.Basic.add_comm
-fln diff --level proof HEAD~1      # source/syntax/interface/proof/reduction/extension levels
+fln why-trusts Mathlib.Data.Real.Basic.add_comm .lake/build/lib/lean
+fln diff --level proof HEAD~1      # 1.0 target (today: fln diff A.olean B.olean)
 
 # Build forensics
 fln build explain Mathlib/Order/Basic.lean
@@ -205,12 +206,96 @@ fln cache get                      # community-cache muscle memory, native CAS u
 fln olean diff A.olean B.olean     # human-readable module diffs (un-opaqued at last)
 
 # Interactive & agent surfaces
-fln goals MyFile.lean:142          # terminal InfoView over the same RPC the editor uses
+fln goals MyFile.lean:142          # terminal goal inspection (1.0 target: over daemon RPC)
 fln serve-mcp                      # Envoy: snapshots, tactics, search, eval — budgeted
-fln identity --json                # implementation commit, epoch, profile, TCB hash
+fln identity --json                # version, productRoot, modes, reference/corpus pins, rustChannel
 ```
 
-> **Live today (bounded):** `fln check-olean [--receipts]`, `fln run`, `fln flbc run`, `fln olean inspect|diff|verify-rebuild`, `fln ilean inspect`, `fln audit --tcb`, `fln why-trusts`, `fln identity` are implemented and tested against real pinned artifacts — see the CHANGELOG for exact scope and refusals. The remaining verbs above (`goals`, `serve-mcp`, `cache`, `doctor --sql`, `replay`, `build explain`, `diff --level`) and the `lake`/`leanc` binaries are the 1.0 target this README describes, not shipped code.
+> **Live today (bounded):** `fln check-olean [--receipts]`, `fln check-source`, `fln run`, `fln flbc run`, `fln olean inspect|diff|verify-rebuild`, `fln ilean inspect`, `fln ir inspect`, `fln audit --tcb`, `fln why-trusts`, `fln identity`, `fln goals`, `fln seal-capsule`, `fln verify-capsule`, `fln doctor` and `fln diff` (an alias of `fln olean diff LEFT RIGHT`; it has no `--level`) are implemented; see IMPLEMENTATION_STATUS for each command's evidence, exact scope and refusals. The `leanc` personality hands its arguments unchanged to the host C compiler (`LEAN_CC`, else `cc`); `--print-cflags` and `--print-ldflags` print the pin's flags, and those link flags name the Reference's runtime libraries (`-lleancpp -lLean -lInit -lleanrt -lgmp`), which FrankenLean does not build. Ordinary headerless files and standard input now use their implicit `Init` import, and each `prelude` source module suppresses its own implicit edge. The earlier bounded-seed probe accepted 15 of the 29 programs the pinned Reference accepted, all 15 with identical output, and none of the 8 it rejected (`cargo test -p fln-cli --release --test ordinary_lean_probe -- --nocapture`, 2026-10-07); that historical result is not a measurement of the new import route. Compiled imports, whether implicit or explicit, are read from `LEAN_PATH`, else from the pinned toolchain under `ELAN_HOME` or `~/.elan`, decoded and checked by both checkers. Ordinary import admission does not execute them; the explicit imported-macro checking mode below additionally runs selected user macros on the native VM. The first admission of a large closure is expensive, with cost depending on its size and the worker count; a later run reuses a verified record of it. The `lake` personality covers package `init`/`new`/`clean`, TOML discovery, `check-build`, and explicit module `:olean`/`:ir` builds under declared TOML library roots, including transitive local path requirements. These facets check the source import closure through K1 and the independent checker and emit importable pinned-format artifacts under each owning package’s `buildDir/lib/lean`; `:ir` additionally requires the supported module-system execution surface. A module whose source and imported environment are unchanged since a build by the same binary is not elaborated again. Both checkers re-admit it from a per-user record, and it is reported in `modules_cached`; `--import-posture recheck` elaborates every module. By default an external `.olean` import closure admitted before by a build with the same admission authority (a build-time digest of the kernel, checker and decoder crates and the toolchain, so a rebuild that changes only the elaborator keeps it) is rebuilt from its bytes and matched against a per-user admission record instead of being admitted again; `--import-posture recheck` admits it again with both checkers. Default library `leanArts`, native executable build/linking facets and unsupported extension exports still refuse; see [the working example and exact boundaries](docs/NATIVE_LAKE.md). `fln seal-capsule` and `fln verify-capsule --require-semantic` now check a complete sealed `.olean` closure through the kernel and independent checker; legacy capsules retain explicitly labeled integrity verification. See the capsule workflow below for the exact boundary. `fln serve-mcp` serves Envoy's tools over stdio on the pinned `fastmcp_rust` framework (write tools default-off; a tool cut short by its budget or a cancellation reports an inconclusive result and stores nothing). `fln cache` reads and writes a local crash-safe content-addressed store (`stats`, `inspect`, `put`, `verify`, `clear`), with no community-cache federation (`fln cache get`). `fln replay PATH` reads a recorded replay bundle or trace stream and answers blame, impact and trust-cone queries over it. It does not re-elaborate a declaration from source (`fln replay File.lean:LINE`). `fln doctor --sql` still exits with status 5 and a typed "not implemented" notice naming its gate. `fln build explain` compares the snapshot each successful `lake build` writes with the current selected package graph. It reports source and configuration changes with their old and new content hashes, output route changes, and Lake's file-cone rebuild decision. Source changes affect their import cone; changes to the selected TOML configurations conservatively invalidate the recorded build. Legacy snapshots without configuration identities report an unknown decision until rebuilt. The native decision is reported as unavailable, because no Ledger records exist (franken_lean-z8j.1.2).
+
+Native source execution also supports bounded `Float` and `Float32` programs:
+decimal and scientific literals, arithmetic, typed function arguments, branches,
+captured closures, bit and precision conversions, and native string output. Run
+[`examples/native_floats.lean`](examples/native_floats.lean) with `lean` or
+`fln run`; [the numeric source guide](docs/NATIVE_FLOATS.md) explains dictionary
+selection, exact literal rounding, and the remaining runtime boundaries.
+
+### Checking source with imported macros
+
+`fln check-source --imported-macros PARTITION.tsv Main.lean` checks source using
+macros from its admitted compiled imports. It loads the corresponding `.ir`
+companions, verifies the pinned execution partition, runs macros on Golem, and
+checks the resulting declarations with the kernel and independent checker.
+`--macro-max-bytes` bounds companion inputs; the JSON result exposes macro work
+and actual execution. This checking mode does not run `#eval` or emit artifacts.
+For source execution, `FLN_MACRO_PARTITION=PARTITION.tsv fln run Main.lean` and
+`FLN_MACRO_PARTITION=PARTITION.tsv lean Main.lean` use the same admitted macro
+loader before native checking, compilation and execution. See
+[source-library checking and execution boundaries](docs/NATIVE_SOURCE_MODULES.md#checking-with-imported-macros).
+
+For custom imported notation, add repeatable `--imported-syntax MODULE` options
+to `check-source`, or set `FLN_SYNTAX_MODULES=Module.One,Module.Two` alongside
+`FLN_MACRO_PARTITION` for `fln run` and `lean`. Each selected module's complete
+parser journal is reconstructed from its checked declarations. Grammar and scoped
+activations follow each source module's imports; unsupported parser descriptions
+produce an explicit refusal.
+
+### Imported IR execution and named globals
+
+`fln ir run` executes an explicitly selected closure of pinned-format compiled
+IR on Golem. Supply `--partition contracts/builtin_partition.tsv` with the
+complete verified census, `--entry NAME`, and either explicit `.ir` files or
+`--module NAME --search-path DIR` for transitive module discovery. User
+declarations outside the census must be named with `--user NAME`; native
+externs retain precedence and toolchain API bodies remain refused.
+
+Add `--initialize-globals` when the selected entry depends on named initialized
+globals. It initializes those globals and their initializer dependency closure
+before the entry, in dependency order, with the same VM instruction and stack
+budgets. Each execution has isolated global values. Unselected named
+initializers, including their effects, are not run. This option does not run
+arbitrary module startup: named-global initialization refuses if any supplied
+module contains standalone actions, and phase-sensitive services such as
+`IO.initializing` remain unsupported.
+
+Initialization does not grant host I/O. `--capture-output BYTES` separately
+permits bounded native output capture, including a zero-byte allowance; it
+preserves the accepted prefix if execution stops. An initializer returning an
+IO error or a malformed result stops before the entry and exits with status 3.
+The JSON report retains `value:null` and identifies the global, initializer,
+failure kind (`io-error` or `malformed-result`), and physical result kind in
+`initializationFailure`. The library also retains the original failure object
+for inspection. Successful initialization preserves the ordinary entry result.
+All linked interpreted functions retain Reference provenance, and execution
+confers no kernel admission authority.
+
+### Sealed declaration capsules
+
+`seal-capsule` reads a directory whose relative paths name modules: for example,
+`A/B.olean` supplies `A.B`. Include every imported module and each required
+`.olean.server` / `.olean.private` companion. The producer checks the complete
+set before atomically publishing the output file. Verification needs only that
+capsule and the native `fln` binary; it reconstructs the declarations from an
+empty environment and checks them again, without an ambient import library or
+admission cache.
+
+A successful semantic verification reports `status: "declarations_verified"`,
+`verification_method: "full_recomputation"`, module/declaration counts, and
+recomputed logical roots. The profile binds the embedded artifact bytes,
+module graph, ordered options and v4.32.0 compiler pin, in sound mode with the
+standard reproducibility profile. `--max-bytes BYTES` bounds archive and
+expanded object bytes. Resource exhaustion remains a nonanswer, never a
+successful check.
+
+Plain `verify-capsule` still accepts legacy capsules for transport integrity,
+reporting `verification_method: "integrity_only"` and zero verified declarations.
+Use `--require-semantic` when declaration checking is required; legacy capsules
+and unsupported semantic-profile versions cannot satisfy it. Declaration
+checking is relative to the supplied axioms. Persisted extension bytes are
+bound by the archive but are not executed or semantically validated by this
+path. Certificate replay acceleration, a browser/WASM verifier and transparency
+log verification remain open; see
+[the current evidence and limits](IMPLEMENTATION_STATUS.md#sealed-olean-declaration-verification-2026-10-26).
 
 ## Installation
 
@@ -218,13 +303,21 @@ fln identity --json                # implementation commit, epoch, profile, TCB 
 
 Because the release layout is elan-compatible, a project's `lean-toolchain` file can simply name a FrankenLean toolchain and everything downstream — `lake`, the editor extension, CI — just works.
 
-**2. From source** (requires only the pinned nightly, which `rust-toolchain.toml` auto-selects — no prior Lean anywhere):
+**2. From source.** On Linux, use Bash, Git, and Rust with rustup. Run the provisioning script from a fresh parent directory containing the FrankenLean checkout. It fetches the exact revision `SUITE.lock` pins for each linked FrankenSuite repository (today asupersync and fastmcp_rust) into the sibling directory `franken_lean-suite/`. A clean, detached checkout that already exists there is moved to its locked revision; one on a branch or with local changes is refused and left untouched.
 
 ```bash
 git clone https://github.com/Dicklesworthstone/franken_lean
 cd franken_lean
-cargo build --release        # the whole toolchain, no stage0, no C compiler
+bash scripts/ci/checkout_asupersync.sh
+cargo build --release --locked -p fln-cli --bins
+printf '%s\n' 'prelude' 'theorem keep (P : Prop) (h : P) : P := h' |
+  target/release/lean --stdin
 ```
+
+`rust-toolchain.toml` selects the pinned Rust nightly. The build and this
+import-free theorem check need no Lean installation. Ordinary source files
+implicitly import `Init`; provide the pinned compiled library via `LEAN_PATH`
+or install it with elan when you want to check those files.
 
 **3. Embedded, as a Rust library:**
 
@@ -331,10 +424,11 @@ product. This is not `LEAN_PATH` or package discovery, implicit Prelude
 ingestion, Lake, or general Lean module elaboration;
 the example deliberately does not pretend otherwise.
 
-An empty or comment-only import-free file, and an empty `lean --stdin` stream,
-also complete successfully with no output. This is an identity source
-transition after the same checked seed initialization; it does not relax the
-nonempty final-product requirement of `fln run`.
+An empty or comment-only file, and an empty `lean --stdin` stream, complete
+successfully with no output after admitting their imports. Ordinary Lean
+modules implicitly import `Init`; `prelude` suppresses that edge for the
+module that declares it. A missing `Init` is an input error. The nonempty
+final-product requirement of `fln run` remains separate.
 
 `fln run --emit-olean-snapshot PATH ...` now connects that checked execution
 to the real pinned-format writer. After every command has passed K1, the
@@ -365,16 +459,17 @@ remains atomic: a later failure leaves stdout empty. It is a presentation
 adapter over the same parser → K1 → independent checker → compiler → canonical
 FLBC → Golem execution used by `fln run`; it neither invokes nor falls back to
 the Reference. Local source imports are connected to the existing closed-module
-engine: the first direct `import A.B` must identify exactly one ancestor source
-root containing `A/B.lean`, then every transitive import is loaded from that
-same root in deterministic module-name order under the aggregate byte, module,
-import, and name-depth ceilings. Missing, ambiguous, symlink, and non-file
-imports are refused before execution; discovered bytes are not reread between
+engine: `import A.B` resolves `A/B.lean` under the entry's directory, and each
+dependency is checked in its own transitive import world. Compiled imports are
+admitted from their actual artifact bytes. Discovery and execution preserve
+the source headers' import order under aggregate byte, module, import, and
+name-depth ceilings. Missing, symlink, and non-file imports are refused before
+execution; discovered bytes are not reread between
 planning and checking. This bounded seam assumes a trusted filesystem namespace
 that remains stable for the invocation; directory-handle-relative path-race
 sealing is not implemented.
 
-Import-free `#check` commands are also live anywhere in the native `lean`
+`#check` commands are also live anywhere in the native `lean`
 command stream and may be interleaved with supported definitions and `#eval`
 commands. The bounded elaborator infers each term's real type, places an
 unspellable generated definition into a scratch successor, and requires both K1
@@ -395,16 +490,36 @@ proof as published dependency declarations; its scratch successor is discarded.
 The type renderer covers only bounded supported shapes rather than Reference
 pretty-printing or diagnostic-text parity.
 
-The same bounded local resolver is available through `lean --src-deps FILE`:
+The direct local dependency query is available through `lean --src-deps FILE`:
 it parses only the import header, validates every direct local source import,
 and prints those paths in source order without elaborating or executing the
 body. Duplicate direct imports remain duplicate output rows. This is the
 pin-shaped direct-source dependency query for the selected local root, not
 `LEAN_PATH`, package, or transitive dependency discovery.
-`lean --stdin` also feeds one bounded, import-free source through that same
-native parser, elaborator, both-checker admission path, compiler, and Golem VM;
-evaluation output is published only after the complete input succeeds. Standard
-input imports are refused until the toolchain owns a real search-path resolver.
+`lean --stdin` feeds one bounded source module through the same native parser,
+elaborator, both-checker admission path, compiler, and Golem VM as `lean FILE`.
+Both routes give each non-`prelude` source module its ordinary implicit `Init`
+import and select checked `Repr`/`ToString` printers in that admitted world.
+Local imports resolve under the entry file's directory, or the current
+directory for standard input; compiled imports resolve from `LEAN_PATH`, else
+the pinned toolchain. Standard input is the virtual module `_stdin`: its
+streamed input bytes never come from or replace a file on disk, and a real
+`stdin.lean` can be imported as an ordinary dependency. Source bytes remain
+unchanged, aggregate input
+limits include imported sources, and evaluation output is published only after
+the complete input succeeds. A `main` declaration runs only with `--run`.
+Each module's VM results and saved message guards are validated before its
+declarations are exported or a dependent module executes. A dependency failure
+therefore stops later source effects as well as entry output.
+Import admission is serial by default to limit peak memory while loading full
+`Init`. `-j N`, `-jN`, `--threads N`, and
+`--threads=N` select parallel import workers; zero also selects serial
+admission. Work that is not admission (re-proving a reused admission record
+under the `reuse-verified` posture, reading each module's extension data) uses
+up to the available parallelism, at most 8 threads, or `N` when that is
+larger. These options accept the pin's unsigned
+32-bit counts and stop being compiler options at `--run`, so a following
+`--threads=8` is a script argument.
 The personality also answers `-g`/`--githash` from the exact pinned Reference
 commit and reports `[]` for `--features`, truthfully reflecting the absence of
 an LLVM backend. `-q`/`--quiet` is accepted on source operations; there are no
@@ -417,14 +532,22 @@ tree is refused instead of advertising that build directory as an installed
 toolchain. These two queries derive paths; they do not install or register an
 elan toolchain, prove that the reported library tree is populated, or add Lake,
 package, `LEAN_PATH`, or `.olean` discovery.
+An import of `lean FILE` with no local source, such as `import Std`, is read as
+an `.olean` from `LEAN_PATH`, else the pinned toolchain's `lib/lean`, and its
+closure is admitted (or reused from an earlier admission of the same bytes by a
+build with the same admission authority) before the entry runs, the same route as `fln run`; only the entry file's
+own `#eval` and `#check` lines are printed.
 The currently implemented binary is not yet the Reference CLI surface: it has
-no general option compatibility, `LEAN_PATH`/package or `.olean` discovery,
-implicit Prelude processing, general Lean elaboration, or diagnostic-text parity.
+no general option compatibility, package discovery, implicit Prelude
+processing, general Lean elaboration, or diagnostic-text parity.
 
 The currently implemented `.olean` surface is likewise narrower than the target
 codec suite. `fln olean inspect` audits and decodes one artifact at the pinned
 epoch; `fln olean verify-rebuild` re-derives that artifact from decoded semantics
-and requires byte identity; and `fln olean diff LEFT RIGHT` compares two decoded
+and requires byte identity, and for a module-system module it rebuilds every
+present part of the `.olean`, `.olean.server`, `.olean.private` chain against the
+parts loaded before it, reporting each part and refusing a part whose predecessor
+is absent; and `fln olean diff LEFT RIGHT` compares two decoded
 artifacts without collapsing byte, header, module-metadata, or declaration-order
 identity into one claim. Diff output is deterministic and bounded (at most 256
 changed names, with explicit omission counts), and `--max-bytes` bounds the two
@@ -450,7 +573,7 @@ lake build
 $EDITOR MyProject/Lemmas.lean && lake build
 
 # 4. Re-check everything independently and keep the receipts
-fln check-olean . --receipts
+fln check-olean --receipts receipts.jsonl .lake/build/lib/lean
 
 # 5. Open the editor (vscode-lean4, unmodified) or the terminal InfoView
 fln goals MyProject/Main.lean:37
@@ -469,7 +592,7 @@ Numbers below are the provisional CI **gates** (§19 of the plan) — the target
 | PG-2 · Cold Corpus | Full mathlib elaboration wall-clock ≤ 0.5× Reference at G4, ≤ 0.35× at G6 |
 | PG-3 · The Cone | Leaf-edit incremental rebuild = true-cone only; representative leaf edits p50 ≤ 15 s, p95 ≤ 90 s from a warm Ledger |
 | PG-4 · Attach | Daemon warm attach of a mathlib file ≤ 2 s p50; cold first-attach ≤ 1.2× Reference worker import |
-| PG-5 · Determinism | Bit-identical environments/diagnostics/artifacts across {1, 8, 32} threads per commit — Prelude-scope per commit today; the corpus-scale lane runs **on demand** and has been run once (`fln-corpus-thread-matrix-93te`), a documented shortfall against the per-commit gate rather than compliance with it. Per-commit corpus coverage is **waived on measured cost** (32.1 min/run; CI installs no Reference toolchain), with the run retained as a per-pin receipt and the waiver expiring — mechanically, not by a date — the moment the Reference pin moves (`franken_lean-p6x1`); {96}+ weekly; certified matrix under `--reproducible` |
+| PG-5 · Determinism | Bit-identical environments/diagnostics/artifacts across {1, 8, 32} threads per commit — Prelude-scope per commit today; the corpus-scale lane runs **on demand** and has been run once (`fln-corpus-thread-matrix-93te`), a documented shortfall against the per-commit gate rather than compliance with it. Per-commit corpus coverage is **waived on measured cost** (32.1 min/run; the weekly `contract-drift.yml` lane installs the pin, but a weekly window is not per-commit coverage), with the run retained as a per-pin receipt and the waiver expiring — mechanically, not by a date — the moment the Reference pin moves (`franken_lean-p6x1`); {96}+ weekly; certified matrix under `--reproducible` |
 | PG-6 · Memory | Daemon steady RSS serving ≥ 8 open mathlib files ≤ 1.3× one Reference worker; zero leaks over a 4 h soak |
 | PG-7 · Golem | Interpreter ≥ 3× Reference interpreter on the tactic micro-corpus; Iron-JIT ≥ 0.5× Reference-precompiled |
 | PG-8 · Codec | olean read ≥ Reference load throughput; write round-trip bit-stable at 100% of the Corpus set |
@@ -485,8 +608,8 @@ Numbers below are the provisional CI **gates** (§19 of the plan) — the target
 ## Determinism, trust & verification
 
 - **The Tribunal.** The Reference runs *inside the harness* as the standing differential oracle: upstream's own test suite imported at the pin, differential elaboration over all of mathlib, an instrumented-oracle fixture mine (golden traces of unifier/instance/macro decisions at Corpus scale, which the native engines are implemented *against*), codec round-trips, the ABI cross-load matrix both directions, recorded-session protocol rigs, mutation campaigns, fault drills, fuzzing, and metamorphic laws — all feeding a row-per-symbol Parity Ledger with per-row evidence levels.
-- **Consensus with receipts.** Two kernel engines cross-checked continuously, an independent checker on its own decoder, and foreign witnesses (lean4checker, lean4lean-class checkers via the export format) as optional council members. Disagreement between any two engines blocks publication with both traces attached; there is no quorum that can vote a wrong judgment through. Attested receipts append to a Merkle transparency log — "checked" stops being a verb someone had to witness and becomes an artifact anyone can audit.
-- **The WASM Judge.** The certified engine compiled to a single WASM artifact: sealed-capsule verification in a browser tab, no filesystem, no network, no platform libm — the strongest possible demonstration that the trusted core needs nothing from a host.
+- **Consensus with receipts.** (1.0 target. Today: one kernel engine, K1, plus the independent checker; no foreign witness sits on the council, and there is no transparency log.) Two kernel engines cross-checked continuously, an independent checker on its own decoder, and foreign witnesses (lean4checker, lean4lean-class checkers via the export format) as optional council members. Disagreement between any two engines blocks publication with both traces attached; there is no quorum that can vote a wrong judgment through. Attested receipts append to a Merkle transparency log — "checked" stops being a verb someone had to witness and becomes an artifact anyone can audit.
+- **The WASM Judge.** (1.0 target. No WASM artifact is built today.) The certified engine compiled to a single WASM artifact: sealed-capsule verification in a browser tab, no filesystem, no network, no platform libm — the strongest possible demonstration that the trusted core needs nothing from a host.
 - **Determinism closure.** `--reproducible` builds are bit-identical across the certified platform matrix from the content-hashed input closure; release binaries are built twice in isolated builders and compared; the stdlib closes a double-elaboration fixpoint — the native-world descendant of the classic triple bootstrap.
 - **Capability-scoped metaprogramming.** Tactics, macros, plugins, and build scripts run under typed authority and budgets; a `--pure-elab` audit mode denies ambient filesystem/network/clock and reports exactly which declarations demanded them. "This tactic phoned home" becomes structurally impossible to miss.
 
@@ -495,7 +618,7 @@ Numbers below are the provisional CI **gates** (§19 of the plan) — the target
 A few honest boundaries:
 
 - **The type theory is immutable, forever.** FrankenLean proves the *same theorems* under the *same axioms* (`propext`, `Quot.sound`, `Classical.choice`) with the same kernel judgments, or it is not Lean. Language design is out of scope for 1.0; anything new lives behind `frontier` mode and never leaks into `faithful`/`sound` artifacts.
-- **Compatibility is staged by evidence, not asserted.** 1.0 means **R4 (drop-in epoch replacement)** for the pinned epoch on the declared platform matrix. Until a surface's rows reach L4, its level is published — never rounded up. Track G0→G6 in §22 of the plan: G1 ships the Independent Judge before FrankenLean has elaborated a single file; G4 is full-mathlib elaboration; G6 is the sovereign toolchain.
+- **Compatibility is staged by evidence, not asserted.** 1.0 means **R4 (drop-in epoch replacement)** for the pinned epoch on the declared platform matrix. Until a surface's rows reach L4, its level is published — never rounded up. Track G0→G6 in §22 of the plan: G1 ships the Independent Judge before FrankenLean has elaborated a single file (split on 2026-10-05 into G1-correctness, a zero-divergence verdict on every pinned module, and G1-performance, PG-1 observed on a declared host, with ratification on the two bare-metal profiles still an open W1 obligation); G4 is full-mathlib elaboration; G6 is the sovereign toolchain.
 - **The epoch lags upstream deliberately.** Lean releases monthly; FrankenLean advances its pin by a mechanical ratchet (regenerate censuses, diff surfaces, close every divergence) with the lag publicly visible. Target: a new stable release reaches R3 within four weeks, R4 the following cycle. Latest-nightly parity is never implied.
 - **`native_decide` still names a trust surface.** Supported with upstream's semantics and its caveat stated louder; provenance marks every dependent theorem, and the staged repair (replay receipts → trace-guided kernel replay → verified evaluator) is tiered honestly, with each build's tier recorded in the trust ledger.
 - **Outbound ABI is the harder direction.** Reference-built plugins load into FrankenLean at G2; FrankenLean-built plugins loading into the Reference is staged to G5, per-platform, in the Parity Ledger.
@@ -511,7 +634,7 @@ A few honest boundaries:
 
 **Why should I trust a brand-new kernel?** You shouldn't — you should check it, and FrankenLean is built to make that cheap. The kernel is ≤ 12 KLOC of forbid-unsafe Rust written against a rule-by-rule judgment specification anchored to Reference source lines; two in-house engines cross-check continuously; an independent checker with its own decoder joins every attested run; foreign checkers join via the export format; and every declaration can ship a certificate a simpler verifier replays. Two implementations agreeing is evidence; two *foreign* implementations agreeing is the strongest evidence this ecosystem can currently buy.
 
-**Does building or running it require Lean to be installed?** No. `cargo build` from a cold checkout produces the whole toolchain; there is no stage0 and no bootstrap. The pinned Reference exists only inside the conformance apparatus as the differential oracle, and a release-CI check proves shipped binaries contain no path by which it could be located, spawned, or linked.
+**Does building or running it require Lean to be installed?** Building the binaries uses the pinned Rust toolchain and the locked asupersync checkout from the source instructions above. Checking ordinary source currently uses the pinned compiled library as data. An ordinary headerless file imports `Init`; `prelude` suppresses that implicit import. Source imports can resolve compiled artifacts through `LEAN_PATH`, then through the pinned toolchain under `ELAN_HOME` or `~/.elan`. `fln check-olean` independently checks the artifact paths you supply.
 
 **What happens when Lean releases a new version?** The epoch ratchet (§22.5): fetch and hash the release, regenerate every extracted census, machine-diff the surfaces, mine new behavior into fixtures, close or classify every divergence (unclassified blocks the claim), then move the pin. Epoch toolchains install side by side and are selected by `lean-toolchain` exactly as users expect. The Ledger's epoch bridges keep provably-unaffected cache entries alive across bumps, so the monthly migration stops meaning "rebuild the world."
 

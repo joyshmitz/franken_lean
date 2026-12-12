@@ -92,6 +92,33 @@ pub const SCHEMA_FLBC_PRODUCT_SIDECAR: SchemaId = SchemaId {
     version: 1,
 };
 
+/// Canonical data-only IR call graph, including classification provenance.
+pub const SCHEMA_IR_CALL_GRAPH: SchemaId = SchemaId {
+    name: "fln.canon.ir-call-graph",
+    version: 1,
+};
+
+/// Multi-seat consensus receipt binding K1/K2/checker/verifier evidence and provenance
+/// roots without granting declaration admission authority (plan §8.6; bead franken_lean-d2h5).
+pub const SCHEMA_CONSENSUS_RECEIPT: SchemaId = SchemaId {
+    name: "fln.canon.consensus-receipt",
+    version: 1,
+};
+
+/// Signed transparency-log checkpoint committing to a tree head over receipt roots
+/// (plan §8.6; bead franken_lean-nix9). Attests history only; never grants authority.
+pub const SCHEMA_TRANSPARENCY_CHECKPOINT: SchemaId = SchemaId {
+    name: "fln.canon.transparency-checkpoint",
+    version: 1,
+};
+
+/// Self-contained offline transparency audit export bundling entry, inclusion proof,
+/// signed checkpoint, and optional consistency proof (plan §8.6; bead franken_lean-nix9).
+pub const SCHEMA_TRANSPARENCY_AUDIT_BUNDLE: SchemaId = SchemaId {
+    name: "fln.canon.transparency-audit-bundle",
+    version: 1,
+};
+
 /// The crate that defines a durable format's codec.
 ///
 /// Formats live in the crate that encodes them — the registry does not centralize the
@@ -108,6 +135,8 @@ pub enum SchemaOwner {
     Olean,
     /// `fln-verdict` — the CNF / model / proof wire formats.
     Verdict,
+    /// `fln` — capsules whose module contents are checked by both engines.
+    Fln,
 }
 
 impl SchemaOwner {
@@ -117,6 +146,7 @@ impl SchemaOwner {
             SchemaOwner::Env => "fln-env",
             SchemaOwner::Olean => "fln-olean",
             SchemaOwner::Verdict => "fln-verdict",
+            SchemaOwner::Fln => "fln",
         }
     }
 
@@ -130,14 +160,16 @@ impl SchemaOwner {
             SchemaOwner::Env => "crates/fln-env/src/provenance.rs",
             SchemaOwner::Olean => "crates/fln-olean/src/artifact.rs",
             SchemaOwner::Verdict => "crates/fln-verdict/src/lib.rs",
+            SchemaOwner::Fln => "crates/fln/src/capsule.rs",
         }
     }
 
-    pub const ALL: [SchemaOwner; 4] = [
+    pub const ALL: [SchemaOwner; 5] = [
         SchemaOwner::Hash,
         SchemaOwner::Env,
         SchemaOwner::Olean,
         SchemaOwner::Verdict,
+        SchemaOwner::Fln,
     ];
 }
 
@@ -170,7 +202,12 @@ pub struct SchemaRow {
 ///
 /// Adding a durable format means adding a row here. That is the point: the registry is
 /// the reviewed inventory the conformance corpus is meant to be a projection of.
-pub const SCHEMA_REGISTRY: [SchemaRow; 20] = [
+pub const SCHEMA_REGISTRY: [SchemaRow; 25] = [
+    SchemaRow {
+        id: SCHEMA_IR_CALL_GRAPH,
+        owner: SchemaOwner::Hash,
+        covers: "a static IR call graph with exact names and census annotations; no execution authority",
+    },
     SchemaRow {
         id: SCHEMA_NAME,
         owner: SchemaOwner::Hash,
@@ -242,6 +279,21 @@ pub const SCHEMA_REGISTRY: [SchemaRow; 20] = [
         covers: "a standard-profile FLBC product root and its complete typed closure",
     },
     SchemaRow {
+        id: SCHEMA_CONSENSUS_RECEIPT,
+        owner: SchemaOwner::Hash,
+        covers: "a versioned multi-seat consensus receipt binding engine verdicts, provenance roots, and operational metadata without granting authority",
+    },
+    SchemaRow {
+        id: SCHEMA_TRANSPARENCY_CHECKPOINT,
+        owner: SchemaOwner::Hash,
+        covers: "a signed append-only transparency-log checkpoint over receipt roots; history attestation only",
+    },
+    SchemaRow {
+        id: SCHEMA_TRANSPARENCY_AUDIT_BUNDLE,
+        owner: SchemaOwner::Hash,
+        covers: "a self-contained offline transparency audit export with inclusion, checkpoint, and optional consistency proofs",
+    },
+    SchemaRow {
         id: SchemaId {
             name: "fln.env.module-provenance",
             version: 1,
@@ -289,6 +341,14 @@ pub const SCHEMA_REGISTRY: [SchemaRow; 20] = [
         owner: SchemaOwner::Verdict,
         covers: "an unsatisfiability proof on the wire",
     },
+    SchemaRow {
+        id: SchemaId {
+            name: "fln.capsule.olean-replay",
+            version: 1,
+        },
+        owner: SchemaOwner::Fln,
+        covers: "a sealed module closure with exact companion parts, ordered options and roots for full independent rechecking",
+    },
 ];
 
 /// The registry row for a schema, if it is registered.
@@ -314,9 +374,49 @@ impl std::fmt::Display for CanonError {
 }
 
 /// Canonical byte writer.
-#[derive(Debug, Default)]
+///
+/// An unbounded writer (`new`/`default`) stores every byte. A bounded writer
+/// (`with_limit`) stops storing once the next write would pass its limit and
+/// records that it overflowed, so a caller that will refuse anything larger
+/// learns "too large" without first materialising the whole encoding: a term
+/// whose tree encoding is hundreds of megabytes costs at most `limit` bytes.
+/// The bytes written below the limit are identical to the unbounded encoding.
+///
+/// A hashing writer ([`CanonHasher`]) and a counting writer
+/// ([`CanonWriter::counting`]) store no encoding at all: the first feeds its
+/// bytes to a domain hasher in [`HASH_CHUNK`] pieces, the second only counts
+/// them. A tree encoding of a heavily shared expression can run to gigabytes;
+/// its digest and its length then cost a bounded buffer, not the encoding.
+#[derive(Debug)]
 pub struct CanonWriter {
     buf: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+    /// Bytes accepted so far, in every mode.
+    written: usize,
+    sink: Sink,
+}
+
+#[derive(Debug)]
+enum Sink {
+    Store,
+    Hash(Box<crate::domain::DomainHasher>),
+    Count,
+}
+
+/// Bytes a hashing writer buffers before handing them to its hasher.
+pub const HASH_CHUNK: usize = 64 * 1024;
+
+impl Default for CanonWriter {
+    fn default() -> CanonWriter {
+        CanonWriter {
+            buf: Vec::new(),
+            limit: usize::MAX,
+            overflowed: false,
+            written: 0,
+            sink: Sink::Store,
+        }
+    }
 }
 
 impl CanonWriter {
@@ -324,38 +424,104 @@ impl CanonWriter {
         CanonWriter::default()
     }
 
+    /// A writer that stores at most `limit` bytes; see [`CanonWriter::overflowed`].
+    pub fn with_limit(limit: usize) -> CanonWriter {
+        CanonWriter {
+            limit,
+            ..CanonWriter::default()
+        }
+    }
+
+    /// Whether a write was refused because it would have passed the limit. Once
+    /// set, the stored bytes are a truncated prefix and must not be used.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// A writer that keeps only the length of what it is given.
+    pub fn counting() -> CanonWriter {
+        CanonWriter {
+            sink: Sink::Count,
+            ..CanonWriter::default()
+        }
+    }
+
+    /// Bytes accepted so far: the encoding's length, in every mode.
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    /// The stored encoding. A hashing or counting writer stores none, so this is
+    /// empty or a buffered tail for those; read their digest or length instead.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
 
+    fn put(&mut self, v: &[u8]) {
+        if self.overflowed || v.len() > self.limit - self.written {
+            self.overflowed = true;
+            return;
+        }
+        self.written += v.len();
+        match &mut self.sink {
+            Sink::Store => self.buf.extend_from_slice(v),
+            Sink::Count => {}
+            Sink::Hash(hasher) => {
+                // Flush exact `HASH_CHUNK` (64 KiB) multiples so the underlying
+                // BLAKE3 hasher stays aligned to 8-chunk vector batches without
+                // ever growing `self.buf` past `HASH_CHUNK` bytes.
+                let mut rest = v;
+                if !self.buf.is_empty() {
+                    let want = HASH_CHUNK.saturating_sub(self.buf.len());
+                    if rest.len() < want {
+                        self.buf.extend_from_slice(rest);
+                        return;
+                    }
+                    self.buf.extend_from_slice(&rest[..want]);
+                    rest = &rest[want..];
+                    hasher.update(&self.buf);
+                    self.buf.clear();
+                }
+                if rest.len() >= HASH_CHUNK {
+                    let aligned = rest.len() - (rest.len() % HASH_CHUNK);
+                    hasher.update(&rest[..aligned]);
+                    rest = &rest[aligned..];
+                }
+                if !rest.is_empty() {
+                    self.buf.extend_from_slice(rest);
+                }
+            }
+        }
+    }
+
     pub fn u8(&mut self, v: u8) {
-        self.buf.push(v);
+        self.put(&[v]);
     }
 
     pub fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
 
     pub fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
 
     pub fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
 
     pub fn i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
     }
 
     pub fn bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        self.put(&[u8::from(v)]);
     }
 
     /// Length-prefixed bytes (u64 LE length).
     pub fn bytes(&mut self, v: &[u8]) {
         self.u64(v.len() as u64);
-        self.buf.extend_from_slice(v);
+        self.put(v);
     }
 
     pub fn str(&mut self, v: &str) {
@@ -366,6 +532,71 @@ impl CanonWriter {
     pub fn schema(&mut self, id: SchemaId) {
         self.str(id.name);
         self.u16(id.version);
+    }
+
+    /// A digest's 32 bytes, fixed width and unprefixed.
+    pub fn digest(&mut self, digest: &crate::domain::Digest) {
+        self.put(&digest.0);
+    }
+
+    /// The bytes a storing writer holds; empty for a counting writer, and a buffered
+    /// tail for a hashing one.
+    pub fn stored(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Empty a storing writer for reuse, keeping its allocation and its limit.
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.written = 0;
+        self.overflowed = false;
+    }
+}
+
+/// A canonical writer whose encoding is hashed as it is written: its digest is
+/// `hash(domain, bytes)` of the whole encoding, while it holds at most about
+/// [`HASH_CHUNK`] bytes. Write through it as through a [`CanonWriter`].
+#[derive(Debug)]
+pub struct CanonHasher {
+    writer: CanonWriter,
+    domain: crate::domain::Domain,
+}
+
+impl CanonHasher {
+    pub fn new(domain: crate::domain::Domain) -> CanonHasher {
+        CanonHasher {
+            writer: CanonWriter {
+                sink: Sink::Hash(Box::new(crate::domain::DomainHasher::new(domain))),
+                ..CanonWriter::default()
+            },
+            domain,
+        }
+    }
+
+    /// The digest of everything written, equal to `hash(domain, bytes)`.
+    pub fn finish(self) -> crate::domain::Digest {
+        let CanonWriter { buf, sink, .. } = self.writer;
+        match sink {
+            Sink::Hash(mut hasher) => {
+                hasher.update(&buf);
+                hasher.finalize()
+            }
+            // Never constructed so; a writer that kept its bytes hashes them whole.
+            Sink::Store | Sink::Count => crate::domain::hash(self.domain, &buf),
+        }
+    }
+}
+
+impl std::ops::Deref for CanonHasher {
+    type Target = CanonWriter;
+    fn deref(&self) -> &CanonWriter {
+        &self.writer
+    }
+}
+
+impl std::ops::DerefMut for CanonHasher {
+    fn deref_mut(&mut self) -> &mut CanonWriter {
+        &mut self.writer
     }
 }
 
@@ -667,6 +898,15 @@ pub trait Canonical: Sized {
         w.schema(Self::SCHEMA);
         self.write_body(&mut w);
         w.into_bytes()
+    }
+
+    /// [`Canonical::to_canonical_bytes`] when the encoding fits in `limit` bytes,
+    /// and `None` otherwise, without ever holding more than `limit` bytes.
+    fn to_canonical_bytes_within(&self, limit: usize) -> Option<Vec<u8>> {
+        let mut w = CanonWriter::with_limit(limit);
+        w.schema(Self::SCHEMA);
+        self.write_body(&mut w);
+        (!w.overflowed()).then(|| w.into_bytes())
     }
 
     /// Total inverse of [`Canonical::to_canonical_bytes`].
@@ -1161,14 +1401,58 @@ impl Canonical for Expr {
     const SCHEMA: SchemaId = SCHEMA_EXPR;
 
     fn write_body(&self, w: &mut CanonWriter) {
+        #[derive(Clone, Copy)]
         enum WriteTask<'a> {
             Expr(&'a Expr),
             BinderInfo(BinderInfo),
             NonDep(bool),
         }
 
-        let mut pending = vec![WriteTask::Expr(self)];
+        struct SmallWriteStack<'a> {
+            inline: [WriteTask<'a>; 32],
+            inline_len: usize,
+            spill: Vec<WriteTask<'a>>,
+        }
+        impl<'a> SmallWriteStack<'a> {
+            #[inline]
+            fn new(first: WriteTask<'a>) -> Self {
+                let mut inline = [WriteTask::NonDep(false); 32];
+                inline[0] = first;
+                Self {
+                    inline,
+                    inline_len: 1,
+                    spill: Vec::new(),
+                }
+            }
+            #[inline]
+            fn push(&mut self, task: WriteTask<'a>) {
+                if self.spill.is_empty() && self.inline_len < self.inline.len() {
+                    self.inline[self.inline_len] = task;
+                    self.inline_len += 1;
+                } else {
+                    self.spill.push(task);
+                }
+            }
+            #[inline]
+            fn pop(&mut self) -> Option<WriteTask<'a>> {
+                if let Some(task) = self.spill.pop() {
+                    return Some(task);
+                }
+                if self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    return Some(self.inline[self.inline_len]);
+                }
+                None
+            }
+        }
+
+        let mut pending = SmallWriteStack::new(WriteTask::Expr(self));
         while let Some(task) = pending.pop() {
+            // A bounded writer that has overflowed stores nothing more; stop
+            // walking so an oversized term costs time bounded by the limit too.
+            if w.overflowed() {
+                return;
+            }
             let WriteTask::Expr(expr) = task else {
                 match task {
                     WriteTask::BinderInfo(info) => w.u8(binder_info_tag(info)),
@@ -1284,6 +1568,630 @@ impl Canonical for Expr {
         // nested but tiny hostile encoding — e.g. a chain of `App` tags
         // (franken_lean-fnj, D8/FL-INV-07).
         read_expr_iter(r)
+    }
+}
+
+// ---- Merkle expression digests (bead fln-merkle-decl-digest-80ni) ---------------------
+
+/// Digests of expressions taken as DAGs. A node's digest is `hash(ExprNode, record)`,
+/// where the record holds the node's own fields in their canonical encodings and its
+/// children's 32-byte digests, never their encodings. So a subterm shared a million
+/// times is hashed once, where the tree encoding spelled it out a million times (the
+/// pinned Init closure: 752.8M tree nodes, 12.76M distinct).
+///
+/// The digest is of the term, not of its sharing: equal subterms have equal records
+/// and therefore equal digests however they are held in memory. Node identity is only
+/// the memo key, and the `'roots` borrow keeps every keyed node alive while the memo
+/// exists, so no address is reused under it.
+///
+/// [`ExprMerkle::record_bytes`] counts each *distinct content* record once, keyed by
+/// its digest, so it too is a function of the terms alone.
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let x = u64::try_from(i)
+            .unwrap_or(u64::MAX)
+            .rotate_right(4)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
+/// Identity-style hasher for 32-byte BLAKE3 [`crate::domain::Digest`] keys:
+/// the digest bytes are already uniformly distributed cryptographic output.
+#[derive(Default)]
+struct DigestHasher(u64);
+
+impl std::hash::Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+        } else {
+            for &b in bytes {
+                self.0 = self.0.rotate_left(8) ^ u64::from(b);
+            }
+        }
+    }
+}
+
+type PtrMap<V> =
+    std::collections::HashMap<*const ExprNode, V, std::hash::BuildHasherDefault<PtrHasher>>;
+type DigestSet =
+    std::collections::HashSet<crate::domain::Digest, std::hash::BuildHasherDefault<DigestHasher>>;
+
+fn bvar_digests() -> &'static [(crate::domain::Digest, u64); 64] {
+    static TABLE: std::sync::OnceLock<[(crate::domain::Digest, u64); 64]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let base = crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode);
+        std::array::from_fn(|idx| {
+            let mut record = CanonWriter::new();
+            record.u8(EXPR_BVAR);
+            record.u32(idx as u32);
+            let mut h = base.clone();
+            h.update(record.stored());
+            (h.finalize(), record.written() as u64)
+        })
+    })
+}
+
+fn prop_sort_digest() -> (crate::domain::Digest, u64) {
+    static ENTRY: std::sync::OnceLock<(crate::domain::Digest, u64)> = std::sync::OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        let base = crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode);
+        let mut record = CanonWriter::new();
+        record.u8(EXPR_SORT);
+        fln_core::level::Level::zero().write_body(&mut record);
+        let mut h = base;
+        h.update(record.stored());
+        (h.finalize(), record.written() as u64)
+    })
+}
+
+pub struct ExprMerkle<'roots> {
+    memo: PtrMap<crate::domain::Digest>,
+    distinct: DigestSet,
+    track_distinct: bool,
+    record_bytes: u64,
+    hashed_nodes: u64,
+    record: CanonWriter,
+    pending: Vec<(&'roots Expr, bool)>,
+    heights: PtrMap<u32>,
+    order: Vec<(&'roots Expr, u32)>,
+    bucket_offsets: Vec<usize>,
+    bucket_cursors: Vec<usize>,
+    bucket_nodes: Vec<&'roots Expr>,
+    roots: std::marker::PhantomData<&'roots Expr>,
+}
+
+impl Default for ExprMerkle<'_> {
+    fn default() -> Self {
+        ExprMerkle::new()
+    }
+}
+
+impl<'roots> ExprMerkle<'roots> {
+    pub fn new() -> ExprMerkle<'roots> {
+        Self::with_distinct_tracking(true)
+    }
+
+    /// Construct a Merkle hasher that skips `distinct` record-byte tracking
+    /// when the caller only needs root digests (e.g. `decl_content_digest`).
+    pub fn new_digest_only() -> ExprMerkle<'roots> {
+        Self::with_distinct_tracking(false)
+    }
+
+    fn with_distinct_tracking(track_distinct: bool) -> ExprMerkle<'roots> {
+        ExprMerkle {
+            memo: PtrMap::default(),
+            distinct: DigestSet::default(),
+            track_distinct,
+            record_bytes: 0,
+            hashed_nodes: 0,
+            record: CanonWriter::new(),
+            pending: Vec::new(),
+            heights: PtrMap::default(),
+            order: Vec::new(),
+            bucket_offsets: Vec::new(),
+            bucket_cursors: Vec::new(),
+            bucket_nodes: Vec::new(),
+            roots: std::marker::PhantomData,
+        }
+    }
+
+    /// Bytes of every distinct node record hashed so far, each counted once.
+    pub fn record_bytes(&self) -> u64 {
+        self.record_bytes
+    }
+
+    /// Node hashes computed so far: one per distinct node held in memory, however
+    /// often it occurs in the terms.
+    pub fn hashed_nodes(&self) -> u64 {
+        self.hashed_nodes
+    }
+
+    /// The digest of `expr`, hashing each node not already memoized exactly once.
+    ///
+    /// Iterative post-order grouped by DAG height so independent nodes at each
+    /// level (especially `App` and single-block leaves) batch through 8-lane
+    /// AVX2 / 4-lane portable-SIMD BLAKE3 while producing bit-identical digests.
+    pub fn root(&mut self, expr: &'roots Expr) -> crate::domain::Digest {
+        let root_key = std::ptr::from_ref(expr.node());
+        if let Some(&cached) = self.memo.get(&root_key) {
+            return cached;
+        }
+        if merkle_children(expr).iter().all(Option::is_none) {
+            let digest = self.node_digest(expr);
+            self.memo.insert(root_key, digest);
+            return digest;
+        }
+        self.pending.clear();
+        self.heights.clear();
+        self.order.clear();
+        let mut max_height = 0_u32;
+        self.pending.push((expr, false));
+        while let Some((node, expanded)) = self.pending.pop() {
+            let key = std::ptr::from_ref(node.node());
+            if self.memo.contains_key(&key) || self.heights.contains_key(&key) {
+                continue;
+            }
+            if expanded {
+                let mut h = 0_u32;
+                for child in merkle_children(node).into_iter().flatten() {
+                    if let Some(&ch) = self.heights.get(&std::ptr::from_ref(child.node())) {
+                        h = h.max(ch.saturating_add(1));
+                    }
+                }
+                self.heights.insert(key, h);
+                max_height = max_height.max(h);
+                self.order.push((node, h));
+                continue;
+            }
+            self.pending.push((node, true));
+            for child in merkle_children(node).into_iter().flatten() {
+                let ck = std::ptr::from_ref(child.node());
+                if !self.memo.contains_key(&ck) && !self.heights.contains_key(&ck) {
+                    self.pending.push((child, false));
+                }
+            }
+        }
+        let n = self.order.len();
+        if n < 4 {
+            for i in 0..n {
+                let node = self.order[i].0;
+                let key = std::ptr::from_ref(node.node());
+                let digest = self.node_digest(node);
+                self.memo.insert(key, digest);
+            }
+            return self.memo[&root_key];
+        }
+
+        let num_buckets = (max_height as usize).saturating_add(1);
+        self.bucket_offsets.clear();
+        self.bucket_offsets.resize(num_buckets + 1, 0);
+        for &(_, h) in &self.order {
+            self.bucket_offsets[(h as usize) + 1] += 1;
+        }
+        for i in 0..num_buckets {
+            self.bucket_offsets[i + 1] += self.bucket_offsets[i];
+        }
+        self.bucket_cursors.clear();
+        self.bucket_cursors
+            .extend_from_slice(&self.bucket_offsets[..num_buckets]);
+        self.bucket_nodes.clear();
+        self.bucket_nodes.resize(n, expr);
+        for &(node, h) in &self.order {
+            let slot = self.bucket_cursors[h as usize];
+            self.bucket_nodes[slot] = node;
+            self.bucket_cursors[h as usize] = slot + 1;
+        }
+        self.memo.reserve(n);
+
+        let mut app_keys = [std::ptr::null::<ExprNode>(); 8];
+        let mut app_pairs = [([0u8; 32], [0u8; 32]); 8];
+        let mut app_len = 0_usize;
+
+        let mut short_keys = [std::ptr::null::<ExprNode>(); 8];
+        let mut short_blocks = [[0u8; 64]; 8];
+        let mut short_lens = [0_u32; 8];
+        let mut short_len = 0_usize;
+
+        for h in 0..num_buckets {
+            let start = self.bucket_offsets[h];
+            let end = self.bucket_offsets[h + 1];
+            for idx in start..end {
+                let node = self.bucket_nodes[idx];
+                let key = std::ptr::from_ref(node.node());
+                match node.node() {
+                    ExprNode::BVar { idx } if *idx < 64 => {
+                        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                        let (digest, written) = bvar_digests()[*idx as usize];
+                        if self.track_distinct && self.distinct.insert(digest) {
+                            self.record_bytes = self.record_bytes.saturating_add(written);
+                        }
+                        self.memo.insert(key, digest);
+                    }
+                    ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
+                        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                        let (digest, written) = prop_sort_digest();
+                        if self.track_distinct && self.distinct.insert(digest) {
+                            self.record_bytes = self.record_bytes.saturating_add(written);
+                        }
+                        self.memo.insert(key, digest);
+                    }
+                    ExprNode::App { f, a } => {
+                        let fd = self.memo[&std::ptr::from_ref(f.node())];
+                        let ad = self.memo[&std::ptr::from_ref(a.node())];
+                        app_keys[app_len] = key;
+                        app_pairs[app_len] = (fd.0, ad.0);
+                        app_len += 1;
+                        if app_len == 8 {
+                            self.flush_app_batch_8(&app_keys, &app_pairs);
+                            app_len = 0;
+                        }
+                    }
+                    _ => {
+                        self.write_non_app_record(node);
+                        let bytes = self.record.stored();
+                        if bytes.len() <= 64 {
+                            let len = bytes.len();
+                            short_keys[short_len] = key;
+                            short_blocks[short_len].fill(0);
+                            short_blocks[short_len][..len].copy_from_slice(bytes);
+                            short_lens[short_len] = len as u32;
+                            short_len += 1;
+                            if short_len == 8 {
+                                self.flush_short_batch_8(&short_keys, &short_blocks, &short_lens);
+                                short_len = 0;
+                            }
+                        } else {
+                            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                            let digest = crate::domain::DomainHasher::hash_one_shot(
+                                crate::domain::Domain::ExprNode,
+                                bytes,
+                            );
+                            if self.track_distinct && self.distinct.insert(digest) {
+                                self.record_bytes =
+                                    self.record_bytes.saturating_add(bytes.len() as u64);
+                            }
+                            self.memo.insert(key, digest);
+                        }
+                    }
+                }
+            }
+            if app_len > 0 {
+                self.flush_app_batch_tail(&app_keys[..app_len], &app_pairs[..app_len]);
+                app_len = 0;
+            }
+            if short_len > 0 {
+                self.flush_short_batch_tail(
+                    &short_keys[..short_len],
+                    &short_blocks[..short_len],
+                    &short_lens[..short_len],
+                );
+                short_len = 0;
+            }
+        }
+        self.memo[&root_key]
+    }
+
+    #[inline]
+    fn flush_app_batch_8(
+        &mut self,
+        keys: &[*const ExprNode; 8],
+        pairs: &[([u8; 32], [u8; 32]); 8],
+    ) {
+        let digests = crate::domain::DomainHasher::hash_batch_app_records::<8>(
+            crate::domain::Domain::ExprNode,
+            EXPR_APP,
+            pairs,
+        );
+        self.hashed_nodes = self.hashed_nodes.saturating_add(8);
+        for i in 0..8 {
+            let d = digests[i];
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(65);
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    #[inline]
+    fn flush_app_batch_tail(&mut self, keys: &[*const ExprNode], pairs: &[([u8; 32], [u8; 32])]) {
+        let mut offset = 0_usize;
+        if pairs.len() >= 4 {
+            let p4: [([u8; 32], [u8; 32]); 4] = std::array::from_fn(|i| pairs[i]);
+            let digests = crate::domain::DomainHasher::hash_batch_app_records::<4>(
+                crate::domain::Domain::ExprNode,
+                EXPR_APP,
+                &p4,
+            );
+            self.hashed_nodes = self.hashed_nodes.saturating_add(4);
+            for i in 0..4 {
+                let d = digests[i];
+                if self.track_distinct && self.distinct.insert(d) {
+                    self.record_bytes = self.record_bytes.saturating_add(65);
+                }
+                self.memo.insert(keys[i], d);
+            }
+            offset = 4;
+        }
+        for i in offset..pairs.len() {
+            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+            let d = crate::domain::DomainHasher::hash_app_record(
+                crate::domain::Domain::ExprNode,
+                EXPR_APP,
+                &crate::domain::Digest(pairs[i].0),
+                &crate::domain::Digest(pairs[i].1),
+            );
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(65);
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    #[inline]
+    fn flush_short_batch_8(
+        &mut self,
+        keys: &[*const ExprNode; 8],
+        blocks: &[[u8; 64]; 8],
+        lens: &[u32; 8],
+    ) {
+        let digests = crate::domain::DomainHasher::hash_batch_single_block::<8>(
+            crate::domain::Domain::ExprNode,
+            blocks,
+            lens,
+        );
+        self.hashed_nodes = self.hashed_nodes.saturating_add(8);
+        for i in 0..8 {
+            let d = digests[i];
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    #[inline]
+    fn flush_short_batch_tail(
+        &mut self,
+        keys: &[*const ExprNode],
+        blocks: &[[u8; 64]],
+        lens: &[u32],
+    ) {
+        let mut offset = 0_usize;
+        if blocks.len() >= 4 {
+            let b4: [[u8; 64]; 4] = std::array::from_fn(|i| blocks[i]);
+            let l4: [u32; 4] = std::array::from_fn(|i| lens[i]);
+            let digests = crate::domain::DomainHasher::hash_batch_single_block::<4>(
+                crate::domain::Domain::ExprNode,
+                &b4,
+                &l4,
+            );
+            self.hashed_nodes = self.hashed_nodes.saturating_add(4);
+            for i in 0..4 {
+                let d = digests[i];
+                if self.track_distinct && self.distinct.insert(d) {
+                    self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+                }
+                self.memo.insert(keys[i], d);
+            }
+            offset = 4;
+        }
+        for i in offset..blocks.len() {
+            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+            let d = crate::domain::DomainHasher::hash_one_shot(
+                crate::domain::Domain::ExprNode,
+                &blocks[i][..(lens[i] as usize)],
+            );
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    fn write_non_app_record(&mut self, node: &Expr) {
+        let ExprMerkle { memo, record, .. } = self;
+        record.clear();
+        let child = |e: &Expr| memo[&std::ptr::from_ref(e.node())];
+        match node.node() {
+            ExprNode::BVar { idx } => {
+                record.u8(EXPR_BVAR);
+                record.u32(*idx);
+            }
+            ExprNode::FVar { id } => {
+                record.u8(EXPR_FVAR);
+                id.0.write_body(record);
+            }
+            ExprNode::MVar { id } => {
+                record.u8(EXPR_MVAR);
+                id.0.write_body(record);
+            }
+            ExprNode::Sort { level } => {
+                record.u8(EXPR_SORT);
+                level.write_body(record);
+            }
+            ExprNode::Const { name, levels } => {
+                record.u8(EXPR_CONST);
+                name.write_body(record);
+                record.u64(levels.len() as u64);
+                for level in levels {
+                    level.write_body(record);
+                }
+            }
+            ExprNode::App { f, a } => {
+                record.u8(EXPR_APP);
+                record.digest(&child(f));
+                record.digest(&child(a));
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                record.u8(EXPR_LAM);
+                binder_name.write_body(record);
+                record.u8(binder_info_tag(*binder_info));
+                record.digest(&child(binder_type));
+                record.digest(&child(body));
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                record.u8(EXPR_FORALL);
+                binder_name.write_body(record);
+                record.u8(binder_info_tag(*binder_info));
+                record.digest(&child(binder_type));
+                record.digest(&child(body));
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                record.u8(EXPR_LET);
+                decl_name.write_body(record);
+                record.bool(*non_dep);
+                record.digest(&child(type_));
+                record.digest(&child(value));
+                record.digest(&child(body));
+            }
+            ExprNode::Lit { literal } => match literal {
+                Literal::Nat(n) => {
+                    record.u8(EXPR_LIT_NAT);
+                    record.u64(n.limbs_le().len() as u64);
+                    for limb in n.limbs_le() {
+                        record.u64(*limb);
+                    }
+                }
+                Literal::Str(text) => {
+                    record.u8(EXPR_LIT_STR);
+                    record.str(text);
+                }
+            },
+            ExprNode::MData { data, expr } => {
+                record.u8(EXPR_MDATA);
+                data.write_body(record);
+                record.digest(&child(expr));
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                record.u8(EXPR_PROJ);
+                struct_name.write_body(record);
+                record.u64(*idx);
+                record.digest(&child(expr));
+            }
+        }
+    }
+
+    /// Hash one node whose children are all memoized.
+    fn node_digest(&mut self, node: &Expr) -> crate::domain::Digest {
+        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+        match node.node() {
+            ExprNode::BVar { idx } if *idx < 64 => {
+                let (digest, written) = bvar_digests()[*idx as usize];
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
+                let (digest, written) = prop_sort_digest();
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::App { f, a } => {
+                let fd = self.memo[&std::ptr::from_ref(f.node())];
+                let ad = self.memo[&std::ptr::from_ref(a.node())];
+                let digest = crate::domain::DomainHasher::hash_app_record(
+                    crate::domain::Domain::ExprNode,
+                    EXPR_APP,
+                    &fd,
+                    &ad,
+                );
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(65);
+                }
+                return digest;
+            }
+            _ => {}
+        }
+        self.write_non_app_record(node);
+        let digest = crate::domain::DomainHasher::hash_one_shot(
+            crate::domain::Domain::ExprNode,
+            self.record.stored(),
+        );
+        if self.track_distinct && self.distinct.insert(digest) {
+            self.record_bytes = self
+                .record_bytes
+                .saturating_add(self.record.written() as u64);
+        }
+        digest
+    }
+}
+
+/// A node's children, in record order.
+fn merkle_children(expr: &Expr) -> [Option<&Expr>; 3] {
+    match expr.node() {
+        ExprNode::App { f, a } => [Some(f), Some(a), None],
+        ExprNode::Lam {
+            binder_type, body, ..
+        }
+        | ExprNode::ForallE {
+            binder_type, body, ..
+        } => [Some(binder_type), Some(body), None],
+        ExprNode::LetE {
+            type_, value, body, ..
+        } => [Some(type_), Some(value), Some(body)],
+        ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => [Some(expr), None, None],
+        ExprNode::BVar { .. }
+        | ExprNode::FVar { .. }
+        | ExprNode::MVar { .. }
+        | ExprNode::Sort { .. }
+        | ExprNode::Const { .. }
+        | ExprNode::Lit { .. } => [None, None, None],
     }
 }
 
@@ -1889,9 +2797,19 @@ mod tests {
             (SCHEMA_WARM_DEFEQ_CACHE, "fln.canon.warm-defeq-cache"),
             (SCHEMA_CARTRIDGE_MANIFEST, "fln.canon.cartridge-manifest"),
             (SCHEMA_CARTRIDGE_ARCHIVE, "fln.canon.cartridge-archive"),
+            (SCHEMA_IR_CALL_GRAPH, "fln.canon.ir-call-graph"),
             (
                 SCHEMA_FLBC_PRODUCT_SIDECAR,
                 "fln.canon.flbc-product-sidecar",
+            ),
+            (SCHEMA_CONSENSUS_RECEIPT, "fln.canon.consensus-receipt"),
+            (
+                SCHEMA_TRANSPARENCY_CHECKPOINT,
+                "fln.canon.transparency-checkpoint",
+            ),
+            (
+                SCHEMA_TRANSPARENCY_AUDIT_BUNDLE,
+                "fln.canon.transparency-audit-bundle",
             ),
         ] {
             assert_eq!(constant.name, expected);
@@ -1910,7 +2828,7 @@ mod tests {
             .filter(|row| row.owner == SchemaOwner::Hash)
             .count();
         assert_eq!(
-            hash_rows, 14,
+            hash_rows, 18,
             "fln-hash owns a schema the constant join above does not cover"
         );
     }
@@ -1944,6 +2862,9 @@ mod tests {
                 // module (`canon`) rather than the crate; recorded here rather than
                 // renamed, because a schema name is frozen once published.
                 SchemaOwner::Hash => "fln.canon.".to_string(),
+                // The composition crate owns capsule profiles; the lower transport
+                // codec remains in fln-hash.
+                SchemaOwner::Fln => "fln.capsule.".to_string(),
                 _ => format!("fln.{subsystem}."),
             };
             for row in SCHEMA_REGISTRY.iter().filter(|row| row.owner == owner) {
@@ -3850,5 +4771,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A bounded encoding is the unbounded one whenever it fits, byte for byte,
+    /// and refuses one byte short of that. The limit is exact, not approximate.
+    #[test]
+    fn bounded_encoding_is_exact_at_its_limit() {
+        let mut generator = Gen(0xb0d0_0001);
+        for _ in 0..200 {
+            let expr = generator.expr(4);
+            let full = expr.to_canonical_bytes();
+            assert_eq!(
+                expr.to_canonical_bytes_within(full.len()),
+                Some(full.clone())
+            );
+            assert_eq!(
+                expr.to_canonical_bytes_within(usize::MAX),
+                Some(full.clone())
+            );
+            assert_eq!(expr.to_canonical_bytes_within(full.len() - 1), None);
+            assert_eq!(expr.to_canonical_bytes_within(0), None);
+        }
+    }
+
+    /// Canonical bytes do not preserve sharing, so a term built by doubling has
+    /// a tree encoding exponential in its heap size. A bounded encoding of one
+    /// with 2^60 tree nodes must answer `None` promptly: the walk stops once the
+    /// writer overflows. Without that stop this test does not finish.
+    #[test]
+    fn bounded_encoding_of_an_exponentially_shared_term_stops_at_its_limit() {
+        let mut term = Expr::const_(Name::str(Name::anonymous(), "leaf"), Vec::new());
+        for _ in 0..60 {
+            term = Expr::app(term.clone(), term);
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(term.to_canonical_bytes_within(1 << 20), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a bounded encoding kept walking after it overflowed: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// An overflowed writer is sticky and stores nothing more, including a write
+    /// that would itself fit into the remaining room.
+    #[test]
+    fn an_overflowed_writer_stores_nothing_further() {
+        let mut w = CanonWriter::with_limit(3);
+        w.u16(7);
+        assert!(!w.overflowed());
+        w.u16(9);
+        assert!(w.overflowed());
+        w.u8(1);
+        assert!(w.overflowed());
+        assert_eq!(w.into_bytes(), 7u16.to_le_bytes().to_vec());
+        let mut unbounded = CanonWriter::new();
+        unbounded.u64(u64::MAX);
+        assert!(!unbounded.overflowed());
+    }
+
+    #[test]
+    fn a_hashing_writer_digests_the_stored_encoding_within_one_chunk() {
+        use crate::domain::{Domain, hash};
+        let write = |w: &mut CanonWriter| {
+            for i in 0..(10 * HASH_CHUNK / 7) {
+                w.str("chunk");
+                w.u16(u16::try_from(i % 65_536).unwrap_or(0));
+            }
+        };
+        let mut stored = CanonWriter::new();
+        write(&mut stored);
+        let mut counted = CanonWriter::counting();
+        write(&mut counted);
+        let mut hashed = CanonHasher::new(Domain::DeclContent);
+        write(&mut hashed);
+        let bytes = stored.into_bytes();
+        assert!(
+            bytes.len() > 9 * HASH_CHUNK,
+            "the stream must span many chunks"
+        );
+        assert!(
+            hashed.writer.buf.capacity() <= 2 * HASH_CHUNK,
+            "a hashing writer held {} bytes",
+            hashed.writer.buf.capacity()
+        );
+        assert_eq!(counted.written(), bytes.len());
+        assert_eq!(hashed.written(), bytes.len());
+        assert_eq!(hashed.finish(), hash(Domain::DeclContent, &bytes));
+        // A different stream is a different digest, not a constant.
+        let mut other = CanonHasher::new(Domain::DeclContent);
+        other.str("chunk");
+        assert_ne!(other.finish(), hash(Domain::DeclContent, &bytes));
+    }
+
+    fn merkle_const(text: &str) -> Expr {
+        Expr::const_(Name::str(Name::anonymous(), text), Vec::new())
+    }
+
+    fn merkle_pair(left: Expr, right: Expr) -> Expr {
+        Expr::app(Expr::app(merkle_const("pair"), left), right)
+    }
+
+    /// Bead fln-merkle-decl-digest-80ni: the digest is of the term, not of its
+    /// sharing. One `x` held twice and two separately built equal `x`s are one term.
+    #[test]
+    fn equal_terms_have_one_merkle_digest_however_they_are_shared() {
+        let build = || Expr::app(merkle_const("f"), merkle_const("a"));
+        let shared = build();
+        let once = merkle_pair(shared.clone(), shared);
+        let twice = merkle_pair(build(), build());
+        let mut left = ExprMerkle::new();
+        let mut right = ExprMerkle::new();
+        assert_eq!(left.root(&once), right.root(&twice));
+        // Sharing changes only how many nodes are hashed, never what is counted.
+        assert_eq!(left.record_bytes(), right.record_bytes());
+        assert!(left.hashed_nodes() < right.hashed_nodes());
+
+        // A different term is a different digest, including a swapped pair.
+        let other = merkle_pair(build(), merkle_const("a"));
+        assert_ne!(
+            ExprMerkle::new().root(&once),
+            ExprMerkle::new().root(&other)
+        );
+        let swapped = merkle_pair(merkle_const("a"), build());
+        assert_ne!(
+            ExprMerkle::new().root(&other),
+            ExprMerkle::new().root(&swapped)
+        );
+    }
+
+    /// A doubling DAG has 2^40 leaves as a tree and 41 distinct nodes; the tree
+    /// encoding could never be hashed, and the Merkle digest hashes each node once.
+    #[test]
+    fn a_doubling_dag_is_hashed_once_per_distinct_node() {
+        let mut term = merkle_const("leaf");
+        for _ in 0..40 {
+            term = Expr::app(term.clone(), term);
+        }
+        let mut merkle = ExprMerkle::new();
+        let digest = merkle.root(&term);
+        assert_eq!(merkle.hashed_nodes(), 41);
+        // A second root over the same nodes hashes nothing new.
+        assert_eq!(merkle.root(&term), digest);
+        assert_eq!(merkle.hashed_nodes(), 41);
+        // Built again from fresh nodes, it is still the same term.
+        let mut rebuilt = merkle_const("leaf");
+        for _ in 0..40 {
+            rebuilt = Expr::app(rebuilt.clone(), rebuilt);
+        }
+        assert_eq!(ExprMerkle::new().root(&rebuilt), digest);
+    }
+
+    /// A node's digest is domain-separated from every other use of the same bytes.
+    #[test]
+    fn expression_node_records_are_hashed_in_their_own_domain() {
+        let leaf = merkle_const("leaf");
+        let mut record = CanonWriter::new();
+        record.u8(EXPR_CONST);
+        Name::str(Name::anonymous(), "leaf").write_body(&mut record);
+        record.u64(0);
+        let digest = ExprMerkle::new().root(&leaf);
+        assert_eq!(
+            digest,
+            crate::domain::hash(crate::domain::Domain::ExprNode, record.stored())
+        );
+        assert_ne!(
+            digest,
+            crate::domain::hash(crate::domain::Domain::DeclContent, record.stored())
+        );
     }
 }

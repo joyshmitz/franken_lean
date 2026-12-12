@@ -1,13 +1,17 @@
-//! The dependency-closure audit (plan D1, §22.1-10; bead franken_lean-xwf):
+//! The dependency-closure audit (plan D1, §22.1-10; beads franken_lean-xwf, fln-883f):
 //! `Cargo.lock` ⇄ `ci/CLOSURE_ALLOWLIST.txt` ⇄ `SUITE.lock` ⇄ `rust-toolchain.toml`.
 //!
 //! What is enforced, both directions, on every run:
 //!
 //! * every `Cargo.lock` package has exactly one allowlist row (name + version + source
-//!   class), and every allowlist row matches a lock package — no unlisted package, no
+//!   class + exact 64-hex checksum for registry crates), and every allowlist row matches
+//!   a lock package — no unlisted package, no unlisted version, no checksum mismatch, no
 //!   stale approval (`FLN-STRUCT-018` / `FLN-STRUCT-019`);
-//! * registry/git packages are prohibited outright: a lock package carrying a `source`
-//!   or `checksum` is a finding, not a policy question (`FLN-STRUCT-018`);
+//! * git and non-crates.io external sources are prohibited outright (`FLN-STRUCT-018`);
+//!   crates.io registry packages are admitted ONLY inside the transitive closure of a
+//!   `SUITE.lock`-pinned FrankenSuite dependency, never as a direct dependency of any
+//!   workspace crate, and must be vendored offline under `vendor/cargo` with a
+//!   matching `.cargo-checksum.json` package digest (`FLN-STRUCT-018`);
 //! * every allowlist policy field is semantic: manifest version/license/dependency
 //!   closure, path-source checksum, build script, target kind, unsafe posture, owner,
 //!   lane, and upgrade authority are independently derived and compared;
@@ -18,7 +22,7 @@
 //! * a missing or malformed governance file is a `FLN-STRUCT-016` finding — the audit
 //!   degrades to findings, never to a silent skip.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -26,6 +30,18 @@ use crate::checks::Finding;
 use crate::graph::{CrateKind, GraphFile};
 use crate::manifest;
 use crate::{ALLOWLIST_FILE, LOCK_FILE, SUITE_LOCK_FILE, TOOLCHAIN_FILE};
+
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const VENDOR_CARGO_DIR: &str = "vendor/cargo";
+
+/// Split a Cargo.lock v4 dependency specification (`"name"`, `"name 1.2.3"`, or
+/// `"name 1.2.3 (registry+...)"`) into `(name, optional_version)`.
+fn parse_lock_dep_spec(spec: &str) -> (&str, Option<&str>) {
+    let mut parts = spec.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let version = parts.next().filter(|token| !token.starts_with('('));
+    (name, version)
+}
 
 #[derive(Debug)]
 pub struct LockPackage {
@@ -59,7 +75,8 @@ pub fn parse_cargo_lock(text: &str, display_path: &str) -> Result<Vec<LockPackag
     let mut current: Option<PendingLockPackage> = None;
     let mut lock_version: Option<u64> = None;
     let mut dependency_array_line: Option<usize> = None;
-    let mut package_names = BTreeSet::new();
+    let mut path_package_names = BTreeSet::new();
+    let mut package_identities = BTreeSet::new();
 
     let mut finish =
         |cur: &mut Option<PendingLockPackage>, out: &mut Vec<LockPackage>| -> Result<(), String> {
@@ -67,16 +84,22 @@ pub fn parse_cargo_lock(text: &str, display_path: &str) -> Result<Vec<LockPackag
                 let name = package
                     .name
                     .ok_or_else(|| format!("{display_path}: package without name"))?;
-                if !package_names.insert(name.clone()) {
+                let version = package
+                    .version
+                    .ok_or_else(|| format!("{display_path}: package without version"))?;
+                if package.source.is_none() && !path_package_names.insert(name.clone()) {
                     return Err(format!(
                         "{display_path}: duplicate package identity for `{name}`"
                     ));
                 }
+                if !package_identities.insert((name.clone(), version.clone())) {
+                    return Err(format!(
+                        "{display_path}: duplicate package identity for `{name}` {version}"
+                    ));
+                }
                 out.push(LockPackage {
                     name,
-                    version: package
-                        .version
-                        .ok_or_else(|| format!("{display_path}: package without version"))?,
+                    version,
                     source: package.source,
                     checksum: package.checksum,
                     dependencies: package.dependencies.unwrap_or_default(),
@@ -346,10 +369,8 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowRow>, String> {
             }
         }
         let source = kv["source"];
-        if source != "workspace" && source != "suite" {
-            return Err(err(
-                "source must be workspace|suite (registry is prohibited)",
-            ));
+        if !matches!(source, "workspace" | "suite" | "registry") {
+            return Err(err("source must be workspace|suite|registry"));
         }
         for field in ["version", "license", "owner"] {
             if !is_safe_atom(kv[field]) {
@@ -363,6 +384,11 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowRow>, String> {
             && !(checksum.len() == 64 && checksum.chars().all(|ch| ch.is_ascii_hexdigit()))
         {
             return Err(err("checksum must be `-` or exactly 64 hexadecimal digits"));
+        }
+        if source == "registry" && checksum == "-" {
+            return Err(err(
+                "registry rows must pin an exact 64-hex checksum (not `-`)",
+            ));
         }
         let build_script = parse_yes_no(kv["build-script"], "build-script").map_err(|e| err(&e))?;
         let proc_macro = parse_yes_no(kv["proc-macro"], "proc-macro").map_err(|e| err(&e))?;
@@ -379,7 +405,13 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowRow>, String> {
         if !["workspace", "suite-lock"].contains(&upgrade) {
             return Err(err("upgrade must be workspace|suite-lock"));
         }
-        if rows.iter().any(|r| r.name == name) {
+        let duplicate = if source == "registry" {
+            rows.iter()
+                .any(|r| r.name == name && (r.source != "registry" || r.version == kv["version"]))
+        } else {
+            rows.iter().any(|r| r.name == name)
+        };
+        if duplicate {
             return Err(err(&format!("duplicate row for `{name}`")));
         }
         rows.push(AllowRow {
@@ -420,6 +452,11 @@ pub struct SuiteLock {
     pub suites: BTreeMap<String, SuitePin>,
     /// allowed suite package -> repo
     pub crates: BTreeMap<String, String>,
+    /// suite package -> its package directory relative to the repo's pinned checkout, for a
+    /// package that does not live at the repository root (e.g. `crates/fastmcp-server`). Absent
+    /// means the root. A direct dependency on the package must resolve to exactly
+    /// `<pin.path>/<subdir>`; it never widens the binding to "anywhere in the repository".
+    pub crate_subdirs: BTreeMap<String, PathBuf>,
     pub reference: Option<(String, String, String)>,
     pub reference_tree: Option<String>,
     pub corpus: Option<(String, String, String)>,
@@ -440,6 +477,129 @@ fn absolute_normal_path(value: &str) -> Option<PathBuf> {
     }
     let normalized: PathBuf = path.components().collect();
     (normalized.to_str() == Some(value)).then_some(normalized)
+}
+
+/// A package subdirectory named by a SUITE.lock `crate` row: relative, built only of normal
+/// components (no `.`, `..`, root or prefix), non-empty, and spelled exactly as it normalizes
+/// (no doubled or trailing separator), so the row cannot name a path outside its repository or
+/// one that two spellings could alias.
+fn relative_normal_path(value: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    if value.is_empty()
+        || path.is_absolute()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let normalized: PathBuf = path.components().collect();
+    (normalized.to_str() == Some(value)).then_some(normalized)
+}
+
+fn audit_root_patch(
+    root: &Path,
+    lock: &SuiteLock,
+    patch: &manifest::RootPatch,
+    findings: &mut Vec<Finding>,
+) {
+    let refuse = |detail: String| Finding {
+        code: "FLN-STRUCT-021",
+        path: format!("Cargo.toml:{}", patch.line),
+        detail,
+    };
+    let Some(repo) = lock.crates.get(&patch.name) else {
+        findings.push(refuse(format!(
+            "[patch.crates-io] redirects `{}`, which is not a SUITE.lock suite package; the root may only patch a suite package to its pinned checkout",
+            patch.name
+        )));
+        return;
+    };
+    let Some(pin) = lock.suites.get(repo) else {
+        return; // parse_suite_lock already rejects a crate row naming an unknown repo.
+    };
+    let joined = root.join(&patch.path);
+    if fs::symlink_metadata(&joined).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        findings.push(refuse(format!(
+            "[patch.crates-io] `{}` path `{}` is a symlink rather than the SUITE.lock authority path",
+            patch.name, patch.path
+        )));
+        return;
+    }
+    let declared = match fs::canonicalize(&joined) {
+        Ok(path) => path,
+        Err(error) => {
+            findings.push(refuse(format!(
+                "[patch.crates-io] `{}` path `{}` cannot be resolved: {error}",
+                patch.name, patch.path
+            )));
+            return;
+        }
+    };
+    let Ok(pinned_root) = fs::canonicalize(&pin.path) else {
+        return; // the checkout itself is reported by the suite-repo pass.
+    };
+    let expected = match lock.crate_subdirs.get(&patch.name) {
+        Some(subdir) => pinned_root.join(subdir),
+        None => pinned_root,
+    };
+    if declared != expected {
+        findings.push(refuse(format!(
+            "[patch.crates-io] `{}` resolves to `{}`, but package→repo→SUITE.lock binds `{}`",
+            patch.name,
+            declared.display(),
+            expected.display()
+        )));
+    }
+}
+
+/// Resolve a suite package's `x.workspace = true` markers the way Cargo does for the one layout
+/// this guard admits: the package's workspace root is the pinned repository's root manifest.
+/// Every other layout is refused rather than approximated. A package declaring its own
+/// `[workspace]` would inherit from itself, and a `Cargo.toml` between the package and the root
+/// could be a nearer workspace. An inherited key the root does not define stays `None`, which the
+/// caller reports as a version or license mismatch rather than reading as a pass.
+fn resolve_suite_inheritance(
+    pin: &SuitePin,
+    package_dir: &Path,
+    package: &manifest::SuitePackageManifest,
+) -> Result<manifest::SuiteWorkspacePackage, String> {
+    let root = fs::canonicalize(&pin.path)
+        .map_err(|error| format!("pinned checkout cannot be canonicalized: {error}"))?;
+    if package_dir != root {
+        if package.declares_workspace {
+            return Err(
+                "the package manifest declares its own [workspace], so Cargo would not inherit from the repository root"
+                    .to_string(),
+            );
+        }
+        let relative = package_dir
+            .strip_prefix(&root)
+            .map_err(|_| "the package directory is outside its pinned checkout".to_string())?;
+        let mut intermediate = root.clone();
+        let components: Vec<Component<'_>> = relative.components().collect();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            intermediate.push(component);
+            if intermediate.join("Cargo.toml").exists() {
+                return Err(format!(
+                    "`{}` sits between the package and the repository root and could be a nearer workspace",
+                    intermediate.join("Cargo.toml").display()
+                ));
+            }
+        }
+    }
+    let root_manifest = root.join("Cargo.toml");
+    let text = fs::read_to_string(&root_manifest)
+        .map_err(|error| format!("`{}` is unavailable: {error}", root_manifest.display()))?;
+    let defaults =
+        manifest::parse_suite_workspace_package(&text, &root_manifest.display().to_string())?;
+    if package.version_inherited && defaults.version.is_none() {
+        return Err("version.workspace = true but [workspace.package] has no version".to_string());
+    }
+    if package.license_inherited && defaults.license.is_none() {
+        return Err("license.workspace = true but [workspace.package] has no license".to_string());
+    }
+    Ok(defaults)
 }
 
 fn is_exact_nightly(s: &str) -> bool {
@@ -535,7 +695,7 @@ pub fn parse_suite_lock(text: &str) -> Result<SuiteLock, String> {
                     return Err(err("duplicate suite row"));
                 }
             }
-            "crate" if tokens.len() == 3 => {
+            "crate" if tokens.len() == 3 || tokens.len() == 4 => {
                 if !is_safe_atom(tokens[1]) {
                     return Err(err("crate package name contains unsupported characters"));
                 }
@@ -549,6 +709,15 @@ pub fn parse_suite_lock(text: &str) -> Result<SuiteLock, String> {
                     .is_some()
                 {
                     return Err(err("duplicate crate row"));
+                }
+                if let Some(subdir) = tokens.get(3) {
+                    let subdir = subdir
+                        .strip_prefix("path=")
+                        .and_then(relative_normal_path)
+                        .ok_or_else(|| {
+                            err("crate row path must be path=<relative normalized subdirectory>")
+                        })?;
+                    lock.crate_subdirs.insert(tokens[1].to_string(), subdir);
                 }
             }
             "reference" if tokens.len() == 5 => {
@@ -712,7 +881,7 @@ pub fn parse_toolchain_channel(text: &str) -> Result<String, String> {
                 }
             }
             "components" | "targets" => {
-                toolchain_string_array(value.trim()).map_err(&err)?;
+                toolchain_string_array(value.trim()).map_err(err)?;
             }
             "profile" => {
                 let profile = toolchain_quoted(value.trim())
@@ -912,6 +1081,74 @@ fn policy_for_dependency_section(section: &str) -> &'static str {
     }
 }
 
+/// Extract the exact 64-hex `"package"` digest from a vendored crate's `.cargo-checksum.json`.
+fn extract_cargo_checksum_package(text: &str) -> Option<String> {
+    let key = "\"package\"";
+    let idx = text.find(key)?;
+    let rest = text[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let digest = &rest[..end];
+    if digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        Some(digest.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn verify_vendored_crate(
+    vendor_root: &Path,
+    name: &str,
+    version: &str,
+    expected_checksum: &str,
+) -> Result<(), String> {
+    let versioned = vendor_root.join(format!("{name}-{version}"));
+    let plain = vendor_root.join(name);
+    let candidates = [versioned, plain];
+    let mut seen_mismatch: Option<String> = None;
+
+    for candidate in &candidates {
+        let Ok(meta) = fs::symlink_metadata(candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "vendored crate path `{}` is a symlink",
+                candidate.display()
+            ));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let checksum_path = candidate.join(".cargo-checksum.json");
+        let text = fs::read_to_string(&checksum_path)
+            .map_err(|e| format!("cannot read `{}`: {e}", checksum_path.display()))?;
+        let Some(actual) = extract_cargo_checksum_package(&text) else {
+            return Err(format!(
+                "`{}` is missing a valid 64-hex `package` digest",
+                checksum_path.display()
+            ));
+        };
+        if actual == expected_checksum {
+            return Ok(());
+        }
+        seen_mismatch = Some(format!(
+            "`{}` package digest `{actual}` != expected `{expected_checksum}`",
+            checksum_path.display()
+        ));
+    }
+
+    if let Some(detail) = seen_mismatch {
+        Err(detail)
+    } else {
+        Err(format!(
+            "vendored crate `{name}` {version} not found under `{}`",
+            vendor_root.display()
+        ))
+    }
+}
+
 /// Run the closure audit. Missing/malformed governance files degrade to
 /// `FLN-STRUCT-016` findings so the remaining structural checks still report.
 pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
@@ -957,71 +1194,287 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
 
     let manifests = workspace_manifests(root, graph);
     if let (Some(packages), Some(rows)) = (&packages, &rows) {
-        let lock_by_name: BTreeMap<&str, &LockPackage> = packages
-            .iter()
-            .map(|package| (package.name.as_str(), package))
-            .collect();
-        let row_by_name: BTreeMap<&str, &AllowRow> =
-            rows.iter().map(|row| (row.name.as_str(), row)).collect();
+        let mut path_lock_by_name: BTreeMap<&str, &LockPackage> = BTreeMap::new();
+        let mut lock_by_key: BTreeMap<(&str, &str), &LockPackage> = BTreeMap::new();
+        let mut lock_versions_by_name: BTreeMap<&str, Vec<&LockPackage>> = BTreeMap::new();
+        for package in packages {
+            if package.source.is_none() && package.checksum.is_none() {
+                path_lock_by_name.insert(package.name.as_str(), package);
+            }
+            lock_by_key.insert((package.name.as_str(), package.version.as_str()), package);
+            lock_versions_by_name
+                .entry(package.name.as_str())
+                .or_default()
+                .push(package);
+        }
+
+        let mut path_row_by_name: BTreeMap<&str, &AllowRow> = BTreeMap::new();
+        let mut registry_rows_by_key: BTreeMap<(&str, &str), &AllowRow> = BTreeMap::new();
+        let mut registry_rows_by_name: BTreeMap<&str, Vec<&AllowRow>> = BTreeMap::new();
+        for row in rows {
+            if row.source == "registry" {
+                registry_rows_by_key.insert((row.name.as_str(), row.version.as_str()), row);
+                registry_rows_by_name
+                    .entry(row.name.as_str())
+                    .or_default()
+                    .push(row);
+            } else {
+                path_row_by_name.insert(row.name.as_str(), row);
+            }
+        }
+
+        // Resolve one Cargo.lock dependency string to its target LockPackage(s).
+        let resolve_dep = |spec: &str| -> Result<&LockPackage, String> {
+            let (dep_name, dep_ver) = parse_lock_dep_spec(spec);
+            if let Some(version) = dep_ver {
+                lock_by_key
+                    .get(&(dep_name, version))
+                    .copied()
+                    .ok_or_else(|| format!("dependency `{spec}` has no matching package record"))
+            } else {
+                match lock_versions_by_name.get(dep_name).map(Vec::as_slice) {
+                    Some([only]) => Ok(*only),
+                    Some(many) if many.len() > 1 => Err(format!(
+                        "unversioned dependency `{spec}` is ambiguous across {} versions",
+                        many.len()
+                    )),
+                    _ => Err(format!("dependency `{spec}` has no package record")),
+                }
+            }
+        };
+
+        // Compute the transitive closure reachable from SUITE.lock-pinned `source=suite` packages.
+        let mut reachable_from_suite: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut queue: VecDeque<&LockPackage> = VecDeque::new();
+        for package in packages {
+            if package.source.is_none()
+                && package.checksum.is_none()
+                && path_row_by_name
+                    .get(package.name.as_str())
+                    .is_some_and(|row| row.source == "suite")
+                && graph.suite_deps.iter().any(|name| name == &package.name)
+                && reachable_from_suite.insert((package.name.as_str(), package.version.as_str()))
+            {
+                queue.push_back(package);
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            for dep in &current.dependencies {
+                if let Ok(target) = resolve_dep(dep)
+                    && reachable_from_suite.insert((target.name.as_str(), target.version.as_str()))
+                {
+                    queue.push_back(target);
+                }
+            }
+        }
+
+        let mut active_registry_packages: Vec<(&LockPackage, &AllowRow)> = Vec::new();
+        let mut unmatched_registry_names: BTreeSet<&str> = BTreeSet::new();
 
         for package in packages {
             if package.source.is_some() || package.checksum.is_some() {
-                findings.push(policy_finding(
-                    LOCK_FILE,
-                    format!(
-                        "package `{}` comes from a registry/git source — external packages are prohibited (D1)",
-                        package.name
-                    ),
-                ));
-                continue;
-            }
-            match row_by_name.get(package.name.as_str()) {
-                None => findings.push(policy_finding(
-                    LOCK_FILE,
-                    format!(
-                        "package `{}` {} has no row in {ALLOWLIST_FILE}",
-                        package.name, package.version
-                    ),
-                )),
-                Some(row) if row.version != package.version => {
-                    findings.push(policy_finding(
-                        ALLOWLIST_FILE,
-                        format!(
-                            "package `{}`: lock has {}, allowlist approves {}",
-                            package.name, package.version, row.version
-                        ),
-                    ));
-                }
-                Some(row) => {
-                    if row.source == "workspace" && !graph.crates.contains_key(&package.name) {
-                        findings.push(policy_finding(
-                            ALLOWLIST_FILE,
-                            format!(
-                                "package `{}` claims source=workspace but is not a declared workspace crate",
-                                package.name
-                            ),
-                        ));
-                    }
-                    if row.source == "suite"
-                        && !graph.suite_deps.iter().any(|name| name == &package.name)
-                    {
-                        findings.push(policy_finding(
-                            ALLOWLIST_FILE,
-                            format!(
-                                "package `{}` claims source=suite but is not a WORKSPACE_GRAPH suite-dep",
-                                package.name
-                            ),
-                        ));
-                    }
-                }
-            }
-            for dependency in &package.dependencies {
-                if !lock_by_name.contains_key(dependency.as_str()) {
+                if package.source.as_deref() != Some(CRATES_IO_SOURCE) {
                     findings.push(policy_finding(
                         LOCK_FILE,
                         format!(
-                            "package `{}` names dependency `{dependency}` which has no package record",
-                            package.name
+                            "package `{}` {} uses non-crates.io external/git source `{}` — prohibited (D1)",
+                            package.name,
+                            package.version,
+                            package.source.as_deref().unwrap_or("<missing>")
+                        ),
+                    ));
+                    unmatched_registry_names.insert(package.name.as_str());
+                } else {
+                    let Some(lock_checksum) = package.checksum.as_deref() else {
+                        findings.push(policy_finding(
+                            LOCK_FILE,
+                            format!(
+                                "registry package `{}` {} is missing a SHA-256 checksum (D1)",
+                                package.name, package.version
+                            ),
+                        ));
+                        unmatched_registry_names.insert(package.name.as_str());
+                        continue;
+                    };
+                    match registry_rows_by_key
+                        .get(&(package.name.as_str(), package.version.as_str()))
+                    {
+                        Some(row) => {
+                            if row.checksum != lock_checksum {
+                                findings.push(policy_finding(
+                                    LOCK_FILE,
+                                    format!(
+                                        "registry package `{}` {}: lock checksum `{lock_checksum}` != allowlist checksum `{}` (D1)",
+                                        package.name, package.version, row.checksum
+                                    ),
+                                ));
+                            }
+                            if row.upgrade != "suite-lock" {
+                                findings.push(policy_finding(
+                                    ALLOWLIST_FILE,
+                                    format!(
+                                        "registry package `{}` {} requires upgrade=suite-lock, found `{}`",
+                                        package.name, package.version, row.upgrade
+                                    ),
+                                ));
+                            }
+                            if !matches!(row.unsafe_audit.as_str(), "forbid" | "external") {
+                                findings.push(policy_finding(
+                                    ALLOWLIST_FILE,
+                                    format!(
+                                        "registry package `{}` {} requires unsafe-audit=forbid|external, found `{}`",
+                                        package.name, package.version, row.unsafe_audit
+                                    ),
+                                ));
+                            }
+                            if !reachable_from_suite
+                                .contains(&(package.name.as_str(), package.version.as_str()))
+                            {
+                                findings.push(policy_finding(
+                                    LOCK_FILE,
+                                    format!(
+                                        "registry package `{}` {} is not reachable from any SUITE.lock-pinned FrankenSuite dependency (D1)",
+                                        package.name, package.version
+                                    ),
+                                ));
+                            }
+                            active_registry_packages.push((package, row));
+                        }
+                        None => {
+                            unmatched_registry_names.insert(package.name.as_str());
+                            if let Some(approved) = registry_rows_by_name.get(package.name.as_str())
+                            {
+                                let versions: Vec<&str> =
+                                    approved.iter().map(|r| r.version.as_str()).collect();
+                                findings.push(policy_finding(
+                                    LOCK_FILE,
+                                    format!(
+                                        "registry package `{}`: lock has {}, allowlist approves [{}] (D1)",
+                                        package.name,
+                                        package.version,
+                                        versions.join(", ")
+                                    ),
+                                ));
+                            } else {
+                                findings.push(policy_finding(
+                                    LOCK_FILE,
+                                    format!(
+                                        "package `{}` {} comes from registry source `{}` and has no reviewed row in {ALLOWLIST_FILE} (D1)",
+                                        package.name, package.version, CRATES_IO_SOURCE
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                match path_row_by_name.get(package.name.as_str()) {
+                    None => findings.push(policy_finding(
+                        LOCK_FILE,
+                        format!(
+                            "package `{}` {} has no row in {ALLOWLIST_FILE}",
+                            package.name, package.version
+                        ),
+                    )),
+                    Some(row) if row.version != package.version => {
+                        findings.push(policy_finding(
+                            ALLOWLIST_FILE,
+                            format!(
+                                "package `{}`: lock has {}, allowlist approves {}",
+                                package.name, package.version, row.version
+                            ),
+                        ));
+                    }
+                    Some(row) => {
+                        if row.source == "workspace" && !graph.crates.contains_key(&package.name) {
+                            findings.push(policy_finding(
+                                ALLOWLIST_FILE,
+                                format!(
+                                    "package `{}` claims source=workspace but is not a declared workspace crate",
+                                    package.name
+                                ),
+                            ));
+                        }
+                        if row.source == "suite"
+                            && !graph.suite_deps.iter().any(|name| name == &package.name)
+                        {
+                            findings.push(policy_finding(
+                                ALLOWLIST_FILE,
+                                format!(
+                                    "package `{}` claims source=suite but is not a WORKSPACE_GRAPH suite-dep",
+                                    package.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let is_workspace_pkg =
+                package.source.is_none() && graph.crates.contains_key(&package.name);
+            for dependency in &package.dependencies {
+                match resolve_dep(dependency) {
+                    Ok(target) => {
+                        if is_workspace_pkg && target.source.is_some() {
+                            findings.push(policy_finding(
+                                LOCK_FILE,
+                                format!(
+                                    "workspace crate `{}` directly depends on registry package `{}` {} — D1 forbids direct registry dependencies on fln-* crates",
+                                    package.name, target.name, target.version
+                                ),
+                            ));
+                        }
+                    }
+                    Err(detail) => {
+                        findings.push(policy_finding(
+                            LOCK_FILE,
+                            format!("package `{}` names {detail}", package.name),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Offline build guarantee (fln-883f): whenever any allowlisted registry crate is
+        // present in Cargo.lock, the governed `vendor/cargo` directory must exist (without
+        // introducing a forbidden `.cargo/config.toml`) and contain every active registry
+        // crate at its exact allowlisted SHA-256 checksum so `--offline` builds work on
+        // every host via explicit `--config source.crates-io.replace-with=...`.
+        if !active_registry_packages.is_empty() {
+            let vendor_root = root.join(VENDOR_CARGO_DIR);
+            match fs::symlink_metadata(&vendor_root) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    findings.push(policy_finding(
+                        VENDOR_CARGO_DIR,
+                        format!(
+                            "vendor directory `{VENDOR_CARGO_DIR}` is a symlink; offline vendor root must be a governed directory"
+                        ),
+                    ));
+                }
+                Ok(meta) if meta.is_dir() => {
+                    for (pkg, row) in &active_registry_packages {
+                        if let Err(detail) = verify_vendored_crate(
+                            &vendor_root,
+                            &pkg.name,
+                            &pkg.version,
+                            &row.checksum,
+                        ) {
+                            findings.push(policy_finding(
+                                VENDOR_CARGO_DIR,
+                                format!(
+                                    "offline vendor check failed for `{}` {}: {detail}",
+                                    pkg.name, pkg.version
+                                ),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    findings.push(policy_finding(
+                        VENDOR_CARGO_DIR,
+                        format!(
+                            "Cargo.lock has {} registry package(s) but governed vendor directory `{VENDOR_CARGO_DIR}` is missing for offline builds",
+                            active_registry_packages.len()
                         ),
                     ));
                 }
@@ -1029,22 +1482,23 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
         }
 
         for (name, declaration) in &graph.crates {
-            if !lock_by_name.contains_key(name.as_str()) {
+            if !path_lock_by_name.contains_key(name.as_str()) {
                 findings.push(policy_finding(
                     LOCK_FILE,
                     format!("workspace crate `{name}` has no Cargo.lock package record"),
                 ));
             }
-            if !row_by_name.contains_key(name.as_str()) {
+            if !path_row_by_name.contains_key(name.as_str()) {
                 findings.push(policy_finding(
                     ALLOWLIST_FILE,
                     format!("workspace crate `{name}` has no reviewed allowlist row"),
                 ));
             }
 
-            let (Some(row), Some(info)) =
-                (row_by_name.get(name.as_str()).copied(), manifests.get(name))
-            else {
+            let (Some(row), Some(info)) = (
+                path_row_by_name.get(name.as_str()).copied(),
+                manifests.get(name),
+            ) else {
                 continue;
             };
             if row.source != "workspace" {
@@ -1149,7 +1603,7 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
         }
 
         for (name, info) in &manifests {
-            let Some(package) = lock_by_name.get(name.as_str()) else {
+            let Some(package) = path_lock_by_name.get(name.as_str()) else {
                 continue;
             };
             let manifest_dependencies: BTreeSet<String> = info
@@ -1158,13 +1612,17 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                 .iter()
                 .map(|dependency| dependency.name.clone())
                 .collect();
-            if manifest_dependencies != package.dependencies {
+            let lock_dependencies: BTreeSet<String> = package
+                .dependencies
+                .iter()
+                .map(|dependency| parse_lock_dep_spec(dependency).0.to_string())
+                .collect();
+            if manifest_dependencies != lock_dependencies {
                 let only_manifest: Vec<&str> = manifest_dependencies
-                    .difference(&package.dependencies)
+                    .difference(&lock_dependencies)
                     .map(String::as_str)
                     .collect();
-                let only_lock: Vec<&str> = package
-                    .dependencies
+                let only_lock: Vec<&str> = lock_dependencies
                     .difference(&manifest_dependencies)
                     .map(String::as_str)
                     .collect();
@@ -1177,18 +1635,20 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
             }
         }
 
-        let lock_names: BTreeSet<&str> = packages
-            .iter()
-            .map(|package| package.name.as_str())
-            .collect();
         for row in rows {
-            if !lock_names.contains(row.name.as_str()) {
+            let matched = if row.source == "registry" {
+                lock_by_key.contains_key(&(row.name.as_str(), row.version.as_str()))
+                    || unmatched_registry_names.contains(row.name.as_str())
+            } else {
+                path_lock_by_name.contains_key(row.name.as_str())
+            };
+            if !matched {
                 findings.push(Finding {
                     code: "FLN-STRUCT-019",
                     path: ALLOWLIST_FILE.to_string(),
                     detail: format!(
-                        "allowlist row `{}` matches no Cargo.lock package (stale approval)",
-                        row.name
+                        "allowlist row `{}` {} matches no Cargo.lock package (stale approval)",
+                        row.name, row.version
                     ),
                 });
             }
@@ -1236,6 +1696,20 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                 });
             }
         }
+        // The root may redirect a registry package with `[patch.crates-io]` only when that
+        // package is a SUITE.lock suite package and the redirect lands exactly on its pinned
+        // checkout (plus the row's subdirectory). This is what unifies a suite repository that
+        // names a sibling suite package by registry version (fastmcp_rust's `asupersync =
+        // "=0.7.0"`) with the pinned checkout, and it is all a patch may do here: a non-suite
+        // package, another path, or a symlink is refused, so the table cannot substitute a
+        // registry crate with local code.
+        if let Ok(text) = fs::read_to_string(root.join("Cargo.toml"))
+            && let Ok(root_manifest) = manifest::parse_root_manifest(&text, "Cargo.toml")
+        {
+            for patch in &root_manifest.crates_io_patches {
+                audit_root_patch(root, lock, patch, &mut findings);
+            }
+        }
         for pkg in lock.crates.keys() {
             if !graph.suite_deps.iter().any(|s| s == pkg) {
                 findings.push(Finding {
@@ -1251,10 +1725,14 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
         if let (Some(packages), Some(rows)) = (&packages, &rows) {
             let lock_by_name: BTreeMap<&str, &LockPackage> = packages
                 .iter()
+                .filter(|package| package.source.is_none() && package.checksum.is_none())
                 .map(|package| (package.name.as_str(), package))
                 .collect();
-            let row_by_name: BTreeMap<&str, &AllowRow> =
-                rows.iter().map(|row| (row.name.as_str(), row)).collect();
+            let row_by_name: BTreeMap<&str, &AllowRow> = rows
+                .iter()
+                .filter(|row| row.source != "registry")
+                .map(|row| (row.name.as_str(), row))
+                .collect();
             let mut verified_repos = BTreeSet::new();
 
             for row in rows.iter().filter(|row| row.source == "suite") {
@@ -1441,8 +1919,15 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                             continue;
                         }
                     };
+                    // The package directory is the canonical pin joined with the row's lexically
+                    // normal subdirectory, and the comparison stays exact: `declared` is canonical,
+                    // so a subdirectory reached through a symlink inside the repository is refused
+                    // rather than followed, and a row naming a subdirectory refuses the repo root.
                     let expected = match fs::canonicalize(&pin.path) {
-                        Ok(path) => path,
+                        Ok(path) => match lock.crate_subdirs.get(&dependency.name) {
+                            Some(subdir) => path.join(subdir),
+                            None => path,
+                        },
                         Err(_) => continue, // FLN-STRUCT-031 emitted above.
                     };
                     if declared != expected {
@@ -1473,19 +1958,43 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                         }
                     };
                     let display = suite_manifest_path.display().to_string();
-                    let suite_manifest = match manifest::parse(&suite_text, &display) {
+                    let suite_manifest = match manifest::parse_suite_package(&suite_text, &display)
+                    {
                         Ok(manifest) => manifest,
                         Err(detail) => {
                             findings.push(suite_finding(
-                                &display,
-                                format!(
-                                    "suite package `{}` manifest is outside the constrained closure grammar: {detail}",
-                                    dependency.name
-                                ),
-                            ));
+                                    &display,
+                                    format!(
+                                        "suite package `{}` manifest failed audited package metadata extraction: {detail}",
+                                        dependency.name
+                                    ),
+                                ));
                             continue;
                         }
                     };
+                    let mut suite_manifest = suite_manifest;
+                    if suite_manifest.version_inherited || suite_manifest.license_inherited {
+                        match resolve_suite_inheritance(pin, &declared, &suite_manifest) {
+                            Ok(defaults) => {
+                                if suite_manifest.version_inherited {
+                                    suite_manifest.version = defaults.version;
+                                }
+                                if suite_manifest.license_inherited {
+                                    suite_manifest.license = defaults.license;
+                                }
+                            }
+                            Err(detail) => {
+                                findings.push(suite_finding(
+                                    &display,
+                                    format!(
+                                        "suite package `{}` inherits workspace metadata that cannot be resolved exactly: {detail}",
+                                        dependency.name
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     if suite_manifest.name != dependency.name {
                         findings.push(suite_finding(
                             &display,
@@ -1529,21 +2038,26 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                             ),
                         ));
                     }
-                    if row.proc_macro {
+                    if row.proc_macro != suite_manifest.proc_macro {
                         findings.push(policy_finding(
                             ALLOWLIST_FILE,
                             format!(
-                                "suite package `{}` claims proc-macro=yes, but its constrained manifest has no proc-macro target",
-                                dependency.name
+                                "suite package `{}` allowlist proc-macro={} but manifest lib.proc-macro is {}",
+                                dependency.name,
+                                if row.proc_macro { "yes" } else { "no" },
+                                suite_manifest.proc_macro
                             ),
                         ));
                     }
-                    if row.native_link {
+                    let has_native_link = suite_manifest.links.is_some();
+                    if row.native_link != has_native_link {
                         findings.push(policy_finding(
                             ALLOWLIST_FILE,
                             format!(
-                                "suite package `{}` claims native-link=yes, but its constrained manifest has no links key",
-                                dependency.name
+                                "suite package `{}` allowlist native-link={} but manifest links presence is {}",
+                                dependency.name,
+                                if row.native_link { "yes" } else { "no" },
+                                has_native_link
                             ),
                         ));
                     }
@@ -1774,6 +2288,37 @@ mod tests {
                 "[toolchain]\nchannel = \"nightly-2026-07-13\"\nprofile = \"fast\"\n"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_registry_allowlist_and_vendor_config() {
+        let csum = "5f0e2c6ed6606019b4e29e69dbaba95b11854410e5347d525002456dbbb786b6";
+        let csum2 = "3078c7629b62d3f0439d1892204acaf4722ef9a126640836a75b38ce6fc36318";
+        let multi = format!(
+            "schema fln-closure-allowlist/1\n\
+             package block-buffer version=0.10.4 source=registry checksum={csum} license=MIT build-script=no proc-macro=no native-link=no unsafe-audit=external policy=runtime owner=RustCrypto upgrade=suite-lock reason=dep1\n\
+             package block-buffer version=0.12.1 source=registry checksum={csum2} license=MIT build-script=no proc-macro=no native-link=no unsafe-audit=external policy=runtime owner=RustCrypto upgrade=suite-lock reason=dep2\n"
+        );
+        let rows = parse_allowlist(&multi).expect("multi-version registry rows parse");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].checksum, csum);
+        assert_eq!(rows[1].version, "0.12.1");
+
+        // Duplicate (name, version) for registry row is rejected.
+        let dup_ver = format!(
+            "{multi}package block-buffer version=0.10.4 source=registry checksum={csum} license=MIT build-script=no proc-macro=no native-link=no unsafe-audit=external policy=runtime owner=RustCrypto upgrade=suite-lock reason=dup\n"
+        );
+        assert!(parse_allowlist(&dup_ver).is_err());
+
+        // Vendored .cargo-checksum.json package digest extraction.
+        assert_eq!(
+            extract_cargo_checksum_package(&format!(r#"{{"files":{{}},"package":"{csum}"}}"#)),
+            Some(csum.to_string())
+        );
+        assert_eq!(
+            extract_cargo_checksum_package(r#"{"files":{},"package":"short"}"#),
+            None
         );
     }
 }

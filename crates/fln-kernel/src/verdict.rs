@@ -140,10 +140,16 @@ const fn round_up_to_power_of_two(n: usize) -> usize {
 pub struct EngineId(&'static str);
 
 impl EngineId {
-    /// The certified small-step engine in this crate — the only engine that
-    /// exists today (`fln-checker` is an independence boundary and a schema,
-    /// not an implementation that decides verdicts).
+    /// The certified small-step engine in this crate — the only kernel engine
+    /// implemented here today (`fln-checker` is a separate independent
+    /// declaration-checker crate outside `fln-kernel`, not a second `fln-kernel`
+    /// engine).
     pub const K1: EngineId = EngineId("fln-kernel/k1");
+
+    /// Every checking engine this crate implements. Status surfaces derive what they
+    /// report from this list (`fln doctor` names K2 as not implemented only while it is
+    /// absent here), so a claim about which engines exist cannot drift from the code.
+    pub const IMPLEMENTED: &'static [EngineId] = &[EngineId::K1];
 
     /// Name another engine. Public because a second engine has to be able to
     /// state its own identity, and stating one grants nothing — exactly as
@@ -722,7 +728,20 @@ impl Budget {
     /// stack calibration and unchanged by it. They are also **engine-local**:
     /// see [`Bound::Steps`] for why a step count is never comparable across
     /// engines even when both engines are honest.
-    pub const DEFAULT_STEPS: u64 = 10_000_000;
+    ///
+    /// Calibrated to 500,000,000 from pinned Reference v4.32.0 measurements
+    /// (`fln-frontier-k1-step-stops-since-s25-uvm6`): upstream `.olean` replay
+    /// (`Lean/Replay.lean:60`, `Lean/Environment.lean:2553`) passes
+    /// `maxHeartbeats = 0` (unbounded) to `Kernel.Environment.addDeclCore`
+    /// because `.olean` files carry no `set_option maxHeartbeats` metadata,
+    /// while source elaboration defaults to 200,000,000 (`Lean/CoreM.lean:31`)
+    /// and Mathlib declarations routinely raise it further. On
+    /// `Mathlib.Algebra.Polynomial.Derivative::Polynomial.iterate_derivative_derivative_mul_X`,
+    /// pinned Reference `addDeclCore` spends `(134_201_344, 134_217_728]`
+    /// `g_heartbeat` and `348_896_102` `IO.getNumHeartbeats` (35.365 s), while
+    /// K1 in pin-faithful last-to-first argument order (`68429a1a`) consumes
+    /// `464_519_812` steps (1.331x Reference `IO.getNumHeartbeats`).
+    pub const DEFAULT_STEPS: u64 = 500_000_000;
 
     /// The traversal depth [`Budget::DEFAULT`] offers.
     ///

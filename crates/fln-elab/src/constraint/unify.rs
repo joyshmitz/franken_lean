@@ -12,14 +12,27 @@
 //! its metavariables, universes and constraint queue, atomically on success.
 //! Failures retain spent work but no speculative assignments or wake-ups.
 
+mod application_congruence;
+mod application_head;
+mod assignment_types;
+mod assignment_universes;
+mod delayed;
+mod flex_flex;
+mod local_facts;
+mod normalize;
+mod pattern_spine;
+mod pending;
+mod proof_irrelevance;
+mod record_eta;
+mod reduce;
 mod residual;
 
-use crate::constraint::Constraint;
+use crate::constraint::{Constraint, ConstraintId};
 use crate::lctx::LocalContext;
-use crate::mvar::{AssignmentJustification, MetavarError, MetavarKind};
+use crate::mvar::{AssignmentJustification, MetavarError, MetavarKind, MetavarStore};
 use crate::txn::ElabTxn;
-use crate::universe::UniverseInstantiationError;
-use fln_core::expr::{Expr, ExprNode, FVarId, MVarId};
+use crate::universe::{UniverseInstantiationError, UniverseStore};
+use fln_core::expr::{Expr, ExprNode, FVarId, Literal, MVarId};
 use fln_core::level::{LMVarId, Level, LevelView};
 use fln_core::name::Name;
 use fln_core::outcome::Outcome;
@@ -28,14 +41,27 @@ use fln_env::constants::{
 };
 use fln_kernel::verdict::{Budget, Verdict};
 use fln_kernel::{Declaration, check};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(super) use delayed::DelayedConstraint;
+pub use pending::{PendingAnswer, PendingSynthesis};
 
 /// Native delta policy. Opaque declarations, unsafe definitions and partial
-/// definitions never unfold. Polymorphic delta is outside this bounded lane.
+/// definitions never unfold. Polymorphic bodies are instantiated simultaneously
+/// before reduction, under the same work and cancellation budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnificationTransparency {
     None,
     Abbreviations,
+    /// The pin's `instances` transparency, at which instance selection runs:
+    /// abbreviations, plus definitions whose reducibility status is `reducible`
+    /// or `implicitReducible` (instances among them; bead fln-gkhu).
+    Instances,
+    /// Ordinary term conversion at the pin's `default` transparency: safe
+    /// definitions may unfold unless their effective status is `irreducible`.
+    /// Comparison uses lazy outer delta after the quick assignment rules.
+    Default,
+    /// Unfold every safe definition, including explicitly irreducible ones.
     SafeDefinitions,
 }
 
@@ -46,6 +72,30 @@ pub struct UnificationBudget {
     pub max_assignments: usize,
     pub max_metavar_depth: u32,
     pub transparency: UnificationTransparency,
+    /// Reduce applications whose original head is a lambda. Applying arguments
+    /// to a function exposed by another reduction remains part of that step.
+    pub beta: bool,
+    /// Reduce admitted recursors and quotient eliminators.
+    pub iota: bool,
+    /// Substitute local `let` expressions, independently of local declarations.
+    pub zeta: bool,
+    /// Include nondependent `have` expressions in zeta reduction.
+    pub zeta_have: bool,
+    /// Discard unused let/have binders even when zeta reduction is disabled.
+    pub zeta_unused: bool,
+    /// Reduce structure projections, including class projection shortcuts.
+    pub proj: bool,
+    /// Unfold local let declarations. This is independent of global delta
+    /// transparency; automatic `simp` closure leaves these names closed.
+    pub zeta_delta: bool,
+    /// Enable the direct comparison of proofs of the same proposition. Fixed
+    /// recursion parameters use the pin's `withoutProofIrrelevance` policy.
+    pub proof_irrelevance: bool,
+    /// The pin's `offsetCnstrs` (`isDefEqOffset`, vendored Lean/Meta/Offset.lean:116):
+    /// Nat offsets and literals over the canonical class terms (`n + 1`, `2`) are
+    /// compared before either side is reduced. Only `rw`'s occurrence query sets it;
+    /// elsewhere offsets are still compared after delta exposes `Nat.add`.
+    pub offset_constraints: bool,
     /// A separate, caller-calibrated bound for each assignment's K1 check.
     pub kernel: Budget,
 }
@@ -58,6 +108,15 @@ impl UnificationBudget {
             max_assignments: 256,
             max_metavar_depth: 0,
             transparency: UnificationTransparency::Abbreviations,
+            beta: true,
+            iota: true,
+            zeta: true,
+            zeta_have: true,
+            zeta_unused: true,
+            proj: true,
+            zeta_delta: true,
+            proof_irrelevance: true,
+            offset_constraints: false,
             kernel,
         }
     }
@@ -73,7 +132,11 @@ pub enum UnificationDeferred {
     EscapingLocal(MVarId),
     UnresolvedAssignmentType(MVarId),
     CyclicUniverse(LMVarId),
+    ReadOnlyUniverse(LMVarId),
     InvalidLocalContext,
+    UnresolvedTypingConstraint(ConstraintId),
+    InvalidTypingContext(ConstraintId),
+    UnresolvedDelayedAssignment(ConstraintId),
 }
 
 /// Nonanswers are not flattened into a Boolean or a kernel rejection. In
@@ -94,10 +157,23 @@ pub enum UnificationError {
     HeartbeatLimit,
     LooseBoundVariable,
     ExpressionScope,
+    /// The reducibility journal an `Instances`/`Default` unfold consults was unreadable.
+    Reducibility(crate::reducibility::ReducibilityError),
+    /// Class projection reduction could not establish the admitted class registry.
+    InstanceRegistry(crate::instances::InstanceRegistryError),
     Metavariable(MetavarError),
     Universe(UniverseInstantiationError),
+    /// A native proof-conversion check stopped without a Boolean answer.
+    ConversionCheck {
+        outcome: Box<Outcome<Verdict>>,
+    },
     AssignmentCheck {
         id: MVarId,
+        outcome: Box<Outcome<Verdict>>,
+    },
+    /// The original queued term, not just its synthesized type, failed K1.
+    ConstraintCheck {
+        id: ConstraintId,
         outcome: Box<Outcome<Verdict>>,
     },
 }
@@ -119,11 +195,19 @@ impl std::fmt::Display for UnificationError {
             }
             Self::Metavariable(error) => write!(f, "{error}"),
             Self::Universe(error) => write!(f, "{error}"),
+            Self::Reducibility(error) => write!(f, "{error}"),
+            Self::InstanceRegistry(error) => write!(f, "{error}"),
+            Self::ConversionCheck { .. } => {
+                write!(f, "kernel proof-conversion check did not complete")
+            }
             Self::AssignmentCheck { id, .. } => write!(
                 f,
                 "kernel did not validate assignment to ?{}",
                 id.0.to_display_string()
             ),
+            Self::ConstraintCheck { id, .. } => {
+                write!(f, "kernel did not validate typing constraint {}", id.0)
+            }
         }
     }
 }
@@ -201,10 +285,11 @@ fn children(expr: &Expr) -> [Option<&Expr>; 3] {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Facts {
     fvars: HashSet<FVarId>,
     params: Vec<Name>,
+    uvars: Vec<LMVarId>,
 }
 
 /// Explicit DAG walks precede core substitution and kernel submission. Keys
@@ -214,6 +299,7 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
     let mut seen = HashSet::new();
     let mut seen_levels = HashSet::new();
     let mut params = HashSet::new();
+    let mut uvars = HashSet::new();
     let mut pending = vec![expr];
     let mut levels = Vec::new();
     while let Some(current) = pending.pop() {
@@ -221,6 +307,20 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
             continue;
         }
         meter.node()?;
+        // The immutable syntax flags certify that this subtree contributes
+        // no free locals or universe identities. Require binding-closed,
+        // hole-free syntax as well: core substitution and instantiation skip
+        // these subtrees, while open templates and expression holes still
+        // need their structural work charged here. Reduction, equality and
+        // kernel submission retain their own independent work accounting.
+        if !current.has_fvar()
+            && !current.has_expr_mvar()
+            && !current.has_level_param()
+            && !current.has_level_mvar()
+            && !current.has_loose_bvars()
+        {
+            continue;
+        }
         match current.node() {
             ExprNode::FVar { id } => {
                 result.fvars.insert(id.clone());
@@ -242,6 +342,7 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
             LevelView::Param(name) if params.insert(name.clone()) => {
                 result.params.push(name.clone())
             }
+            LevelView::MVar(id) if uvars.insert(id.clone()) => result.uvars.push(id.clone()),
             LevelView::Succ(inner) => levels.push(inner),
             LevelView::Max(a, b) | LevelView::IMax(a, b) => {
                 levels.push(b);
@@ -253,9 +354,31 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
     Ok(result)
 }
 
+/// Normalize universe maxima, successor offsets and guarded imax identities.
+/// This is a metered sufficient conversion test, not a choice of hole values.
+fn simplify_level(level: &Level, meter: &mut Meter<'_>) -> Result<Level, UnificationError> {
+    normalize::simplify(level, meter)
+}
+
+/// The assignments [`same_terms_with`] reads through: an assigned hole is its value, as
+/// the pin's `isDefEq` sees it, so two sides equal up to assignment are the same term.
+struct Assigned<'a> {
+    mvars: &'a MetavarStore,
+    universes: &'a UniverseStore,
+}
+
 fn same_levels(
     left: &Level,
     right: &Level,
+    meter: &mut Meter<'_>,
+) -> Result<bool, UnificationError> {
+    same_levels_with(left, right, None, meter)
+}
+
+fn same_levels_with<'a>(
+    left: &'a Level,
+    right: &'a Level,
+    assigned: Option<&Assigned<'a>>,
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
     let mut pending = vec![(left, right)];
@@ -265,10 +388,16 @@ fn same_levels(
             continue;
         }
         meter.node()?;
+        let value = |level: &Level| match level.view() {
+            LevelView::MVar(id) => assigned.and_then(|stores| stores.universes.get_assignment(id)),
+            _ => None,
+        };
         match (left.view(), right.view()) {
             (LevelView::Zero, LevelView::Zero) => {}
             (LevelView::Param(a), LevelView::Param(b)) if a == b => {}
             (LevelView::MVar(a), LevelView::MVar(b)) if a == b => {}
+            _ if let Some(left) = value(left) => pending.push((left, right)),
+            _ if let Some(right) = value(right) => pending.push((left, right)),
             (LevelView::Succ(a), LevelView::Succ(b)) => pending.push((a, b)),
             (LevelView::Max(a, b), LevelView::Max(c, d))
             | (LevelView::IMax(a, b), LevelView::IMax(c, d)) => {
@@ -285,6 +414,16 @@ fn same_levels(
 /// Binder names/styles and metadata do not affect this equality. Pair memoization
 /// prevents exponentially shared terms from becoming exponentially many tasks.
 fn same_terms(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool, UnificationError> {
+    same_terms_with(left, right, None, meter)
+}
+
+/// [`same_terms`], reading through `assigned` when it is given.
+fn same_terms_with<'a>(
+    left: &'a Expr,
+    right: &'a Expr,
+    assigned: Option<&Assigned<'a>>,
+    meter: &mut Meter<'_>,
+) -> Result<bool, UnificationError> {
     let mut pending = vec![(left, right)];
     let mut seen = HashSet::new();
     while let Some((left, right)) = pending.pop() {
@@ -298,15 +437,21 @@ fn same_terms(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool, 
         if std::ptr::eq(left.node(), right.node()) {
             continue;
         }
+        let value = |term: &Expr| match term.node() {
+            ExprNode::MVar { id } => assigned.and_then(|stores| stores.mvars.get_assigned_expr(id)),
+            _ => None,
+        };
         match (left.node(), right.node()) {
             (ExprNode::MData { expr, .. }, _) => pending.push((expr, right)),
             (_, ExprNode::MData { expr, .. }) => pending.push((left, expr)),
             (ExprNode::BVar { idx: a }, ExprNode::BVar { idx: b }) if a == b => {}
             (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) if a == b => {}
             (ExprNode::MVar { id: a }, ExprNode::MVar { id: b }) if a == b => {}
+            _ if let Some(left) = value(left) => pending.push((left, right)),
+            _ if let Some(right) = value(right) => pending.push((left, right)),
             (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
             (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => {
-                if !same_levels(a, b, meter)? {
+                if !same_levels_with(a, b, assigned, meter)? {
                     return Ok(false);
                 }
             }
@@ -321,7 +466,7 @@ fn same_terms(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool, 
                 },
             ) if a == b && ua.len() == ub.len() => {
                 for (a, b) in ua.iter().zip(ub) {
-                    if !same_levels(a, b, meter)? {
+                    if !same_levels_with(a, b, assigned, meter)? {
                         return Ok(false);
                     }
                 }
@@ -395,20 +540,114 @@ fn same_terms(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool, 
 
 type Equation = (Expr, Expr, LocalContext);
 
+/// Kept separate from equations: a synthesized type is only a hint, whereas
+/// the original term must cross K1 before the queue row can be discharged.
+pub(super) struct TypingConstraint {
+    pub id: ConstraintId,
+    pub expr: Expr,
+    pub expected_type: Expr,
+    pub depth: u32,
+    pub locals: LocalContext,
+}
+
+enum ValidationTarget {
+    Assignment(MVarId),
+    Constraint(ConstraintId),
+}
+
+impl ValidationTarget {
+    fn unresolved(&self) -> UnificationDeferred {
+        match self {
+            Self::Assignment(id) => UnificationDeferred::UnresolvedAssignmentType(id.clone()),
+            Self::Constraint(id) => UnificationDeferred::UnresolvedTypingConstraint(*id),
+        }
+    }
+
+    fn escaping(&self) -> UnificationDeferred {
+        match self {
+            Self::Assignment(id) => UnificationDeferred::EscapingLocal(id.clone()),
+            Self::Constraint(id) => UnificationDeferred::InvalidTypingContext(*id),
+        }
+    }
+}
+
+enum LiteralStep {
+    Equal,
+    Compare(Expr, Expr),
+}
+
+/// One fully validated immutable declaration snapshot. Cloning a transaction
+/// copies this memo; branches never share mutable cache state. It is not part
+/// of transaction equality and cannot publish a declaration or assignment.
+#[derive(Clone, Default)]
+pub(crate) struct NatSubModelCache {
+    snapshot: Option<fln_env::environment::Environment>,
+}
+
+impl std::fmt::Debug for NatSubModelCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NatSubModelCache")
+            .field("validated", &self.snapshot.is_some())
+            .finish()
+    }
+}
+
 struct Engine<'a> {
     work: ElabTxn,
     budget: UnificationBudget,
     meter: Meter<'a>,
     reserved: HashSet<FVarId>,
+    reserved_trail: Vec<FVarId>,
     next_local: u64,
     assigned: Vec<MVarId>,
     assigned_levels: Vec<LMVarId>,
     residuals: Vec<MVarId>,
     awakened: Vec<Constraint>,
     kernel_checks: usize,
+    // Assignments a batch end has already K1-checked, here or in a committed trial. An
+    // assignment is never revised, and its check abstracts every residual it still reads, so a
+    // later instantiation cannot invalidate it: one check per assignment suffices.
+    checked_assignments: HashSet<MVarId>,
+    checked_trail: Vec<MVarId>,
+    // Facts describe immutable syntax, not its interpretation under assignments
+    // or a local context. Pin every key's allocation until this batch ends so a
+    // freed temporary cannot donate its address to an unrelated expression.
+    fact_cache: HashMap<usize, (Expr, Facts)>,
+    local_facts: local_facts::Cache,
+    nat_literals_valid: Option<bool>,
+    nat_sub_model_valid: Option<bool>,
+    projection_registry: crate::instances::RegistryCache,
+    pending: pending::PendingState<'a>,
+    congruence_depth: u8,
+    // Inside a first-order approximation's trial, which has no fixed point to wait for: the
+    // pin's whole `processAssignment` rule applies at once, as its recursive `isDefEq` does.
+    first_order_trial: bool,
+    // A speculative argument comparison that, like the pin's `isDefEqArgs`, answers each
+    // argument outright: the first equation it cannot solve now refuses the trial, rather
+    // than entering the worklist's retries, instance synthesis and head recovery.
+    fail_fast: bool,
+    // Set at congruence depth 0 once `self.work.lctx` has been reserved (and validated if an
+    // equation used it). Depth-0 reservations are never rolled back and `self.work.lctx` is
+    // immutable inside `Engine`, so nested congruence trials need not re-walk it.
+    lctx_reserved: bool,
+    work_lctx_validated: bool,
 }
 
 impl Engine<'_> {
+    fn reserve_id(&mut self, id: FVarId) -> bool {
+        let inserted = self.reserved.insert(id.clone());
+        if inserted && self.congruence_depth > 0 {
+            self.reserved_trail.push(id);
+        }
+        inserted
+    }
+
+    fn mark_checked_assignment(&mut self, id: MVarId) {
+        if self.checked_assignments.insert(id.clone()) && self.congruence_depth > 0 {
+            self.checked_trail.push(id);
+        }
+    }
+
     fn generation(&self) -> usize {
         self.assigned
             .len()
@@ -416,15 +655,40 @@ impl Engine<'_> {
     }
 
     fn scan(&mut self, expr: &Expr) -> Result<Facts, UnificationError> {
-        let found = facts(expr, &mut self.meter)?;
-        self.reserved.extend(found.fvars.iter().cloned());
+        self.meter.tick()?;
+        let key = expr.allocation_identity();
+        if let Some((_, found)) = self.fact_cache.get(&key) {
+            // Copying metadata is work too. Cache hits may avoid a DAG walk,
+            // never cancellation checks or the cost of a large result.
+            for _ in 0..found.fvars.len() + found.params.len() + found.uvars.len() {
+                self.meter.node()?;
+            }
+            return Ok(found.clone());
+        }
+        let found = match self.local_facts.scan_facts(expr, &mut self.meter)? {
+            Some(facts) => facts,
+            None => facts(expr, &mut self.meter)?,
+        };
+        for id in &found.fvars {
+            self.reserve_id(id.clone());
+        }
+        for _ in 0..found.fvars.len() + found.params.len() + found.uvars.len() {
+            self.meter.node()?;
+        }
+        self.fact_cache.insert(key, (expr.clone(), found.clone()));
         Ok(found)
     }
 
     fn instantiate(&mut self, expr: &Expr) -> Result<Expr, UnificationError> {
         self.scan(expr)?;
+        if !expr.has_expr_mvar() && !expr.has_level_mvar() {
+            return Ok(expr.clone());
+        }
         let expanded = self.work.mvars.instantiate(expr);
         self.scan(&expanded)?;
+        if !expanded.has_level_mvar() {
+            return Ok(expanded);
+        }
         let remaining = self
             .budget
             .max_visited_nodes
@@ -447,13 +711,39 @@ impl Engine<'_> {
                 .checked_add(1)
                 .ok_or(UnificationError::ExpressionScope)?;
             let id = FVarId(Name::from_components(["_fln_unify_local", suffix.as_str()]));
-            if self.reserved.insert(id.clone()) {
+            if self.reserve_id(id.clone()) {
                 return Ok(id);
             }
         }
     }
 
+    /// Instantiate the loose bvars that consecutive peeled binders bound in `body`, with the
+    /// closed `values` in binder order (outermost first), in one substitution: the pin's
+    /// `instantiateRange`/`betaRev`. One substitution per binder would walk every
+    /// intermediate term; this walks the body, the values and the result once each. Callers
+    /// pass only closed values, for which this equals the binder-by-binder substitution.
+    fn substitute_many(&mut self, body: &Expr, values: &[Expr]) -> Result<Expr, UnificationError> {
+        debug_assert!(values.iter().all(|value| !value.has_loose_bvars()));
+        if !body.has_loose_bvars() {
+            self.meter.tick()?;
+            return Ok(body.clone());
+        }
+        self.scan(body)?;
+        for value in values {
+            self.scan(value)?;
+        }
+        let result = body
+            .subst_loose(0, values)
+            .map_err(|_| UnificationError::ExpressionScope)?;
+        self.scan(&result)?;
+        Ok(result)
+    }
+
     fn substitute(&mut self, body: &Expr, value: &Expr) -> Result<Expr, UnificationError> {
+        if !body.has_loose_bvars() {
+            self.meter.tick()?;
+            return Ok(body.clone());
+        }
         self.scan(body)?;
         self.scan(value)?;
         let result = body
@@ -461,70 +751,6 @@ impl Engine<'_> {
             .map_err(|_| UnificationError::ExpressionScope)?;
         self.scan(&result)?;
         Ok(result)
-    }
-
-    fn whnf(&mut self, expr: &Expr, locals: &LocalContext) -> Result<Expr, UnificationError> {
-        let mut head = expr.clone();
-        let mut args = Vec::new();
-        loop {
-            self.meter.tick()?;
-            match head.node() {
-                ExprNode::MData { expr, .. } => head = expr.clone(),
-                ExprNode::LetE { value, body, .. } => head = self.substitute(body, value)?,
-                ExprNode::App { f, a } => {
-                    args.push(a.clone());
-                    head = f.clone();
-                }
-                ExprNode::MVar { id } => {
-                    if let Some(value) = self.work.mvars.get_assigned_expr(id) {
-                        head = value.clone();
-                    } else {
-                        break;
-                    }
-                }
-                ExprNode::FVar { id } => {
-                    if let Some(value) = locals.find(id).and_then(|local| local.value.as_ref()) {
-                        head = value.clone();
-                    } else {
-                        break;
-                    }
-                }
-                ExprNode::Lam { body, .. } if !args.is_empty() => {
-                    let argument = args.pop().expect("nonempty application spine");
-                    head = self.substitute(body, &argument)?;
-                }
-                ExprNode::Const { name, levels } if levels.is_empty() => {
-                    let definition = match self.work.env.find(name) {
-                        Some(ConstantInfo::Defn(definition))
-                            if definition.safety == DefinitionSafety::Safe
-                                && definition.base.level_params.is_empty()
-                                && match self.budget.transparency {
-                                    UnificationTransparency::None => false,
-                                    UnificationTransparency::Abbreviations => {
-                                        definition.hints == ReducibilityHints::Abbrev
-                                    }
-                                    UnificationTransparency::SafeDefinitions => true,
-                                } =>
-                        {
-                            Some(definition.value.clone())
-                        }
-                        _ => None,
-                    };
-                    if let Some(value) = definition {
-                        self.scan(&value)?;
-                        head = value;
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-        for argument in args.into_iter().rev() {
-            self.meter.tick()?;
-            head = Expr::app(head, argument);
-        }
-        Ok(head)
     }
 
     fn assignment_slot(&self) -> Result<(), UnificationError> {
@@ -544,6 +770,7 @@ impl Engine<'_> {
         lhs: &Expr,
         rhs: &Expr,
         locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         let mut head = lhs;
         let mut arguments = Vec::new();
@@ -563,7 +790,9 @@ impl Engine<'_> {
                 UnificationDeferred::OpaqueMetavariable(id.clone()),
             ));
         }
-        if declaration.depth > self.budget.max_metavar_depth {
+        if !self.work.mvars.assignment_permitted(id)
+            || declaration.depth > self.budget.max_metavar_depth
+        {
             return Err(UnificationError::Deferred(
                 UnificationDeferred::MetavariableDepth(id.clone()),
             ));
@@ -572,13 +801,77 @@ impl Engine<'_> {
         let mut distinct = HashSet::new();
         let mut binders = Vec::new();
         let mut function_type = declaration.type_.clone();
-        for argument in &arguments {
-            let ExprNode::FVar { id: local_id } = argument.node() else {
-                return Err(UnificationError::Deferred(UnificationDeferred::NotAPattern));
+        // The pin's `processConstApprox` for a metavariable abstracting exactly its arguments
+        // (`numScopeArgs`): past the pattern prefix, the solution is constant in the remaining
+        // arguments, `?F (n - 99) =?= Nat` giving `?F := fun _ => Nat`.
+        let mut constant_suffix = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            // A local already in the metavariable's own context is no pattern variable unless
+            // `quasiPatternApprox` is set (`processAssignment`, vendored
+            // `Lean/Meta/ExprDefEq.lean:1317`). Term elaboration runs without it, so
+            // `?m σ =?= StateT σ Id σ` is left to first-order approximation, `?m := StateT σ Id`,
+            // and never becomes `?m := fun σ => StateT σ Id σ`.
+            let pattern_argument = match argument.node() {
+                ExprNode::FVar { id: local_id }
+                    if !distinct.contains(local_id)
+                        && locals.contains(local_id)
+                        && (self.work.quasi_pattern_approx
+                            || !declaration.lctx.contains(local_id)) =>
+                {
+                    Some(local_id.clone())
+                }
+                _ => None,
             };
-            if !distinct.insert(local_id.clone()) || !locals.contains(local_id) {
-                return Err(UnificationError::Deferred(UnificationDeferred::NotAPattern));
-            }
+            let Some(local_id) = pattern_argument else {
+                if declaration.scope_args != Some(arguments.len()) {
+                    return Err(UnificationError::Deferred(UnificationDeferred::NotAPattern));
+                }
+                // The pin's `forallBoundedTelescope` opens the whole remaining suffix with
+                // fresh locals. Substituting the actual arguments here would specialize later
+                // binder domains instead of constructing a function valid for every argument.
+                for _ in locals.decls() {
+                    self.meter.node()?;
+                }
+                let mut suffix_locals = locals.clone();
+                let mut application_type = function_type.clone();
+                for argument in &arguments[index..] {
+                    function_type = self.whnf(&function_type, &suffix_locals)?;
+                    let ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } = function_type.node()
+                    else {
+                        return Err(UnificationError::Deferred(UnificationDeferred::NotAPattern));
+                    };
+                    let fresh = self.fresh()?;
+                    suffix_locals.add_param(
+                        fresh.clone(),
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        *binder_info,
+                    );
+                    constant_suffix.push((
+                        fresh.clone(),
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        *binder_info,
+                    ));
+                    function_type = self.substitute(body, &Expr::fvar(fresh))?;
+
+                    // Typing hints constrain the original applied equation in `locals`, not
+                    // the fresh telescope. Its result type must use the actual arguments.
+                    application_type = self.whnf(&application_type, locals)?;
+                    let ExprNode::ForallE { body, .. } = application_type.node() else {
+                        return Err(UnificationError::Deferred(UnificationDeferred::NotAPattern));
+                    };
+                    application_type = self.substitute(body, argument)?;
+                }
+                function_type = application_type;
+                break;
+            };
+            distinct.insert(local_id.clone());
             function_type = self.whnf(&function_type, locals)?;
             let ExprNode::ForallE {
                 binder_type,
@@ -593,6 +886,21 @@ impl Engine<'_> {
             function_type = self.substitute(body, argument)?;
         }
         let mut value = self.instantiate(rhs)?;
+        if !constant_suffix.is_empty() {
+            // The value is constant in the fresh suffix, but a later binder's domain may
+            // mention an earlier one. Close those dependencies with the same capture-avoiding
+            // abstraction used for the ordinary pattern prefix.
+            if value.has_loose_bvars() {
+                return Err(UnificationError::LooseBoundVariable);
+            }
+            for (local, name, domain, style) in constant_suffix.into_iter().rev() {
+                self.scan(&value)?;
+                value = value
+                    .abstract_fvar(&local, 0)
+                    .map_err(|_| UnificationError::ExpressionScope)?;
+                value = Expr::lam(name, domain, value, style);
+            }
+        }
         for (local, domain, style) in binders.into_iter().rev() {
             self.scan(&value)?;
             value = value
@@ -609,14 +917,249 @@ impl Engine<'_> {
                 UnificationDeferred::EscapingLocal(id.clone()),
             ));
         }
+        self.assignment_residual_scope(id, &value, &declaration.lctx, declaration.depth)?;
+        let typing = self.assignment_type_equation(&function_type, rhs, locals)?;
         self.assignment_slot()?;
         let awakened = self
             .work
             .assign_mvar(id.clone(), value, AssignmentJustification::DirectDefEq)
-            .map_err(UnificationError::Metavariable)?;
+            .map_err(|error| match error {
+                // A cyclic candidate for an applied hole is not evidence that
+                // its equation is impossible: ?f x = ?f y may later reduce
+                // after ?f is assigned a constant function. Keep the store's
+                // occurs check, but postpone this failed approximation. A bare
+                // cyclic assignment still retains its original hard error.
+                MetavarError::OccursCheckFailed { .. } if !arguments.is_empty() => {
+                    UnificationError::Deferred(UnificationDeferred::NotAPattern)
+                }
+                other => UnificationError::Metavariable(other),
+            })?;
         self.awakened.extend(awakened);
         self.assigned.push(id.clone());
+        if let Some(equation) = typing {
+            pending.push_front(equation);
+        }
         Ok(true)
+    }
+
+    /// Whether `compare` approximates `expr` first-order before the pattern rule. Outside a
+    /// first-order trial only a local of the hole's own context does: the pattern rule would
+    /// otherwise abstract it. Every other case the pin approximates at once waits for the
+    /// batch's fixed point, where ordinary constraints have first choice, since a batch keeps
+    /// no order of its own. A trial has no fixed point, so the pin's whole rule applies there.
+    fn eager_first_order(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if self.first_order_trial {
+            self.first_order_at_once(expr, locals)
+        } else {
+            self.context_local_argument(expr)
+        }
+    }
+
+    /// Whether `expr` is an assignable metavariable applied to some local already in that
+    /// metavariable's own context while `quasiPatternApprox` is off. The pin's
+    /// `processAssignment` (vendored `Lean/Meta/ExprDefEq.lean:1307-1318`) reaches `useFOApprox`
+    /// for such an application at or before that argument, whatever precedes it, and calls it
+    /// with every argument: the equation is approximated first-order at once.
+    fn context_local_argument(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
+        if self.work.quasi_pattern_approx {
+            return Ok(false);
+        }
+        let mut head = expr;
+        let mut arguments = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            self.meter.tick()?;
+            arguments.push(a);
+            head = f;
+        }
+        let ExprNode::MVar { id } = head.node() else {
+            return Ok(false);
+        };
+        if arguments.is_empty() || self.work.mvars.is_assigned(id) {
+            return Ok(false);
+        }
+        let Some(declaration) = self.work.mvars.get_decl(id) else {
+            return Ok(false);
+        };
+        if declaration.kind == MetavarKind::SyntheticOpaque
+            || !self.work.mvars.assignment_permitted(id)
+            || declaration.depth > self.budget.max_metavar_depth
+            || declaration.delayed.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(arguments.iter().any(|argument| {
+            matches!(argument.node(), ExprNode::FVar { id } if declaration.lctx.contains(id))
+        }))
+    }
+
+    /// The pin's first-order approximation of a postponed equation, either side flexible: at
+    /// the batch's fixed point, the step the pin takes at once.
+    fn first_order_postponed(
+        &mut self,
+        (left, right, locals): &Equation,
+    ) -> Result<bool, UnificationError> {
+        let left = self.instantiate(left)?;
+        let right = self.instantiate(right)?;
+        if self.first_order_sides(&left, &right, locals)? {
+            return Ok(true);
+        }
+        // After `whnfCore` the pin's `isDefEq` reaches `processAssignment` again, before any
+        // outer definition is unfolded.
+        let reduced_left = self.whnf_with_lazy_outer_delta(&left, locals, true)?;
+        let reduced_right = self.whnf_with_lazy_outer_delta(&right, locals, true)?;
+        if same_terms(&left, &reduced_left, &mut self.meter)?
+            && same_terms(&right, &reduced_right, &mut self.meter)?
+        {
+            return Ok(false);
+        }
+        self.first_order_sides(&reduced_left, &reduced_right, locals)
+    }
+
+    fn first_order_sides(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        for (flexible, value) in [(left, right), (right, left)] {
+            if self.first_order_at_once(flexible, locals)?
+                && self.first_order_approximation(flexible, value, locals)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the pin's `processAssignment` (vendored `Lean/Meta/ExprDefEq.lean:1301-1325`)
+    /// reaches `useFOApprox` for `expr`, an assignable metavariable applied to arguments,
+    /// before it has read them all; it then approximates first-order at once, with every
+    /// argument. Elaboration runs with `foApprox` on (`setElabConfig`,
+    /// `Lean/Elab/Config.lean:61`). The arguments are read in order, each instantiated when
+    /// its head holds a metavariable and zeta-expanded while it is a `let` local
+    /// (`simpAssignmentArg`), and the first one that is not a local, repeats an earlier one,
+    /// or is already in the metavariable's own context while `quasiPatternApprox` is off
+    /// stops the reading. So `?f ?β =?= m α` assigns `?f := m` and `?β := α`, and
+    /// `?m σ =?= StateT σ Id σ` assigns `?m := StateT σ Id`.
+    fn first_order_at_once(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        let mut head = expr;
+        let mut arguments = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            self.meter.tick()?;
+            arguments.push(a.clone());
+            head = f;
+        }
+        let ExprNode::MVar { id } = head.node() else {
+            return Ok(false);
+        };
+        if arguments.is_empty() || self.work.mvars.is_assigned(id) {
+            return Ok(false);
+        }
+        let Some(declaration) = self.work.mvars.get_decl(id) else {
+            return Ok(false);
+        };
+        if declaration.kind == MetavarKind::SyntheticOpaque
+            || !self.work.mvars.assignment_permitted(id)
+            || declaration.depth > self.budget.max_metavar_depth
+            || declaration.delayed.is_some()
+        {
+            return Ok(false);
+        }
+        arguments.reverse();
+        let mut read = HashSet::new();
+        for mut argument in arguments {
+            let mut argument_head = &argument;
+            while let ExprNode::App { f, .. } = argument_head.node() {
+                self.meter.tick()?;
+                argument_head = f;
+            }
+            if argument_head.has_expr_mvar() {
+                argument = self.instantiate(&argument)?;
+            }
+            loop {
+                self.meter.tick()?;
+                match argument.node() {
+                    ExprNode::MData { expr, .. } => argument = expr.clone(),
+                    ExprNode::FVar { id } => match locals.find(id).and_then(|d| d.value.clone()) {
+                        Some(value) => argument = value,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            let ExprNode::FVar { id: local } = argument.node() else {
+                return Ok(true);
+            };
+            let own_context = !self.work.quasi_pattern_approx
+                && self
+                    .work
+                    .mvars
+                    .get_decl(id)
+                    .is_some_and(|declaration| declaration.lctx.contains(local));
+            if !read.insert(local.clone()) || own_context {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `e`, or the function `e` applies, is an unassigned metavariable.
+    fn flexible_head(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
+        let mut head = expr;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.meter.tick()?;
+            head = f;
+        }
+        Ok(matches!(
+            head.node(),
+            ExprNode::MVar { id } if !self.work.mvars.is_assigned(id)
+        ))
+    }
+
+    /// An unresolved function application must not fall through to rigid
+    /// congruence after both pattern orientations fail. Its eventual function
+    /// may discard arguments, so ?f a = ?g b does not require a = b.
+    fn is_flexible_application(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
+        let ExprNode::App { .. } = expr.node() else {
+            return Ok(false);
+        };
+        let mut head = expr;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.meter.tick()?;
+            head = f;
+        }
+        Ok(matches!(
+            head.node(),
+            ExprNode::MVar { id } if !self.work.mvars.is_assigned(id)
+        ))
+    }
+
+    /// The constant heading `expr`'s spine when it is an inductive type or a constructor,
+    /// which no reduction changes. Two applications headed by different such constants are
+    /// never definitionally equal: the pin's `isDefEqApp` compares arguments only under the
+    /// same function, and proof irrelevance and structure eta are earlier rungs here.
+    fn rigid_constructor_head(&mut self, expr: &Expr) -> Result<Option<Name>, UnificationError> {
+        let mut head = expr;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.meter.tick()?;
+            head = f;
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        Ok(matches!(
+            self.work.env.find(name),
+            Some(ConstantInfo::Induct(_) | ConstantInfo::Ctor(_))
+        )
+        .then(|| name.clone()))
     }
 
     fn levels(&mut self, left: &Level, right: &Level) -> Result<(), UnificationError> {
@@ -637,49 +1180,112 @@ impl Engine<'_> {
                 .universes
                 .instantiate_with_limit(&right, remaining)
                 .map_err(UnificationError::Universe)?;
+            // Solver normal forms prove conversion, but need not be the
+            // kernel's observable normal forms. Retain the instantiated
+            // operands when choosing a value for a direct universe hole.
+            let original_left = left;
+            let original_right = right;
+            let left = simplify_level(&original_left, &mut self.meter)?;
+            let right = simplify_level(&original_right, &mut self.meter)?;
             self.scan(&Expr::sort(left.clone()))?;
             self.scan(&Expr::sort(right.clone()))?;
             if same_levels(&left, &right, &mut self.meter)? {
                 continue;
             }
             match (left.view(), right.view()) {
-                (LevelView::MVar(id), _) | (_, LevelView::MVar(id)) => {
-                    let value = if matches!(left.view(), LevelView::MVar(found) if found == id) {
-                        &right
-                    } else {
-                        &left
-                    };
-                    let mut todo = vec![value];
-                    let mut visited = HashSet::new();
-                    while let Some(level) = todo.pop() {
-                        if !visited.insert(std::ptr::from_ref(level)) {
-                            continue;
-                        }
-                        self.meter.node()?;
-                        match level.view() {
-                            LevelView::MVar(found) if found == id => {
+                (LevelView::MVar(_), _) | (_, LevelView::MVar(_)) => {
+                    // If one side belongs to an enclosing scope, the other
+                    // side may still be a fresh hole that can point to it.
+                    let (id, normalized, original_target, original_value) =
+                        match (left.view(), right.view()) {
+                            (LevelView::MVar(id), _)
+                                if self.work.universes.assignment_permitted(id) =>
+                            {
+                                (id, &right, &original_left, &original_right)
+                            }
+                            (_, LevelView::MVar(id))
+                                if self.work.universes.assignment_permitted(id) =>
+                            {
+                                (id, &left, &original_right, &original_left)
+                            }
+                            (LevelView::MVar(id), _) | (_, LevelView::MVar(id)) => {
                                 return Err(UnificationError::Deferred(
-                                    UnificationDeferred::CyclicUniverse(id.clone()),
+                                    UnificationDeferred::ReadOnlyUniverse(id.clone()),
                                 ));
                             }
-                            LevelView::Succ(inner) => todo.push(inner),
-                            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-                                todo.push(b);
-                                todo.push(a);
+                            _ => unreachable!("a universe metavariable was matched"),
+                        };
+                    let mut value = if matches!(original_target.view(), LevelView::MVar(found) if found == id)
+                    {
+                        original_value
+                    } else {
+                        normalized
+                    };
+                    loop {
+                        let mut todo = vec![value];
+                        let mut visited = HashSet::new();
+                        let mut cyclic = false;
+                        while let Some(level) = todo.pop() {
+                            if !visited.insert(std::ptr::from_ref(level)) {
+                                continue;
                             }
-                            _ => {}
+                            self.meter.node()?;
+                            match level.view() {
+                                LevelView::MVar(found) if found == id => {
+                                    cyclic = true;
+                                    break;
+                                }
+                                LevelView::Succ(inner) => todo.push(inner),
+                                LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                                    todo.push(b);
+                                    todo.push(a);
+                                }
+                                _ => {}
+                            }
                         }
+                        if !cyclic {
+                            break;
+                        }
+                        // Normalization can erase a syntactic self occurrence,
+                        // for example ?u = imax ?u 0. Keep that forced solution
+                        // without ever storing a cyclic raw assignment.
+                        if std::ptr::eq(value, normalized) {
+                            return Err(UnificationError::Deferred(
+                                UnificationDeferred::CyclicUniverse(id.clone()),
+                            ));
+                        }
+                        value = normalized;
                     }
                     self.assignment_slot()?;
-                    self.work.universes.assign(id.clone(), value.clone());
+                    self.work
+                        .universes
+                        .assign_scoped(id.clone(), value.clone())
+                        .map_err(|id| {
+                            UnificationError::Deferred(UnificationDeferred::ReadOnlyUniverse(id))
+                        })?;
                     self.assigned_levels.push(id.clone());
                 }
                 (LevelView::Succ(a), LevelView::Succ(b)) => pending.push((a.clone(), b.clone())),
-                (LevelView::Max(a, b), LevelView::Max(c, d))
-                | (LevelView::IMax(a, b), LevelView::IMax(c, d)) => {
-                    pending.push((b.clone(), d.clone()));
-                    pending.push((a.clone(), c.clone()));
+                // Zero has forced preimages even though Max/IMax are not
+                // injective. max a b = 0 requires both operands to be zero;
+                // imax a b = 0 requires only b = 0. Its domain a is arbitrary.
+                // Use the ordinary metered worklist and assignment gate, so
+                // partial propagation still rolls back on any later refusal.
+                (LevelView::Max(a, b), LevelView::Zero)
+                | (LevelView::Zero, LevelView::Max(a, b)) => {
+                    pending.push((b.clone(), Level::zero()));
+                    pending.push((a.clone(), Level::zero()));
                 }
+                (LevelView::IMax(_, guard), LevelView::Zero)
+                | (LevelView::Zero, LevelView::IMax(_, guard)) => {
+                    pending.push((guard.clone(), Level::zero()));
+                }
+                // Max and IMax are not injective constructors. In particular,
+                // normalization may sort unknown atoms differently from their
+                // eventual values. Pairing those positions guesses assignments
+                // and can make a later, perfectly valid typing equation fail.
+                // Leave the equation suspended until other constraints determine
+                // its holes; the worklist retries it after assignment progress.
                 _ => {
                     return Err(UnificationError::Deferred(
                         UnificationDeferred::UnsupportedEquation,
@@ -690,6 +1296,112 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// One constructor layer of the canonical admitted Nat family. A literal
+    /// stays compact, and solving `succ ?n = 2^128` creates one predecessor,
+    /// not an enormous unary term. No delta transparency is added here.
+    fn literal_constructor_equation(
+        &mut self,
+        literal: &Expr,
+        constructor: &Expr,
+    ) -> Result<Option<LiteralStep>, UnificationError> {
+        let ExprNode::Lit {
+            literal: Literal::Nat(value),
+        } = literal.node()
+        else {
+            return Ok(None);
+        };
+        let (head, argument) = match constructor.node() {
+            ExprNode::App { f, a } => (f, Some(a)),
+            _ => (constructor, None),
+        };
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        if !levels.is_empty() {
+            return Ok(None);
+        }
+        let index = if name == &Name::from_components(["Nat", "zero"])
+            && argument.is_none()
+            && value.limbs_le().is_empty()
+        {
+            0
+        } else if name == &Name::from_components(["Nat", "succ"])
+            && argument.is_some()
+            && !value.limbs_le().is_empty()
+        {
+            1
+        } else {
+            return Ok(None);
+        };
+        self.meter.tick()?;
+        let Declaration::Inductive(seed) = crate::seed::nat_inductive_seed_declaration() else {
+            unreachable!("the canonical Nat seed is inductive");
+        };
+        if self.work.env.find(&seed.types[0].base.name)
+            != Some(&ConstantInfo::Induct(seed.types[0].clone()))
+            || self.work.env.find(&seed.ctors[index].base.name)
+                != Some(&ConstantInfo::Ctor(seed.ctors[index].clone()))
+        {
+            return Ok(None);
+        }
+        let Some(argument) = argument else {
+            return Ok(Some(LiteralStep::Equal));
+        };
+        for _ in value.limbs_le() {
+            self.meter.node()?;
+        }
+        let previous = fln_bignum::nat::BigNatView::from_limbs_le(value.limbs_le())
+            .sub(fln_bignum::nat::BigNatView::from_limbs_le(&[1]));
+        let previous = Expr::lit(Literal::Nat(fln_bignum::interop::literal_from_bignat(
+            &previous,
+        )));
+        Ok(Some(LiteralStep::Compare(previous, argument.clone())))
+    }
+
+    /// The pin's `isDefEqOffset` under `offsetCnstrs`, before delta: `true` when it decided
+    /// the equation or queued the equation with its common offset cancelled.
+    fn class_offset_step(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        match self.class_offset_equation(left, right, locals)? {
+            reduce::ClassOffset::Undecided => Ok(false),
+            reduce::ClassOffset::Equal => Ok(true),
+            reduce::ClassOffset::Refuted => Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            )),
+            reduce::ClassOffset::Equation(left, right) => {
+                pending.push_front((left, right, locals.clone()));
+                Ok(true)
+            }
+        }
+    }
+
+    /// [`same_terms`], reading through this batch's assignments when either side has a
+    /// hole. A side whose holes are assigned but not yet instantiated is otherwise never the
+    /// same as its instantiated twin, and each comparison below would walk the whole pair
+    /// again before decomposing it: a stuck `List.rec` reached through `Array.size` with a
+    /// universe hole on each side spent the 100,000-step limit on equal motives and minor
+    /// premises before it reached the major premises that differ.
+    fn same_up_to_assignment(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, UnificationError> {
+        let holes = left.has_expr_mvar()
+            || right.has_expr_mvar()
+            || left.has_level_mvar()
+            || right.has_level_mvar();
+        let assigned = holes.then_some(Assigned {
+            mvars: &self.work.mvars,
+            universes: &self.work.universes,
+        });
+        same_terms_with(left, right, assigned.as_ref(), &mut self.meter)
+    }
+
     fn compare(
         &mut self,
         equation: &Equation,
@@ -697,30 +1409,192 @@ impl Engine<'_> {
     ) -> Result<(), UnificationError> {
         let (left, right, locals) = equation;
         self.meter.tick()?;
-        if same_terms(left, right, &mut self.meter)? {
+        if self.same_up_to_assignment(left, right)? {
             return Ok(());
         }
-        let left = self.whnf(left, locals)?;
-        let right = self.whnf(right, locals)?;
-        if same_terms(&left, &right, &mut self.meter)? {
+        // The pin's `isDefEqQuickOther` (vendored Meta/ExprDefEq.lean) assigns a
+        // metavariable-headed side the other side as it stands, before either is
+        // reduced, so it never unfolds a definition in order to assign. Reducing
+        // first assigned `?p := Nat.lt n 5` where the pin assigns `?p := n < 5`; at
+        // `instances` transparency an instance subgoal then carries the unfolded
+        // form, which no stored instance path matches (bead fln-eeew). For an
+        // applied hole, a constant-headed side is assigned here, where reducing first
+        // would unfold a definition, and a local-headed one, where reducing first
+        // zeta-delta-expands a `let` variable: `CoeT Bool b (Option Bool)` assigned
+        // the instance's `a` the value of `let b := getElem bs n`, unfolded through
+        // both instances, so `expandCoe` gave `some (bs.getInternal n sorry)` with a
+        // spurious `sorry` warning where the pin gives `some b` (upstream
+        // tests/elab/forOutParamIssue.lean). So is a `let`/`have`, which reducing would
+        // zeta-reduce (`apply` assigned `?x := instHAdd.1 0 1` where the pin assigns
+        // `have x := 0; x + 1`, elab/consumePPHint). Only a closed `have` is taken so: the
+        // pin assigns any `let`, but this engine's instance search reads a `let`-headed
+        // argument as a star key and then zeta-reduces it while unifying, so an assigned
+        // dependent `let` type found `OfNat` instances the pin's discrimination tree never
+        // offers (source_record_literals' `nested 8`), and one still holding a hole (a
+        // `let rec` in a type) left the goal stuck. Other applied-hole shapes keep
+        // the reducing path below. A bare hole also keeps an in-scope beta redex,
+        // before reduction can change its assignment. A refusal mutates nothing.
+        let left_flex = self.flexible_head(left)?;
+        let right_flex = self.flexible_head(right)?;
+        let constant_headed = |expr: &Expr| {
+            let mut head = expr;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            match head.node() {
+                ExprNode::Const { .. } | ExprNode::FVar { .. } => true,
+                ExprNode::LetE { non_dep, .. } => *non_dep && !expr.has_expr_mvar(),
+                _ => false,
+            }
+        };
+        // `isDefEqQuickMVarMVar` prefers the bare right hole over an applied
+        // left hole; otherwise it tries the left first. Preserve that choice
+        // before WHNF can turn an application into a different bare hole.
+        let left_bare = matches!(left.node(), ExprNode::MVar { .. });
+        let right_bare = matches!(right.node(), ExprNode::MVar { .. });
+        let quick = match (left_flex, right_flex) {
+            (true, true) if right_bare && !left_bare => [Some((right, left)), Some((left, right))],
+            (true, true) => [Some((left, right)), Some((right, left))],
+            (true, false) if left_bare || constant_headed(right) => [Some((left, right)), None],
+            (false, true) if right_bare || constant_headed(left) => [Some((right, left)), None],
+            _ => [None, None],
+        };
+        for (flex, rigid) in quick.into_iter().flatten() {
+            // `isDefEqQuickOther` reaches `processAssignment` before either side is reduced;
+            // a local of the hole's own context sends it to `useFOApprox` there, so
+            // `?m σ =?= StateT δ (StateT σ Id) σ` assigns `?m := StateT δ (StateT σ Id)`
+            // before `StateT` can unfold.
+            if self.eager_first_order(flex, locals)?
+                && self.first_order_approximation(flex, rigid, locals)?
+            {
+                return Ok(());
+            }
+            match self.pattern(flex, rigid, locals, pending) {
+                Ok(true) => return Ok(()),
+                Ok(false)
+                | Err(UnificationError::Deferred(_))
+                | Err(UnificationError::Metavariable(MetavarError::OccursCheckFailed { .. })) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if self.budget.offset_constraints && self.class_offset_step(left, right, locals, pending)? {
+            return Ok(());
+        }
+        // At `instances` transparency the pin's `isExprDefEqExpensive` reduces
+        // both sides with `whnfCore` alone. A shared head's arguments are then
+        // compared before it is unfolded (`isDefEqDelta`'s `tryHeuristic`, or
+        // `isDefEqApp` when the head cannot unfold), and a class projection of
+        // an instance unfolds only after both (`isDefEqProjInst`). Unfolding
+        // first turned `m + n + 1 =?= ?a + ?b + ?c` into `Nat.succ (m + n) =?=
+        // Nat.add (?a + ?b) ?c`, which `rw` reported as no occurrence, and
+        // assigned `?c` an unfolded `k + x` that `rfl` could not close.
+        if self.budget.transparency == UnificationTransparency::Instances
+            && (left.has_expr_mvar() || right.has_expr_mvar())
+        {
+            let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
+            let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
+            if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals)? {
+                return Ok(());
+            }
+        }
+        let left = self.whnf_for_comparison(left, locals)?;
+        let right = self.whnf_for_comparison(right, locals)?;
+        if self.same_up_to_assignment(&left, &right)? {
+            return Ok(());
+        }
+        if self.budget.offset_constraints
+            && self.class_offset_step(&left, &right, locals, pending)?
+        {
+            return Ok(());
+        }
+        if let Some(child) = self
+            .literal_constructor_equation(&left, &right)?
+            .or(self.literal_constructor_equation(&right, &left)?)
+        {
+            if let LiteralStep::Compare(left, right) = child {
+                pending.push_front((left, right, locals.clone()));
+            }
             return Ok(());
         }
         let mut reason = UnificationDeferred::UnsupportedEquation;
-        match self.pattern(&left, &right, locals) {
-            Ok(true) => return Ok(()),
-            Err(UnificationError::Deferred(found)) => reason = found,
-            Ok(false) => {}
-            Err(error) => return Err(error),
-        }
-        match self.pattern(&right, &left, locals) {
-            Ok(true) => return Ok(()),
-            Err(UnificationError::Deferred(found))
-                if reason == UnificationDeferred::UnsupportedEquation =>
+        for (lhs, rhs) in [(&left, &right), (&right, &left)] {
+            // `processAssignment'` after reduction: the same immediate first-order attempt
+            // before the pattern rule, which leaves such an application unassigned.
+            if self.eager_first_order(lhs, locals)?
+                && self.first_order_approximation(lhs, rhs, locals)?
             {
-                reason = found
+                return Ok(());
             }
-            Err(UnificationError::Deferred(_)) | Ok(false) => {}
-            Err(error) => return Err(error),
+            match self.pattern(lhs, rhs, locals, pending) {
+                Ok(true) => return Ok(()),
+                Err(UnificationError::Deferred(found))
+                    if reason == UnificationDeferred::UnsupportedEquation =>
+                {
+                    reason = found
+                }
+                Err(UnificationError::Deferred(_)) | Ok(false) => {}
+                Err(
+                    error @ UnificationError::Metavariable(MetavarError::OccursCheckFailed {
+                        ..
+                    }),
+                ) => {
+                    // The pin's `processAssignment'` retries after reduction.
+                    // Default comparison retains outer delta heads, so an
+                    // apparent cycle such as ?A = Identity ?A needs that rung
+                    // before its occurs failure is final. Only a permitted
+                    // delta step can retry; real cycles retain the same error.
+                    if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
+                        pending.push_front((left, right, locals.clone()));
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // Preserve successful existing pattern orientations. Eagerly unfolding
+        // local lets could collapse two distinct arguments and turn a formerly
+        // solvable pattern into a non-pattern. Only retry conversion after both
+        // ordinary orientations have refused, without publishing an assignment.
+        if self.is_flexible_application(&left)? || self.is_flexible_application(&right)? {
+            let normalized_left = self.pattern_whnf(&left, locals)?;
+            let normalized_right = self.pattern_whnf(&right, locals)?;
+            if !same_terms(&left, &normalized_left, &mut self.meter)?
+                || !same_terms(&right, &normalized_right, &mut self.meter)?
+            {
+                // Keep an equivalent equation on the worklist. This also makes
+                // fixed-point pruning see the normalized telescope, and lets
+                // original equations replay after a shared residual is created.
+                pending.push_front((normalized_left, normalized_right, locals.clone()));
+                return Ok(());
+            }
+        }
+        let not_a_proof = if self.budget.proof_irrelevance {
+            match self.proof_irrelevance(&left, &right, locals, pending)? {
+                proof_irrelevance::ProofIrrelevance::Solved => return Ok(()),
+                proof_irrelevance::ProofIrrelevance::NotAProof => true,
+                proof_irrelevance::ProofIrrelevance::Unresolved => false,
+            }
+        } else {
+            true
+        };
+        if let Some((left, right)) = self.nat_offset_equation(&left, &right, locals)? {
+            pending.push_front((left, right, locals.clone()));
+            return Ok(());
+        }
+        if self.try_definition_congruence(&left, &right, locals)? {
+            return Ok(());
+        }
+        if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
+            pending.push_front((left, right, locals.clone()));
+            return Ok(());
+        }
+        if let Some((left, right)) = self.align_class_projection_with_proj(&left, &right)? {
+            pending.push_front((left, right, locals.clone()));
+            return Ok(());
+        }
+        if self.record_eta(&left, &right, locals, pending)? {
+            return Ok(());
         }
         match (left.node(), right.node()) {
             (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => self.levels(a, b)?,
@@ -739,6 +1613,45 @@ impl Engine<'_> {
                 }
             }
             (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
+                if self.is_flexible_application(&left)? || self.is_flexible_application(&right)? {
+                    // Keep the whole equation for the next assignment generation.
+                    // Decomposing it now would guess that the eventual function
+                    // is injective. Other rungs, including function eta, remain
+                    // available above and below this rigid-congruence case.
+                    return Err(UnificationError::Deferred(reason));
+                }
+                // `PSigma.Lex r s ⟨?a, ?b⟩ ⟨?a, ?c⟩ =?= Nat.le x.succ (x + 1)` (`x < x + 1`
+                // unfolded) is refused here. Decomposed, its argument equations went on to
+                // unfold `x + 1` against `⟨?a, ?c⟩`: some 28,000 steps for each failed
+                // `apply PSigma.Lex.right` of the default `decreasing_by`.
+                if let (Some(a), Some(b)) = (
+                    self.rigid_constructor_head(&left)?,
+                    self.rigid_constructor_head(&right)?,
+                ) && a != b
+                {
+                    return Err(UnificationError::Deferred(reason));
+                }
+                if self.preserve_pending_application(&left, &right, locals)? {
+                    // Retain the named projection at its receiver boundary.
+                    // Its owner's checked dictionary can reduce the original
+                    // application, but cannot repair discarded head equations.
+                    return Err(UnificationError::Deferred(reason));
+                }
+                if let Some(outcome) = self.try_instance_arg_congruence(&left, &right, locals)? {
+                    return match outcome {
+                        application_congruence::CongruenceResult::Solved => Ok(()),
+                        application_congruence::CongruenceResult::Refused { .. } => {
+                            Err(UnificationError::Deferred(reason))
+                        }
+                    };
+                }
+                if not_a_proof
+                    && matches!(a.node(), ExprNode::App { .. })
+                    && matches!(c.node(), ExprNode::App { .. })
+                    && self.decompose_same_head_spine(&left, &right, locals, pending)?
+                {
+                    return Ok(());
+                }
                 pending.push_front((b.clone(), d.clone(), locals.clone()));
                 pending.push_front((a.clone(), c.clone(), locals.clone()));
             }
@@ -777,6 +1690,47 @@ impl Engine<'_> {
                 pending.push_front((left_body, right_body, body_locals));
                 pending.push_front((a.clone(), c.clone(), locals.clone()));
             }
+            // Function eta is a comparison under a fresh, typed local, not an
+            // assignment shortcut. The non-lambda side stays in its original
+            // scope; only the lambda body is opened. Further equations use the
+            // ordinary worklist, including pattern checks and shared budgets.
+            // Keep this after Lam/Lam so two explicit domains are still compared.
+            (
+                ExprNode::Lam {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                },
+                _,
+            ) => {
+                let fresh = self.fresh()?;
+                let argument = Expr::fvar(fresh.clone());
+                let body = self.substitute(body, &argument)?;
+                let applied = Expr::app(right.clone(), argument);
+                self.scan(&applied)?;
+                let mut body_locals = locals.clone();
+                body_locals.add_param(fresh.clone(), fresh.0, binder_type.clone(), *binder_info);
+                pending.push_front((body, applied, body_locals));
+            }
+            (
+                _,
+                ExprNode::Lam {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                },
+            ) => {
+                let fresh = self.fresh()?;
+                let argument = Expr::fvar(fresh.clone());
+                let body = self.substitute(body, &argument)?;
+                let applied = Expr::app(left.clone(), argument);
+                self.scan(&applied)?;
+                let mut body_locals = locals.clone();
+                body_locals.add_param(fresh.clone(), fresh.0, binder_type.clone(), *binder_info);
+                pending.push_front((applied, body, body_locals));
+            }
             (
                 ExprNode::Proj {
                     struct_name: a,
@@ -788,44 +1742,262 @@ impl Engine<'_> {
                     idx: j,
                     expr: y,
                 },
-            ) if a == b && i == j => pending.push_front((x.clone(), y.clone(), locals.clone())),
+            ) if a == b && i == j => {
+                // Reducible class projections (`OfNat.ofNat`, `HMul.hMul`, `LE.le`, …)
+                // unfold to primitive `Expr::proj` at `Abbreviations` transparency, so
+                // their receivers are the class instances compared under `withImplicitConfig`
+                // (`withAtLeastTransparency .instances`, `Lean/Meta/ExprDefEq.lean:351-396`,
+                // `Lean/Meta/WHNF.lean:820-831`).
+                let bare_assignable = |expr: &Expr| -> bool {
+                    matches!(
+                        expr.node(),
+                        ExprNode::MVar { id }
+                            if !self.work.mvars.is_assigned(id)
+                                && self.work.mvars.get_decl(id).is_some_and(|decl| {
+                                    decl.kind != MetavarKind::SyntheticOpaque
+                                        && decl.depth <= self.budget.max_metavar_depth
+                                })
+                    )
+                };
+                if self.budget.transparency == UnificationTransparency::Abbreviations
+                    && self.congruence_depth < application_congruence::MAX_CONGRUENCE_DEPTH
+                    && !bare_assignable(x)
+                    && !bare_assignable(y)
+                    && self
+                        .projection_registry
+                        .read(&self.work.env)
+                        .map_err(UnificationError::InstanceRegistry)?
+                        .is_class(a)
+                {
+                    if self.same_up_to_assignment(x, y)? {
+                        return Ok(());
+                    }
+                    let saved_transparency = self.budget.transparency;
+                    self.budget.transparency = UnificationTransparency::Instances;
+                    let result = self.try_congruence_equations(
+                        &[(x.clone(), y.clone(), locals.clone())],
+                        self.fail_fast,
+                        true,
+                    );
+                    self.budget.transparency = saved_transparency;
+                    return match result? {
+                        application_congruence::CongruenceResult::Solved => Ok(()),
+                        application_congruence::CongruenceResult::Refused { .. } => {
+                            Err(UnificationError::Deferred(reason))
+                        }
+                    };
+                }
+                pending.push_front((x.clone(), y.clone(), locals.clone()));
+            }
             _ => return Err(UnificationError::Deferred(reason)),
         }
         Ok(())
     }
 
-    fn solve(&mut self, equations: &[(Expr, Expr)]) -> Result<(), UnificationError> {
+    /// When two non-proof applications share the same non-unfoldable rigid head
+    /// and arity, decompose the whole spine at once instead of re-entering
+    /// `compare` (WHNF, proof irrelevance, record eta) for every prefix.
+    /// By impredicativity of `Prop`, a term whose type lives in `Sort (succ _)`
+    /// cannot have any prefix living in `Prop`, and none of the intermediate
+    /// function prefixes can trigger record eta, Nat offsets, or lazy delta
+    /// once the full application did not.
+    fn decompose_same_head_spine(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        let mut left_head = left;
+        let mut left_args = Vec::new();
+        while let ExprNode::App { f, a } = left_head.node() {
+            self.meter.tick()?;
+            left_args.push(a);
+            left_head = f;
+        }
+        let mut right_head = right;
+        let mut right_args = Vec::new();
+        while let ExprNode::App { f, a } = right_head.node() {
+            self.meter.tick()?;
+            right_args.push(a);
+            right_head = f;
+        }
+        if left_args.len() != right_args.len() || left_args.len() < 2 {
+            return Ok(false);
+        }
+        let heads_compatible = match (left_head.node(), right_head.node()) {
+            (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) => a == b,
+            (
+                ExprNode::Const {
+                    name: a,
+                    levels: ua,
+                },
+                ExprNode::Const {
+                    name: b,
+                    levels: ub,
+                },
+            ) => a == b && ua.len() == ub.len(),
+            (
+                ExprNode::Proj {
+                    struct_name: a,
+                    idx: i,
+                    ..
+                },
+                ExprNode::Proj {
+                    struct_name: b,
+                    idx: j,
+                    ..
+                },
+            ) => a == b && i == j,
+            _ => false,
+        };
+        if !heads_compatible {
+            return Ok(false);
+        }
+        // `left_args` and `right_args` are in reverse (outermost-first) order,
+        // so pushing them in order leaves the leftmost argument at the front
+        // of `pending` — identical to peeling one `App` per `compare` call.
+        for (lhs, rhs) in left_args.into_iter().zip(right_args) {
+            if !self.same_up_to_assignment(lhs, rhs)? {
+                pending.push_front((lhs.clone(), rhs.clone(), locals.clone()));
+            }
+        }
+        if !self.same_up_to_assignment(left_head, right_head)? {
+            pending.push_front((left_head.clone(), right_head.clone(), locals.clone()));
+        }
+        Ok(true)
+    }
+
+    fn solve(
+        &mut self,
+        equations: &[Equation],
+        typings: &[TypingConstraint],
+        delayed: &[DelayedConstraint],
+    ) -> Result<(), UnificationError> {
         let mut pending = VecDeque::new();
-        for (left, right) in equations {
+        let mut prev_locals: Option<&LocalContext> = None;
+        for (left, right, locals) in equations {
             if left.has_loose_bvars() || right.has_loose_bvars() {
                 return Err(UnificationError::LooseBoundVariable);
             }
             self.scan(left)?;
             self.scan(right)?;
-            pending.push_back((left.clone(), right.clone(), self.work.lctx.clone()));
+            let already_reserved = prev_locals.is_some_and(|prev| prev == locals)
+                || (self.work_lctx_validated && locals == &self.work.lctx);
+            if !already_reserved {
+                self.reserve_context(locals)?;
+                if self.congruence_depth == 0 && locals == &self.work.lctx {
+                    self.work_lctx_validated = true;
+                }
+                prev_locals = Some(locals);
+            }
+            pending.push_back((left.clone(), right.clone(), locals.clone()));
         }
-        // Reserve all pre-existing identities before opening binders. Map
-        // iteration changes neither the resulting set nor the generated names.
-        let mut roots = Vec::new();
-        for declaration in self.work.mvars.decls().values() {
-            roots.push(declaration.type_.clone());
-            for local in declaration.lctx.decls() {
-                self.reserved.insert(local.id.clone());
-                roots.push(local.type_.clone());
-                roots.extend(local.value.iter().cloned());
+        for typing in typings {
+            if typing.expr.has_loose_bvars() || typing.expected_type.has_loose_bvars() {
+                return Err(UnificationError::LooseBoundVariable);
+            }
+            self.scan(&typing.expr)?;
+            self.scan(&typing.expected_type)?;
+            let already_reserved = prev_locals.is_some_and(|prev| prev == &typing.locals)
+                || (self.work_lctx_validated && typing.locals == self.work.lctx);
+            if !already_reserved {
+                self.reserve_context(&typing.locals)?;
+                if self.congruence_depth == 0 && typing.locals == self.work.lctx {
+                    self.work_lctx_validated = true;
+                }
+                prev_locals = Some(&typing.locals);
             }
         }
-        for assignment in self.work.mvars.assignments().values() {
-            roots.push(assignment.expr.clone());
+        for obligation in delayed {
+            self.scan(&Expr::mvar(obligation.mvar.clone()))?;
+            self.scan(&obligation.val)?;
+            let already_reserved = prev_locals.is_some_and(|prev| prev == &obligation.locals)
+                || (self.work_lctx_validated && obligation.locals == self.work.lctx);
+            if !already_reserved {
+                self.reserve_context(&obligation.locals)?;
+                if self.congruence_depth == 0 && obligation.locals == self.work.lctx {
+                    self.work_lctx_validated = true;
+                }
+                prev_locals = Some(&obligation.locals);
+            }
+            if obligation.val.has_loose_bvars() {
+                return Err(UnificationError::LooseBoundVariable);
+            }
+            for local in &obligation.fvars {
+                self.meter.node()?;
+                self.reserve_id(local.clone());
+            }
         }
-        for local in self.work.lctx.decls() {
-            self.reserved.insert(local.id.clone());
-            roots.push(local.type_.clone());
-            roots.extend(local.value.iter().cloned());
+        // Reserve the pre-existing identities a fresh local could meet before
+        // opening binders. Fresh locals are numbered from the store's counter, which
+        // every earlier batch advanced past its own locals, so what remains to avoid
+        // are identities from elsewhere, and only where a fresh local could be
+        // captured: the transaction's context and the local contexts of the
+        // metavariables this batch can reach (an assignment's free variables must be
+        // declared in its metavariable's context). Walking that closure rather than
+        // the whole store keeps a batch proportional to what it can touch.
+        let mut roots = Vec::new();
+        for (left, right, _) in equations {
+            if left.has_fvar() || left.has_expr_mvar() {
+                roots.push(left.clone());
+            }
+            if right.has_fvar() || right.has_expr_mvar() {
+                roots.push(right.clone());
+            }
         }
-        for root in roots {
-            self.scan(&root)?;
+        for typing in typings {
+            if typing.expr.has_fvar() || typing.expr.has_expr_mvar() {
+                roots.push(typing.expr.clone());
+            }
+            if typing.expected_type.has_fvar() || typing.expected_type.has_expr_mvar() {
+                roots.push(typing.expected_type.clone());
+            }
         }
+        for obligation in delayed {
+            roots.push(Expr::mvar(obligation.mvar.clone()));
+            if obligation.val.has_fvar() || obligation.val.has_expr_mvar() {
+                roots.push(obligation.val.clone());
+            }
+        }
+        if !self.lctx_reserved {
+            let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
+            for local in lctx_decls {
+                self.reserve_id(local.id);
+                if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                    roots.push(local.type_);
+                }
+                if let Some(value) = local.value
+                    && (value.has_fvar() || value.has_expr_mvar())
+                {
+                    roots.push(value);
+                }
+            }
+        }
+        if !roots.is_empty() {
+            self.reserve_reachable(roots)?;
+        }
+        if self.congruence_depth == 0 {
+            self.lctx_reserved = true;
+        }
+        // Revisit assignment-derived typing at most once per generation. A
+        // missing Pi/sort at assignment time may become known through a later
+        // equation. Rechecking is worklist production, never kernel admission.
+        // Nested congruence subtrials start at their own assignment watermark
+        // so they cannot re-emit an enclosing assignment's typing equation and
+        // recurse back into the same congruence split.
+        let assigned_start = if self.congruence_depth > 0 {
+            self.assigned.len()
+        } else {
+            0
+        };
+        let mut typing_generation = if self.congruence_depth > 0 && typings.is_empty() {
+            Some(self.generation())
+        } else {
+            None
+        };
+        let mut delayed_generation = None;
+        let mut delayed_reason = None;
         loop {
             let generation = self.generation();
             let mut postponed = VecDeque::new();
@@ -833,6 +2005,9 @@ impl Engine<'_> {
             while let Some(equation) = pending.pop_front() {
                 match self.compare(&equation, &mut pending) {
                     Ok(()) => {}
+                    Err(UnificationError::Deferred(reason)) if self.fail_fast => {
+                        return Err(UnificationError::Deferred(reason));
+                    }
                     Err(UnificationError::Deferred(reason)) => {
                         first_reason.get_or_insert(reason);
                         postponed.push_back(equation);
@@ -840,39 +2015,244 @@ impl Engine<'_> {
                     Err(error) => return Err(error),
                 }
             }
-            if postponed.is_empty() {
+            let current_generation = self.generation();
+            if delayed_generation != Some(current_generation) {
+                delayed_generation = Some(current_generation);
+                delayed_reason = None;
+                let mut resumed = VecDeque::new();
+                for obligation in delayed {
+                    self.meter.node()?;
+                    match self.resume_delayed_assignment(obligation, &mut resumed) {
+                        Ok(()) => {}
+                        Err(UnificationError::Deferred(reason)) => {
+                            delayed_reason.get_or_insert(reason);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !resumed.is_empty() {
+                    resumed.extend(postponed);
+                    pending = resumed;
+                    continue;
+                }
+            }
+            if typing_generation != Some(current_generation) {
+                typing_generation = Some(current_generation);
+                let mut typing = self.retry_assignment_types_from(assigned_start)?;
+                for obligation in typings {
+                    self.meter.node()?;
+                    if let Some(equation) = self.value_type_equation(
+                        &obligation.expected_type,
+                        &obligation.expr,
+                        &obligation.locals,
+                    )? {
+                        typing.push_back(equation);
+                    }
+                }
+                if !typing.is_empty() {
+                    // Keep every postponed equation. Type progress may unlock
+                    // it; an inferred type is not permission to discard it.
+                    typing.extend(postponed);
+                    pending = typing;
+                    continue;
+                }
+            }
+            if postponed.is_empty() && delayed_reason.is_none() {
                 break;
             }
             if self.generation() == generation {
-                return Err(UnificationError::Deferred(
-                    first_reason.expect("a postponed equation has a reason"),
-                ));
+                // Ordinary assignments get first choice. Only at their fixed
+                // point may a pattern intersection introduce a typed residual.
+                // Replay every original equation after that progress; creating
+                // an assignment is not a license to discard its obligation.
+                // Before any approximation, a stuck instance hole whose class
+                // inputs this batch has determined is synthesized by its owner
+                // (the pin's `synthPending`), and the batch continues.
+                let mut progress = self.synthesize_pending(&postponed, &mut pending)?;
+                if !progress {
+                    for equation in &postponed {
+                        if self.prune_flex_flex(equation)? {
+                            progress = true;
+                            break;
+                        }
+                    }
+                }
+                if !progress {
+                    // An application whose arguments are not distinct fresh locals: the pin
+                    // approximates it first-order at once, unifying its arguments. Here that
+                    // comes after ordinary constraints and pending instances, and before head
+                    // recovery, which only aligns suffixes that are already equal.
+                    for equation in &postponed {
+                        if self.first_order_postponed(equation)? {
+                            progress = true;
+                            break;
+                        }
+                    }
+                }
+                if !progress {
+                    // Rigid-argument applications are not Miller patterns.
+                    // Recover an aligned head only after ordinary constraints
+                    // and shared-residual intersections have had first choice.
+                    for equation in &postponed {
+                        if self.recover_application_head(equation, &mut pending)? {
+                            progress = true;
+                            break;
+                        }
+                    }
+                }
+                if !progress {
+                    return Err(UnificationError::Deferred(
+                        first_reason
+                            .or_else(|| delayed_reason.clone())
+                            .expect("a blocked obligation has a reason"),
+                    ));
+                }
             }
-            pending = postponed;
+            // Head recovery can produce a type equation. Keep it as well as
+            // every original application; neither a candidate nor its type
+            // hint is authority to discharge an unchecked obligation.
+            pending.extend(postponed);
         }
         for id in self.assigned.clone() {
+            if self.checked_assignments.contains(&id) {
+                continue;
+            }
             self.check_assignment(&id)?;
+            self.mark_checked_assignment(id);
+        }
+        let mut checked_delayed = HashSet::new();
+        for obligation in delayed {
+            self.meter.node()?;
+            // An already-assigned target still has to satisfy its queued
+            // obligation. It must not be overwritten or trusted unchecked.
+            if !self.work.mvars.is_assigned(&obligation.mvar) {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::UnresolvedDelayedAssignment(obligation.id),
+                ));
+            }
+            if checked_delayed.insert(obligation.mvar.clone())
+                && !self.assigned.contains(&obligation.mvar)
+            {
+                self.check_assignment(&obligation.mvar)?;
+            }
+        }
+        for typing in typings {
+            self.meter.node()?;
+            let target = ValidationTarget::Constraint(typing.id);
+            let prepared = self.prepare_value_check(
+                &target,
+                &typing.expr,
+                &typing.expected_type,
+                &typing.locals,
+                typing.depth,
+            )?;
+            self.check_prepared_value(&target, prepared)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve every free variable reachable from `roots`, following metavariables
+    /// through their assignments, declared types and local contexts (whose
+    /// identities are reserved too). Every visited node is metered.
+    fn reserve_reachable(&mut self, mut pending: Vec<Expr>) -> Result<(), UnificationError> {
+        // Visited nodes stay alive in `pending` or `kept`, so no address is reused.
+        let mut kept = Vec::new();
+        let mut seen = HashSet::new();
+        let mut reached = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(std::ptr::from_ref(current.node())) {
+                continue;
+            }
+            self.meter.node()?;
+            if current.has_fvar() || current.has_expr_mvar() {
+                match current.node() {
+                    ExprNode::FVar { id } => {
+                        self.reserve_id(id.clone());
+                    }
+                    ExprNode::MVar { id } => {
+                        if reached.insert(id.clone()) {
+                            if let Some(decl) = self.work.mvars.get_decl(id).cloned() {
+                                if decl.type_.has_fvar() || decl.type_.has_expr_mvar() {
+                                    pending.push(decl.type_);
+                                }
+                                for local in decl.lctx.decls() {
+                                    self.meter.node()?;
+                                    self.reserve_id(local.id.clone());
+                                    if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                                        pending.push(local.type_.clone());
+                                    }
+                                    if let Some(value) = &local.value
+                                        && (value.has_fvar() || value.has_expr_mvar())
+                                    {
+                                        pending.push(value.clone());
+                                    }
+                                }
+                            }
+                            if let Some(assignment) = self.work.mvars.get_assignment(id)
+                                && (assignment.expr.has_fvar() || assignment.expr.has_expr_mvar())
+                            {
+                                pending.push(assignment.expr.clone());
+                            }
+                        }
+                    }
+                    _ => {
+                        for child in children(&current).into_iter().flatten() {
+                            if child.has_fvar() || child.has_expr_mvar() {
+                                pending.push(child.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            kept.push(current);
+        }
+        Ok(())
+    }
+
+    /// Saved contexts can be absent from the active transaction and from every
+    /// metavariable declaration. Reserve all their identities before opening
+    /// binders, and meter their type/value roots under the same request budget.
+    fn reserve_context(&mut self, locals: &LocalContext) -> Result<(), UnificationError> {
+        let mut seen = HashSet::new();
+        for (index, local) in locals.decls().iter().enumerate() {
+            self.meter.node()?;
+            if local.index != index || !seen.insert(local.id.clone()) {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::InvalidLocalContext,
+                ));
+            }
+            self.reserve_id(local.id.clone());
+            self.scan(&local.type_)?;
+            if let Some(value) = &local.value {
+                self.scan(value)?;
+            }
         }
         Ok(())
     }
 
     fn check_assignment(&mut self, id: &MVarId) -> Result<(), UnificationError> {
-        let (value, type_, residuals) = self.prepare_assignment_check(id)?;
+        let prepared = self.prepare_assignment_check(id)?;
+        self.check_prepared_value(&ValidationTarget::Assignment(id.clone()), prepared)
+    }
+
+    fn check_prepared_value(
+        &mut self,
+        target: &ValidationTarget,
+        (value, type_, residuals): (Expr, Expr, Vec<MVarId>),
+    ) -> Result<(), UnificationError> {
+        let (value, type_, generalized_universes) =
+            self.generalize_assignment_universes(value, type_)?;
         if value.has_expr_mvar()
             || type_.has_expr_mvar()
             || value.has_level_mvar()
             || type_.has_level_mvar()
         {
-            return Err(UnificationError::Deferred(
-                UnificationDeferred::UnresolvedAssignmentType(id.clone()),
-            ));
+            return Err(UnificationError::Deferred(target.unresolved()));
         }
         let value_facts = self.scan(&value)?;
         let type_facts = self.scan(&type_)?;
         if !value_facts.fvars.is_empty() || !type_facts.fvars.is_empty() {
-            return Err(UnificationError::Deferred(
-                UnificationDeferred::EscapingLocal(id.clone()),
-            ));
+            return Err(UnificationError::Deferred(target.escaping()));
         }
         let mut params = type_facts.params;
         for name in value_facts.params {
@@ -908,6 +2288,15 @@ impl Engine<'_> {
         let outcome = check(&self.work.env, &candidate, self.budget.kernel);
         match &outcome {
             Outcome::Complete(Verdict::Accepted { .. }) => {
+                let Declaration::Defn(candidate) = &candidate else {
+                    unreachable!("assignment validation builds a definition");
+                };
+                self.check_assignment_type_conversion(
+                    target,
+                    &candidate.value,
+                    &candidate.base.type_,
+                    &candidate.base.level_params,
+                )?;
                 for residual in residuals {
                     if !self.residuals.contains(&residual) {
                         self.residuals.push(residual);
@@ -915,22 +2304,102 @@ impl Engine<'_> {
                 }
                 Ok(())
             }
-            Outcome::Complete(Verdict::Rejected { .. }) if !residuals.is_empty() => {
+            Outcome::Complete(Verdict::Rejected { .. })
+                if !residuals.is_empty() || generalized_universes =>
+            {
                 // Failure of the universally quantified obligation need not be
-                // failure after the remaining holes acquire concrete values.
-                Err(UnificationError::Deferred(
-                    UnificationDeferred::UnresolvedAssignmentType(id.clone()),
-                ))
+                // failure after the remaining expression or universe holes specialize.
+                Err(UnificationError::Deferred(target.unresolved()))
             }
-            _ => Err(UnificationError::AssignmentCheck {
-                id: id.clone(),
-                outcome: Box::new(outcome),
+            _ => Err(match target {
+                ValidationTarget::Assignment(id) => UnificationError::AssignmentCheck {
+                    id: id.clone(),
+                    outcome: Box::new(outcome),
+                },
+                ValidationTarget::Constraint(id) => UnificationError::ConstraintCheck {
+                    id: *id,
+                    outcome: Box::new(outcome),
+                },
             }),
         }
     }
 }
 
 impl ElabTxn {
+    /// The heartbeats this transaction may still spend; unbounded without a limit.
+    fn remaining_heartbeats(&self) -> u64 {
+        if self.budget.max_heartbeats == 0 {
+            u64::MAX
+        } else {
+            self.budget
+                .max_heartbeats
+                .saturating_sub(self.budget.heartbeats_consumed)
+        }
+    }
+
+    /// A solver over a copy of this transaction, metered by `budget` and the heartbeats left.
+    fn engine<'a>(
+        &self,
+        budget: UnificationBudget,
+        cancelled: &'a dyn Fn() -> bool,
+        pending: Option<&'a mut dyn PendingSynthesis>,
+    ) -> Engine<'a> {
+        let remaining = self.remaining_heartbeats();
+        Engine {
+            work: self.clone(),
+            budget,
+            meter: Meter {
+                steps: 0,
+                nodes: 0,
+                max_steps: budget.max_steps.min(remaining),
+                max_nodes: budget.max_visited_nodes,
+                heartbeat_bound: remaining <= budget.max_steps,
+                cancelled,
+            },
+            reserved: HashSet::new(),
+            reserved_trail: Vec::new(),
+            next_local: self.mvars.unify_locals(),
+            assigned: Vec::new(),
+            assigned_levels: Vec::new(),
+            residuals: Vec::new(),
+            awakened: Vec::new(),
+            kernel_checks: 0,
+            checked_assignments: HashSet::new(),
+            checked_trail: Vec::new(),
+            fact_cache: HashMap::new(),
+            local_facts: local_facts::Cache::default(),
+            nat_literals_valid: None,
+            nat_sub_model_valid: None,
+            projection_registry: self.registry_cache.clone(),
+            pending: pending::PendingState::new(pending, remaining),
+            congruence_depth: 0,
+            first_order_trial: false,
+            fail_fast: false,
+            lctx_reserved: false,
+            work_lctx_validated: false,
+        }
+    }
+
+    /// `expr` in weak-head normal form under `locals`, by this solver's reducer at `budget`'s
+    /// transparency: beta, zeta, projection, iota, quotient, delta and the pin's `reduceNat?`
+    /// rung before delta (`Lean/Meta/WHNF.lean`, `whnfImp`). Nothing is assigned; the work is
+    /// charged to this transaction's heartbeats.
+    pub fn whnf_with(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        budget: UnificationBudget,
+    ) -> Result<Expr, UnificationError> {
+        let mut engine = self.engine(budget, &|| false, None);
+        let result = engine.whnf(expr, locals);
+        self.budget.heartbeats_consumed = self
+            .budget
+            .heartbeats_consumed
+            .checked_add(engine.meter.steps)
+            .ok_or(UnificationError::HeartbeatLimit)?;
+        result
+    }
+
     pub fn unify(
         &mut self,
         lhs: &Expr,
@@ -948,11 +2417,79 @@ impl ElabTxn {
         budget: UnificationBudget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<UnificationReport, UnificationError> {
+        self.unify_many_pending(equations, budget, cancelled, None)
+    }
+
+    /// `unify_many_with`, where a fixed point blocked on an opaque hole asks
+    /// `pending` to synthesize it (the pin's `synthPending`). Its answer is an
+    /// ordinary assignment: scope-checked, typed by the worklist and validated
+    /// by K1 with the rest of the batch, all-or-nothing.
+    pub fn unify_many_with_pending(
+        &mut self,
+        equations: &[(Expr, Expr)],
+        budget: UnificationBudget,
+        cancelled: &dyn Fn() -> bool,
+        pending: &mut dyn PendingSynthesis,
+    ) -> Result<UnificationReport, UnificationError> {
+        self.unify_many_pending(equations, budget, cancelled, Some(pending))
+    }
+
+    fn unify_many_pending<'a>(
+        &mut self,
+        equations: &[(Expr, Expr)],
+        budget: UnificationBudget,
+        cancelled: &'a dyn Fn() -> bool,
+        pending: Option<&'a mut dyn PendingSynthesis>,
+    ) -> Result<UnificationReport, UnificationError> {
         if cancelled() {
             return Err(UnificationError::Cancelled);
         }
         if equations
             .len()
+            .saturating_mul(self.lctx.len().saturating_add(1))
+            > budget.max_visited_nodes
+        {
+            return Err(UnificationError::NodeLimit {
+                limit: budget.max_visited_nodes,
+            });
+        }
+        let mut scoped = Vec::new();
+        for (left, right) in equations {
+            if cancelled() {
+                return Err(UnificationError::Cancelled);
+            }
+            scoped.push((left.clone(), right.clone(), self.lctx.clone()));
+        }
+        self.unify_obligations(&scoped, &[], &[], budget, cancelled, pending)
+    }
+
+    pub(super) fn unify_obligations_with(
+        &mut self,
+        equations: &[Equation],
+        typings: &[TypingConstraint],
+        delayed: &[DelayedConstraint],
+        budget: UnificationBudget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<UnificationReport, UnificationError> {
+        self.unify_obligations(equations, typings, delayed, budget, cancelled, None)
+    }
+
+    fn unify_obligations<'a>(
+        &mut self,
+        equations: &[Equation],
+        typings: &[TypingConstraint],
+        delayed: &[DelayedConstraint],
+        budget: UnificationBudget,
+        cancelled: &'a dyn Fn() -> bool,
+        pending: Option<&'a mut dyn PendingSynthesis>,
+    ) -> Result<UnificationReport, UnificationError> {
+        if cancelled() {
+            return Err(UnificationError::Cancelled);
+        }
+        if equations
+            .len()
+            .saturating_add(typings.len())
+            .saturating_add(delayed.len())
             .saturating_add(self.mvars.len())
             .saturating_add(self.universes.len())
             > budget.max_visited_nodes
@@ -961,42 +2498,24 @@ impl ElabTxn {
                 limit: budget.max_visited_nodes,
             });
         }
-        let remaining = if self.budget.max_heartbeats == 0 {
-            u64::MAX
-        } else {
-            self.budget
-                .max_heartbeats
-                .saturating_sub(self.budget.heartbeats_consumed)
-        };
-        let mut engine = Engine {
-            work: self.clone(),
-            budget,
-            meter: Meter {
-                steps: 0,
-                nodes: 0,
-                max_steps: budget.max_steps.min(remaining),
-                max_nodes: budget.max_visited_nodes,
-                heartbeat_bound: remaining <= budget.max_steps,
-                cancelled,
-            },
-            reserved: HashSet::new(),
-            next_local: 0,
-            assigned: Vec::new(),
-            assigned_levels: Vec::new(),
-            residuals: Vec::new(),
-            awakened: Vec::new(),
-            kernel_checks: 0,
-        };
-        let result = engine.solve(equations);
+        let mut engine = self.engine(budget, cancelled, pending);
+        let result = engine.solve(equations, typings, delayed);
+        // Synthesis spends the same heartbeats as the batch that asked for it,
+        // including when it, or the batch, stops without an answer.
         self.budget.heartbeats_consumed = self
             .budget
             .heartbeats_consumed
             .checked_add(engine.meter.steps)
+            .and_then(|consumed| consumed.checked_add(engine.pending.spent()))
             .ok_or(UnificationError::HeartbeatLimit)?;
+        // A completely checked immutable model is reusable even when the
+        // equation itself fails. No assignments or spent work are restored.
+        self.nat_sub_model_cache = engine.work.nat_sub_model_cache;
         result?;
         if cancelled() {
             return Err(UnificationError::Cancelled);
         }
+        engine.work.mvars.advance_unify_locals(engine.next_local);
         self.mvars = engine.work.mvars;
         self.universes = engine.work.universes;
         self.constraints = engine.work.constraints;
@@ -1012,3 +2531,6 @@ impl ElabTxn {
         })
     }
 }
+
+#[cfg(test)]
+mod facts_tests;

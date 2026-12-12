@@ -22,14 +22,34 @@
 
 pub mod abi;
 pub mod convert;
+pub mod macro_expansion_abi_generated;
 pub mod native_heap;
 pub mod region;
 mod region_contract;
+pub mod syntax_abi_generated;
 
 /// The safe CompatHeap object surface (see the crate docs).
 pub mod obj {
-    pub use fln_unsafe_abi::handle::{EXTERNAL_FINALIZED, Obj};
+    pub use fln_unsafe_abi::handle::fs::{FileIoError, FileReadError};
+    pub use fln_unsafe_abi::handle::stdout_capture::{
+        CapturedStdout, StdoutCapture, StdoutCaptureError,
+    };
+    pub use fln_unsafe_abi::handle::{
+        AbiIntBinOp, AbiIntCmp, AbiNatBinOp, AbiNatCmp, EXTERNAL_FINALIZED, NativeApplyError, Obj,
+        StdioPutStrError, flush_native_stdout,
+    };
     pub use fln_unsafe_abi::rc::Header;
+    /// Safe RAII native plugin handle over Lean-ABI shared libraries (z8j.1.24).
+    pub mod plugin {
+        pub use fln_unsafe_abi::plugin::NativePlugin;
+    }
+    /// Single-calling-convention VM closure trampoline registration (z8j.1.24).
+    pub mod vm_trampoline {
+        pub use fln_unsafe_abi::vm_trampoline::{
+            VmArityResolver, VmTrampolineFault, VmTrampolineGuard, VmTrampolineHandler,
+            install_vm_trampoline, take_vm_trampoline_fault,
+        };
+    }
     /// Ownership-shadow controls: deterministic replay events, quarantine
     /// discipline, and fault detection (plan §6.2 hardened builds).
     pub mod shadow {
@@ -43,4 +63,11 @@ pub mod obj {
 /// and Golem's `IO.getNumHeartbeats` / `IO.setNumHeartbeats` intrinsic rows.
 pub mod heartbeat {
     pub use fln_unsafe_abi::{allocation_heartbeats, set_allocation_heartbeats};
+}
+
+/// Language diagnostics shared by generated native code and Golem. These
+/// report runtime effects only; no kernel or declaration authority crosses
+/// this boundary. Panic reporting observes the existing runtime panic policy.
+pub mod diagnostics {
+    pub use fln_unsafe_abi::{report_panic, trace_message};
 }

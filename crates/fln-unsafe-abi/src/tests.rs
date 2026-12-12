@@ -18,8 +18,66 @@ use std::sync::{Mutex, MutexGuard};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+#[test]
+fn fallible_constructor_scalar_reads_check_width_and_offset() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let bits = 0x8000_0000_0000_0001_u64;
+        let value = Obj::mk_ctor(0, Vec::new(), &bits.to_ne_bytes());
+        assert_eq!(value.try_ctor_scalar_u64(0), Some(bits));
+        assert_eq!(value.try_ctor_scalar_u32(0), Some(1));
+        assert_eq!(value.try_ctor_scalar_u32(4), Some(0x8000_0000));
+        assert_eq!(value.try_ctor_scalar_u64(1), None);
+        assert_eq!(value.try_ctor_scalar_u32(5), None);
+        assert_eq!(value.try_ctor_scalar_u32(usize::MAX), None);
+        assert_eq!(value.try_ctor_scalar_u64(usize::MAX), None);
+
+        let payload = [3_u8, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let with_field = Obj::mk_ctor(0, vec![Obj::mk_nat(1)], &payload);
+        let start = size_of::<*const ()>();
+        assert_eq!(with_field.try_ctor_scalar_u32(0), None);
+        assert_eq!(with_field.try_ctor_scalar_u64(0), None);
+        assert_eq!(with_field.try_ctor_scalar_u32(start + 1), Some(0x0706_0504));
+        assert_eq!(
+            with_field.try_ctor_scalar_u64(start + 1),
+            Some(0x0b0a_0908_0706_0504)
+        );
+        for invalid in [
+            Obj::mk_nat(0),
+            Obj::mk_string("not a constructor"),
+            Obj::mk_ctor(0, Vec::new(), &[]),
+            Obj::mk_array(Vec::new()),
+        ] {
+            assert_eq!(invalid.try_ctor_scalar_u32(0), None);
+            assert_eq!(invalid.try_ctor_scalar_u64(0), None);
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+/// The serialization every shadow-observing test holds. Dropping it first releases this
+/// thread's current stdio streams, then the mutex: libtest runs each test on its own thread,
+/// and the thread-exit release of those slots would otherwise run after the lock is gone,
+/// inside whichever test holds the shadow next, as a `ForeignPointer` that is not its traffic.
+/// Measured: with that release outside the lock, 2 to 4 shadow tests failed in every parallel
+/// run of this crate, and none with `--test-threads=1`, where every test shares the main thread.
+pub(crate) struct TestLock(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for TestLock {
+    fn drop(&mut self) {
+        // Runs before the field's MutexGuard drops, so still inside the critical section.
+        crate::stdio::settle_current_streams();
+    }
+}
+
+pub(crate) fn lock() -> TestLock {
+    TestLock(TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 // ================================================================ layout law
@@ -33,7 +91,7 @@ fn c_type_info(c_type: &str) -> (usize, usize) {
         "int" | "unsigned" | "uint32_t" => (4, 4),
         "size_t" => (8, 8),
         "uint16_t" => (2, 2),
-        "uint8_t" | "char" => (1, 1),
+        "uint8_t" | "_Atomic(uint8_t)" | "char" => (1, 1),
         "lean_object" => (8, 4),
         other => panic!("layout computer: unmapped C type {other:?}"),
     }
@@ -378,6 +436,179 @@ fn array_and_sarray_facts() {
 }
 
 #[test]
+fn owned_array_updates_reuse_storage_and_preserve_shared_values() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let mut array = Obj::mk_array(Vec::new());
+        let mut growths = 0;
+        for value in 0..1000 {
+            let identity = array.identity_token();
+            let (size, capacity) = array.array_view();
+            array = array
+                .try_array_push(Obj::mk_nat(value))
+                .unwrap_or_else(|_| panic!("a well-formed array must support push"));
+            assert_eq!(array.array_view().0, size + 1);
+            if size < capacity {
+                assert_eq!(array.identity_token(), identity);
+            } else {
+                growths += 1;
+                assert_eq!(array.array_view().1, (capacity + 1) * 2);
+            }
+        }
+        assert!(
+            growths < 16,
+            "push must grow geometrically, not per element"
+        );
+        let identity = array.identity_token();
+        array = array.try_array_set(3, Obj::mk_nat(42)).unwrap();
+        array = array.try_array_swap(3, 999).unwrap();
+        array = array.try_array_pop().unwrap();
+        assert_eq!(array.identity_token(), identity);
+        assert_eq!(array.array_child(3).unbox(), 999);
+        assert_eq!(array.array_view().0, 999);
+
+        let original = Obj::mk_array(vec![Obj::mk_string("first"), Obj::mk_string("last")]);
+        let pushed = original
+            .clone_ref()
+            .try_array_push(Obj::mk_string("new"))
+            .unwrap_or_else(|_| panic!("a shared array must support push"));
+        let set = original
+            .clone_ref()
+            .try_array_set(0, Obj::mk_string("new"))
+            .unwrap();
+        let swapped = original.clone_ref().try_array_swap(0, 1).unwrap();
+        let popped = original.clone_ref().try_array_pop().unwrap();
+        assert_eq!(original.array_view().0, 2);
+        assert_eq!(original.array_child(0).string_view().3, b"first\0");
+        assert_eq!(original.array_child(1).string_view().3, b"last\0");
+        assert_eq!(pushed.array_view().0, 3);
+        assert_eq!(set.array_child(0).string_view().3, b"new\0");
+        assert_eq!(swapped.array_child(0).string_view().3, b"last\0");
+        assert_eq!(popped.array_view().0, 1);
+        for changed in [&pushed, &set, &swapped, &popped] {
+            assert_ne!(changed.identity_token(), original.identity_token());
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn shared_array_updates_preserve_reserved_capacity() {
+    let _guard = lock();
+    shadow::enable();
+    for multithreaded in [false, true] {
+        let mut original = Obj::mk_array(Vec::new());
+        for value in 0..3 {
+            original = original
+                .try_array_push(Obj::mk_nat(value))
+                .unwrap_or_else(|_| panic!("a well-formed array must support push"));
+        }
+        let (size, capacity) = original.array_view();
+        assert!(capacity > size);
+        if multithreaded {
+            original.make_mt();
+        }
+        let updates = [
+            original
+                .clone_ref()
+                .try_array_set(0, Obj::mk_nat(42))
+                .unwrap(),
+            original.clone_ref().try_array_swap(0, 2).unwrap(),
+            original.clone_ref().try_array_pop().unwrap(),
+        ];
+        for updated in updates {
+            assert_eq!(updated.array_view().1, capacity);
+            let identity = updated.identity_token();
+            let pushed = updated
+                .try_array_push(Obj::mk_nat(9))
+                .unwrap_or_else(|_| panic!("a copied array must support push"));
+            assert_eq!(pushed.identity_token(), identity);
+            assert_eq!(pushed.array_view().1, capacity);
+        }
+        assert_eq!(original.array_view(), (size, capacity));
+        for index in 0..size {
+            assert_eq!(original.array_child(index).unbox(), index);
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn owned_array_updates_check_bounds_and_release_each_removed_child_once() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let child = Obj::mk_string("owned child");
+        let array = Obj::mk_array(vec![child.clone_ref()]);
+        assert_eq!(child.header().rc, 2);
+        let array = array.try_array_set(0, Obj::mk_nat(3)).unwrap();
+        assert_eq!(child.header().rc, 1);
+        let array = array
+            .try_array_push(child.clone_ref())
+            .unwrap_or_else(|_| panic!("an owned child must be transferred"));
+        assert_eq!(child.header().rc, 2);
+        let array = array.try_array_pop().unwrap();
+        assert_eq!(child.header().rc, 1);
+        assert!(
+            array
+                .clone_ref()
+                .try_array_set(1, child.clone_ref())
+                .is_none()
+        );
+        assert!(array.clone_ref().try_array_swap(0, usize::MAX).is_none());
+        assert_eq!(
+            child.header().rc,
+            1,
+            "rejected replacement releases its value"
+        );
+        assert_eq!(array.array_child(0).unbox(), 3);
+        for invalid in [Obj::mk_nat(0), Obj::mk_string("not an array")] {
+            assert!(
+                invalid
+                    .clone_ref()
+                    .try_array_push(child.clone_ref())
+                    .is_err()
+            );
+            assert!(
+                invalid
+                    .clone_ref()
+                    .try_array_set(0, child.clone_ref())
+                    .is_none()
+            );
+            assert!(invalid.clone_ref().try_array_swap(0, 0).is_none());
+            assert!(invalid.try_array_pop().is_none());
+        }
+        let empty = Obj::mk_array(Vec::new());
+        let identity = empty.identity_token();
+        assert_eq!(empty.try_array_pop().unwrap().identity_token(), identity);
+
+        let mt = Obj::mk_array(vec![child.clone_ref()]);
+        mt.make_mt();
+        let identity = mt.identity_token();
+        let changed = mt.try_array_set(0, Obj::mk_nat(7)).unwrap();
+        assert_ne!(changed.identity_token(), identity, "MT objects must copy");
+        assert_eq!(child.header().rc, -1, "the child retains one MT reference");
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
 fn closure_ref_thunk_task_mpz_facts() {
     let _g = lock();
     let cl = Obj::mk_closure(3, vec![Obj::mk_nat(9), Obj::mk_string("fixed")]);
@@ -622,6 +853,69 @@ fn try_mpz_view_refuses_hostile_headers() {
 }
 
 #[test]
+fn borrowed_string_view_aliases_owned_storage_without_copying() {
+    let _g = lock();
+    shadow::enable();
+    {
+        for text in ["", "héllo∀", "a\0💧\0z"] {
+            let value = Obj::mk_string(text);
+            let alias = value.clone_ref();
+            let rc_before = value.header().rc;
+            let (size, cap, len, first) = value
+                .try_borrow_string_view()
+                .expect("a minted string has a borrowed view");
+            let (_, _, _, second) = value.try_borrow_string_view().unwrap();
+            let (_, _, _, aliased) = alias.try_borrow_string_view().unwrap();
+            assert_eq!(
+                (size, cap, len),
+                (text.len() + 1, text.len() + 1, text.chars().count())
+            );
+            assert_eq!(&first[..size - 1], text.as_bytes());
+            assert_eq!(first[size - 1], 0);
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            assert_eq!(first.as_ptr(), aliased.as_ptr());
+            assert_eq!(
+                first.as_ptr() as usize,
+                value.identity_token() + offset_of!(LeanStringObject, m_data),
+                "the view borrows the actual inline buffer, not an observer cache"
+            );
+            assert_eq!(
+                value.header().rc,
+                rc_before,
+                "a byte borrow adds no owned reference"
+            );
+
+            let (_, _, _, mut copy) = value.try_string_view().unwrap();
+            assert_eq!(copy, first);
+            assert_ne!(
+                copy.as_ptr(),
+                first.as_ptr(),
+                "the old API still owns its copy"
+            );
+            copy[size - 1] = b'x';
+            assert_eq!(
+                first[size - 1],
+                0,
+                "mutating the copy leaves the borrow intact"
+            );
+
+            drop(alias);
+            assert_eq!(
+                &first[..size - 1],
+                text.as_bytes(),
+                "the owning handle retains the buffer"
+            );
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
 fn try_string_view_refuses_hostile_headers() {
     let _g = lock();
     let well = Obj::mk_string("hi");
@@ -631,21 +925,28 @@ fn try_string_view_refuses_hostile_headers() {
     assert_eq!((size, cap, len), (3, 3, 2));
     assert_eq!(&bytes[..size - 1], b"hi");
     assert_eq!(bytes[size - 1], 0);
+    assert_eq!(
+        well.try_borrow_string_view(),
+        Some((size, cap, len, bytes.as_slice()))
+    );
 
     assert!(
         Obj::mk_nat(3).try_string_view().is_none(),
         "a scalar is not a string"
     );
+    assert!(Obj::mk_nat(3).try_borrow_string_view().is_none());
     assert!(
         Obj::mk_mpz(&[7], false).try_string_view().is_none(),
         "an mpz is not a string"
     );
+    assert!(Obj::mk_mpz(&[7], false).try_borrow_string_view().is_none());
 
     well.plant_string_size(0);
     assert!(
         well.try_string_view().is_none(),
         "a zero m_size is not a view"
     );
+    assert!(well.try_borrow_string_view().is_none());
     well.restore_string_size(3);
 
     well.plant_string_size(4);
@@ -653,6 +954,7 @@ fn try_string_view_refuses_hostile_headers() {
         well.try_string_view().is_none(),
         "m_size past m_capacity is not a view"
     );
+    assert!(well.try_borrow_string_view().is_none());
     well.restore_string_size(3);
 
     well.plant_string_terminator(b'x');
@@ -660,7 +962,9 @@ fn try_string_view_refuses_hostile_headers() {
         well.try_string_view().is_none(),
         "a missing NUL terminator is not a view"
     );
+    assert!(well.try_borrow_string_view().is_none());
     well.plant_string_terminator(0);
+    assert_eq!(well.try_borrow_string_view(), Some((3, 3, 2, &b"hi\0"[..])));
 }
 
 #[test]
@@ -961,6 +1265,27 @@ fn st_refcount_overflow_faults_rather_than_wrapping_into_the_mt_encoding() {
         // leaving rc at 1 so the handle still drops cleanly.
         crate::rc::inc_ref_n(s.identity_token() as *mut LeanObject, i32::MAX as usize);
     }
+}
+
+#[test]
+#[should_panic(expected = "multi-threaded RC overflow")]
+fn mt_refcount_overflow_faults_rather_than_wrapping_into_the_st_encoding() {
+    let _g = lock();
+    let s = Obj::mk_string("mt-overflow");
+    s.make_mt();
+    let c = s.clone_ref();
+    assert_eq!(s.header().rc, -2);
+    // rc is -2, so subtracting i32::MAX crosses i32::MIN and would wrap to a
+    // positive ST refcount without checked arithmetic.
+    // UNSAFE-LEDGER: FLN-UL-0687
+    #[allow(unsafe_code)]
+    unsafe {
+        // SAFETY: `s` and `c` keep the MT object alive for the call. The guard
+        // panics before mutating `m_rc`, leaving rc at -2 so both handles drop
+        // cleanly during unwind.
+        crate::rc::inc_ref_n(s.identity_token() as *mut LeanObject, i32::MAX as usize);
+    }
+    drop(c);
 }
 
 #[test]
@@ -1391,6 +1716,41 @@ fn export_small_heap_prefix_roundtrip() {
         before + 2,
         "the small-allocator entry point owns exactly one bump"
     );
+    // v4.36.0 lean.h small-object core: heartbeat++ + small_alloc_raw + m_cs_sz init.
+    let core_obj = crate::export::export_lean_alloc_small_object_core(24);
+    assert!(!core_obj.is_null());
+    assert_eq!(core_obj.addr() % 8, 0, "objects are 8-aligned");
+    assert_eq!(export_lean_small_mem_size(core_obj.cast()), 24);
+    export_mi_free(core_obj.cast());
+    assert_eq!(
+        crate::membrane::get_num_heartbeats(),
+        before + 3,
+        "lean_alloc_small_object_core owns exactly one heartbeat bump"
+    );
+    // v4.36.0 lean.h >MI_SMALL_SIZE_MAX inline path calls mi_malloc directly.
+    let med = crate::export::export_mi_malloc(1032);
+    assert!(!med.is_null());
+    assert_eq!(med.addr() % 8, 0, "objects are 8-aligned");
+    assert_eq!(export_lean_small_mem_size(med), 1032);
+    export_mi_free(med);
+    assert_eq!(
+        crate::membrane::get_num_heartbeats(),
+        before + 3,
+        "mi_malloc is downstream of lean.h's explicit heartbeat bump"
+    );
+    // v4.36.0 lean_string_push_cold slow path delegates cleanly on shared strings.
+    // SAFETY: `base` and `pushed` are fresh live strings owned exclusively here
+    // and `pushed` is released below (`export_lean_string_push_cold` consumes `base`).
+    // UNSAFE-LEDGER: FLN-UL-0691
+    #[allow(unsafe_code)]
+    unsafe {
+        let base = crate::object::mk_string_unchecked(b"hi", 2);
+        let pushed = crate::export::export_lean_string_push_cold(base, u32::from(b'!'));
+        let (_, _, slen, sbytes) = crate::object::string_fields(pushed);
+        assert_eq!(slen, 3);
+        assert_eq!(&sbytes[..3], b"hi!");
+        crate::rc::dec_ref(pushed);
+    }
 }
 
 #[test]
@@ -1960,6 +2320,29 @@ fn small_heap_reentrant_tls_borrow_charges_one_semantic_tick() {
         "freeing the fallback does not perturb the allocation-linked tick"
     );
     crate::membrane::drain_small_bins_for_test();
+}
+
+#[test]
+fn native_scaleb_preserves_subnormal_rounding_and_canonicalizes_nan_payloads() {
+    use crate::export::{export_lean_float_scaleb, export_lean_float32_scaleb};
+
+    let exponent = |n: i32| tagged::boxi(n as u32 as usize);
+    assert_eq!(
+        export_lean_float_scaleb(f64::from_bits(1.0_f64.to_bits() + 1), exponent(-1075)).to_bits(),
+        1
+    );
+    assert_eq!(
+        export_lean_float32_scaleb(f32::from_bits(1.0_f32.to_bits() + 1), exponent(-150)).to_bits(),
+        1
+    );
+    assert_eq!(
+        export_lean_float_scaleb(f64::from_bits(0xfff8_0000_0000_1234), exponent(0)).to_bits(),
+        0x7ff8_0000_0000_0000
+    );
+    assert_eq!(
+        export_lean_float32_scaleb(f32::from_bits(0xffc0_1234), exponent(0)).to_bits(),
+        0x7fc0_0000
+    );
 }
 
 #[test]
@@ -2698,6 +3081,168 @@ fn export_array_list_roundtrip_and_push_laws() {
         export_lean_dec_ref_cold(pushed);
         export_lean_dec_ref_cold(arr);
     }
+}
+
+#[test]
+fn owned_array_push_reuses_capacity_and_preserves_aliases() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let mut array = Obj::mk_array(Vec::new());
+        for index in 0..2048 {
+            array = array
+                .try_array_push(Obj::mk_nat(index))
+                .unwrap_or_else(|_| panic!("a well-formed array must support push"));
+        }
+        assert_eq!(array.array_view().0, 2048);
+        for index in 0..2048 {
+            assert_eq!(array.array_child(index).unbox(), index);
+        }
+        let array = array
+            .try_array_push(Obj::mk_string("old element"))
+            .unwrap_or_else(|_| panic!("owned child must be transferred"));
+        let alias = array.clone_ref();
+        let pushed = array
+            .try_array_push(Obj::mk_string("new element"))
+            .unwrap_or_else(|_| panic!("a shared array must support push"));
+        assert_eq!(alias.array_view().0, 2049);
+        assert_eq!(alias.array_child(2047).unbox(), 2047);
+        assert_eq!(alias.array_child(2048).string_view().3, b"old element\0");
+        assert_eq!(pushed.array_view().0, 2050);
+        assert_eq!(pushed.array_child(2048).string_view().3, b"old element\0");
+        assert_eq!(pushed.array_child(2049).string_view().3, b"new element\0");
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    let allocations = events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::Alloc && event.category == Some(contract::TAG_ARRAY)
+        })
+        .count();
+    assert!(
+        allocations <= 16,
+        "push copied on every append: {allocations}"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn owned_array_push_returns_invalid_inputs_without_consuming_them() {
+    let _guard = lock();
+    for invalid in [Obj::mk_nat(3), Obj::mk_string("not an array")] {
+        let (original, element) = invalid
+            .try_array_push(Obj::mk_string("retained"))
+            .err()
+            .expect("the array category must be checked before transfer");
+        assert!(original.try_array_view().is_none());
+        assert_eq!(element.string_view().3, b"retained\0");
+    }
+    let array = Obj::mk_array(vec![Obj::mk_nat(9)]);
+    array.plant_array_size(2);
+    let (original, element) = array
+        .try_array_push(Obj::mk_nat(10))
+        .err()
+        .expect("an inconsistent header must retain both input handles");
+    original.restore_array_size(1);
+    assert_eq!(original.array_child(0).unbox(), 9);
+    assert_eq!(element.unbox(), 10);
+}
+
+#[test]
+fn owned_byte_array_push_reuses_capacity_and_preserves_aliases() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let array = Obj::mk_sarray(1, &[])
+            .try_byte_array_push(0)
+            .unwrap_or_else(|_| panic!("an empty byte array must support push"));
+        assert_eq!(
+            array.try_borrow_sarray_view().unwrap(),
+            (1, 1, 2, [0].as_slice())
+        );
+        let identity = array.identity_token();
+        let mut array = array
+            .try_byte_array_push(1)
+            .unwrap_or_else(|_| panic!("exclusive spare capacity must support push"));
+        assert_eq!(array.identity_token(), identity);
+        for index in 2..2048 {
+            array = array
+                .try_byte_array_push(u8::try_from(index % 256).unwrap())
+                .unwrap_or_else(|_| panic!("a well-formed byte array must support push"));
+        }
+        let (element_size, size, capacity, bytes) = array.try_borrow_sarray_view().unwrap();
+        assert_eq!((element_size, size, capacity), (1, 2048, 4094));
+        for (index, &byte) in bytes.iter().enumerate() {
+            assert_eq!(usize::from(byte), index % 256);
+        }
+        let alias = array.clone_ref();
+        let pushed = array
+            .try_byte_array_push(255)
+            .unwrap_or_else(|_| panic!("a shared byte array must support push"));
+        let (_, old_size, old_capacity, old) = alias.try_borrow_sarray_view().unwrap();
+        let (_, new_size, new_capacity, new) = pushed.try_borrow_sarray_view().unwrap();
+        assert_eq!((old_size, old_capacity), (2048, 4094));
+        assert_eq!((new_size, new_capacity), (2049, 4094));
+        assert_ne!(alias.identity_token(), pushed.identity_token());
+        assert_eq!(&new[..old_size], old);
+        assert_eq!(new[old_size], 255);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    let allocations = events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::Alloc && event.category == Some(contract::TAG_SCALAR_ARRAY)
+        })
+        .count();
+    assert!(
+        allocations <= 16,
+        "byte push copied on every append: {allocations}"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::DoubleRelease | EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn owned_byte_array_push_returns_invalid_inputs_without_consuming_them() {
+    let _guard = lock();
+    for invalid in [
+        Obj::mk_nat(3),
+        Obj::mk_string("not a byte array"),
+        Obj::mk_array(Vec::new()),
+        Obj::mk_sarray(2, &[1, 2]),
+        Obj::mk_sarray(8, &[0; 8]),
+    ] {
+        let identity = invalid.identity_token();
+        let original = invalid
+            .try_byte_array_push(7)
+            .err()
+            .expect("category and byte width must be checked before transfer");
+        assert_eq!(original.identity_token(), identity);
+    }
+    let array = Obj::mk_sarray(1, &[9]);
+    array.plant_sarray_size(2);
+    let original = array
+        .try_byte_array_push(10)
+        .err()
+        .expect("an inconsistent header must retain the input handle");
+    original.restore_sarray_size(1);
+    assert_eq!(original.try_borrow_sarray_view().unwrap().3, &[9]);
+
+    let array = Obj::mk_sarray(1, &[11]);
+    array.plant_sarray_elem(0);
+    let original = array
+        .try_byte_array_push(12)
+        .err()
+        .expect("zero element width must retain the input handle");
+    original.plant_sarray_elem(1);
+    assert_eq!(original.try_borrow_sarray_view().unwrap().3, &[11]);
 }
 
 #[test]
@@ -3557,14 +4102,45 @@ fn door_loads_a_reference_built_plugin_end_to_end() {
 
     // Env-gated on the pinned toolchain (the kernel_replay pattern): the
     // committed fixture is the SOURCE plus the build protocol; the .so is
-    // regenerable platform-bound output, never committed.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let bin =
-        std::path::PathBuf::from(&home).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin");
-    if !bin.join("lean").is_file() {
-        eprintln!("SKIP: pinned Reference toolchain not installed");
+    // regenerable platform-bound output, never committed. When
+    // `FLN_REQUIRE_REFERENCE` is set, a missing toolchain fails closed rather
+    // than returning a hollow green (bead `franken_lean-z8j.1.22`).
+    let tag = crate::contract::PIN_TAG;
+    let has_toolchain =
+        |dir: &std::path::Path| dir.join("lean").is_file() && dir.join("leanc").is_file();
+    let bin = std::env::var_os("FLN_REFERENCE_LEAN")
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .filter(|d| has_toolchain(d))
+        .or_else(|| {
+            std::env::var_os("FLN_REFERENCE_LIB")
+                .map(std::path::PathBuf::from)
+                .and_then(|lib| lib.parent()?.parent().map(|root| root.join("bin")))
+                .filter(|d| has_toolchain(d))
+        })
+        .or_else(|| {
+            std::env::var_os("ELAN_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".elan"))
+                })
+                .map(|root| {
+                    root.join("toolchains")
+                        .join(format!("leanprover--lean4---{tag}"))
+                        .join("bin")
+                })
+                .filter(|d| has_toolchain(d))
+        });
+    let Some(bin) = bin else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set but pinned Reference toolchain {tag} (lean + leanc) is absent"
+        );
+        eprintln!(
+            "SKIP: pinned Reference toolchain {tag} not installed (set FLN_REQUIRE_REFERENCE=1 to fail)"
+        );
         return;
-    }
+    };
     let plug_lean = g03_fixture("plug.lean");
     let work = std::env::temp_dir().join(format!("fln-g03-door-{}", std::process::id()));
     std::fs::create_dir_all(&work).expect("workdir");
@@ -3610,6 +4186,11 @@ fn door_loads_a_reference_built_plugin_end_to_end() {
         "shim.so",
     ]));
 
+    // Pre-seed the process-immortal stdio streams before enabling the allocation
+    // shadow: v4.36.0 generated `initialize_plug` calls `lean_initialize_runtime_module()`,
+    // which otherwise allocates those OnceLock-immortal streams inside the shadow window
+    // when this test runs first in isolation.
+    crate::stdio::initialize_streams();
     shadow::enable();
     {
         // RTLD_NOW on both loads: every undefined symbol — the census demand
@@ -5883,6 +6464,11 @@ fn export_error_decoders_and_user_error_serve_the_pins_names() {
         assert_eq!(
             take(export_lean_decode_uv_error(-2, f)),
             "no such file or directory (error code: 4294967294)\n  file: cfg.txt"
+        );
+        // i32::MIN must never panic/abort on `-neg` across the C ABI boundary.
+        assert_eq!(
+            take(export_lean_decode_uv_error(i32::MIN, core::ptr::null_mut())),
+            "unknown system error -2147483648 (error code: 2147483648)"
         );
         crate::rc::dec_ref(f);
 

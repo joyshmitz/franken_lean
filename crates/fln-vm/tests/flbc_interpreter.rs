@@ -67,16 +67,21 @@ const fn cache_context(
 
 const fn callable_result_ownership(ty: fir::ValueType) -> CallableResultOwnership {
     match ty {
-        fir::ValueType::Unit | fir::ValueType::Bool => CallableResultOwnership::Scalar,
+        fir::ValueType::Unit | fir::ValueType::Bool | fir::ValueType::UInt32 => {
+            CallableResultOwnership::Scalar
+        }
         fir::ValueType::Nat => CallableResultOwnership::OwnedOrScalar,
+        fir::ValueType::Abi => CallableResultOwnership::Erased,
         fir::ValueType::String
+        | fir::ValueType::Float
+        | fir::ValueType::Float32
+        | fir::ValueType::UInt64
         | fir::ValueType::Constructor
         | fir::ValueType::Array
         | fir::ValueType::Ref
         | fir::ValueType::Thunk
         | fir::ValueType::Task
-        | fir::ValueType::Closure(_)
-        | fir::ValueType::Abi => CallableResultOwnership::Owned,
+        | fir::ValueType::Closure(_) => CallableResultOwnership::Owned,
     }
 }
 
@@ -208,6 +213,9 @@ fn fixture_register_result(
             Instruction::CtorField { dst, .. } if *dst == register => {
                 return CallableResultOwnership::Owned;
             }
+            Instruction::CtorFieldDynamic { dst, .. } if *dst == register => {
+                return CallableResultOwnership::Erased;
+            }
             _ => {}
         }
     }
@@ -262,6 +270,62 @@ fn intrinsic(dst: Register, row: &str, args: Vec<Register>) -> Instruction {
         args,
         argument_ownership,
         result_ownership: contract_result_ownership(row),
+    }
+}
+
+fn boxed_scalar(dst: Register, bytes: Vec<u8>) -> Instruction {
+    Instruction::Ctor {
+        dst,
+        tag: 0,
+        fields: Vec::new(),
+        scalar_bytes: bytes,
+    }
+}
+
+fn float_operand(dst: Register, binary32: bool, value: f64) -> Instruction {
+    boxed_scalar(
+        dst,
+        if binary32 {
+            (value as f32).to_ne_bytes().to_vec()
+        } else {
+            value.to_ne_bytes().to_vec()
+        },
+    )
+}
+
+fn float_program(row: &str, mut inputs: Vec<Instruction>, boxed_result: bool) -> ValidatedProgram {
+    let count = u16::try_from(inputs.len()).unwrap();
+    inputs.push(intrinsic(r(count), row, (0..count).map(r).collect()));
+    inputs.push(Instruction::Return { src: r(count) });
+    validated(vec![function_with_callable_result(
+        0,
+        Vec::new(),
+        if boxed_result {
+            CallableResultOwnership::Owned
+        } else {
+            CallableResultOwnership::Scalar
+        },
+        count + 1,
+        inputs,
+    )])
+}
+
+fn run_float(row: &str, inputs: Vec<Instruction>, boxed_result: bool) -> Obj {
+    returned(execute(
+        &float_program(row, inputs, boxed_result),
+        ExecutionLimits::default(),
+        None,
+    ))
+    .value
+}
+
+fn float_contents(value: &Obj, binary32: bool) -> f64 {
+    assert_eq!(value.header().tag, 0);
+    assert_eq!(value.header().other, 0);
+    if binary32 {
+        f64::from(f32::from_bits(value.try_ctor_scalar_u32(0).unwrap()))
+    } else {
+        f64::from_bits(value.try_ctor_scalar_u64(0).unwrap())
     }
 }
 
@@ -922,6 +986,805 @@ fn callable_nat_result_accepts_scalar_or_mpz_but_scalar_contract_refuses_mpz() {
             ..
         }) if function == fid(0)
     ));
+}
+
+#[test]
+fn erased_callable_results_transfer_through_calls_and_terminal_replay() {
+    let _guard = lock();
+    for kind in ["scalar", "mpz", "negative-mpz", "string", "constructor"] {
+        for dynamic in [false, true] {
+            for terminal in [false, true] {
+                let mut code = vec![Instruction::String {
+                    dst: r(1),
+                    value: "owned-child".to_string(),
+                }];
+                match kind {
+                    "scalar" => code.push(Instruction::Nat {
+                        dst: r(0),
+                        value: 42,
+                    }),
+                    "mpz" | "negative-mpz" => {
+                        code.push(Instruction::NatBig {
+                            dst: r(0),
+                            limbs_le: vec![0, 1],
+                        });
+                        if kind == "negative-mpz" {
+                            code.push(intrinsic(r(0), "extern:Int.neg", vec![r(0)]));
+                        }
+                    }
+                    "string" => code.push(Instruction::String {
+                        dst: r(0),
+                        value: "erased-string".to_string(),
+                    }),
+                    "constructor" => code.push(Instruction::Ctor {
+                        dst: r(0),
+                        tag: 3,
+                        fields: vec![r(1)],
+                        scalar_bytes: Vec::new(),
+                    }),
+                    _ => unreachable!(),
+                }
+                if dynamic {
+                    code.push(Instruction::Closure {
+                        dst: r(2),
+                        function: fid(1),
+                        captures: Vec::new(),
+                        capture_ownership: Vec::new(),
+                    });
+                }
+                let args = vec![r(0)];
+                let argument_ownership = vec![ArgumentOwnership::Owned];
+                let result_ownership = CallableResultOwnership::Erased;
+                code.push(match (dynamic, terminal) {
+                    (false, false) => Instruction::Call {
+                        dst: r(3),
+                        function: fid(1),
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                    },
+                    (true, false) => Instruction::Apply {
+                        dst: r(3),
+                        closure: r(2),
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                    },
+                    (false, true) => Instruction::TailCall {
+                        function: fid(1),
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                    },
+                    (true, true) => Instruction::TailApply {
+                        closure: r(2),
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                    },
+                });
+                if !terminal {
+                    code.push(Instruction::Return { src: r(3) });
+                }
+                let source = validated(vec![
+                    function_with_callable_result(0, Vec::new(), result_ownership, 4, code),
+                    function_with_callable_result(
+                        1,
+                        vec![ArgumentOwnership::Owned],
+                        result_ownership,
+                        1,
+                        vec![Instruction::Return { src: r(0) }],
+                    ),
+                ]);
+                let owned = insert_ownership(&source, OwnershipLimits::default())
+                    .expect("erased values have a checked transfer graph");
+                assert!(owned.witness().canonical_text().contains("result=erased"));
+                let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+                let decoded = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+                assert!(decoded.functions().iter().all(|function| {
+                    function.result_ownership == CallableResultOwnership::Erased
+                }));
+                let replay = validate_ownership_candidate(
+                    &source,
+                    decoded,
+                    owned.witness().clone(),
+                    OwnershipLimits::default(),
+                )
+                .expect("canonical replay independently validates erased transfers");
+                shadow::enable();
+                for program in [&source, replay.program()] {
+                    let completed = returned(execute(
+                        program,
+                        ExecutionLimits {
+                            max_stack_depth: if terminal { 1 } else { 2 },
+                            ..ExecutionLimits::default()
+                        },
+                        None,
+                    ));
+                    assert_eq!(
+                        completed.usage.peak_stack_depth,
+                        if terminal { 1 } else { 2 }
+                    );
+                    match kind {
+                        "scalar" => assert_eq!(completed.value.unbox(), 42),
+                        "mpz" => assert_eq!(nat_limbs(&completed.value), vec![0, 1]),
+                        "negative-mpz" => {
+                            let (_, size, limbs) = completed.value.mpz_view();
+                            assert!(size < 0);
+                            assert_eq!(limbs, &[0, 1]);
+                        }
+                        "string" => assert_eq!(string_contents(&completed.value), "erased-string"),
+                        "constructor" => {
+                            assert_eq!(value_kind(&completed.value), ValueKind::Ctor(3));
+                            assert_eq!(
+                                string_contents(&completed.value.ctor_child(0)),
+                                "owned-child"
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let (events, live) = shadow::disable_and_drain();
+                assert_eq!(live, 0, "{kind}, dynamic={dynamic}, terminal={terminal}");
+                assert!(events.iter().all(|event| !matches!(
+                    event.kind,
+                    shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+                )));
+            }
+        }
+    }
+}
+
+fn erased_overapplication(
+    terminal: bool,
+    final_result: CallableResultOwnership,
+    final_argument: ArgumentOwnership,
+) -> ValidatedProgram {
+    let mut code = vec![
+        Instruction::String {
+            dst: r(0),
+            value: "erased-overapplication".to_string(),
+        },
+        Instruction::Nat {
+            dst: r(1),
+            value: 20,
+        },
+        Instruction::Nat {
+            dst: r(2),
+            value: 22,
+        },
+        Instruction::Closure {
+            dst: r(3),
+            function: fid(1),
+            captures: Vec::new(),
+            capture_ownership: Vec::new(),
+        },
+    ];
+    let args = vec![r(0), r(1), r(2)];
+    let argument_ownership = vec![
+        ArgumentOwnership::Owned,
+        ArgumentOwnership::Borrowed,
+        ArgumentOwnership::Borrowed,
+    ];
+    code.push(if terminal {
+        Instruction::TailApply {
+            closure: r(3),
+            args,
+            argument_ownership,
+            result_ownership: CallableResultOwnership::Erased,
+        }
+    } else {
+        Instruction::Apply {
+            dst: r(4),
+            closure: r(3),
+            args,
+            argument_ownership,
+            result_ownership: CallableResultOwnership::Erased,
+        }
+    });
+    if !terminal {
+        code.push(Instruction::Return { src: r(4) });
+    }
+    validated(vec![
+        function_with_callable_result(0, Vec::new(), CallableResultOwnership::Erased, 5, code),
+        function_with_callable_result(
+            1,
+            vec![ArgumentOwnership::Owned],
+            CallableResultOwnership::Erased,
+            2,
+            vec![
+                Instruction::Closure {
+                    dst: r(1),
+                    function: fid(2),
+                    captures: vec![r(0)],
+                    capture_ownership: vec![ArgumentOwnership::Owned],
+                },
+                Instruction::Return { src: r(1) },
+            ],
+        ),
+        function_with_callable_result(
+            2,
+            vec![ArgumentOwnership::Owned, ArgumentOwnership::Borrowed],
+            CallableResultOwnership::Erased,
+            3,
+            vec![
+                Instruction::Closure {
+                    dst: r(2),
+                    function: fid(3),
+                    captures: vec![r(0), r(1)],
+                    capture_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Borrowed],
+                },
+                Instruction::Return { src: r(2) },
+            ],
+        ),
+        function_with_callable_result(
+            3,
+            vec![
+                ArgumentOwnership::Owned,
+                ArgumentOwnership::Borrowed,
+                final_argument,
+            ],
+            final_result,
+            5,
+            vec![
+                intrinsic(r(3), "extern:Nat.add", vec![r(1), r(2)]),
+                Instruction::Ctor {
+                    dst: r(4),
+                    tag: 3,
+                    fields: vec![r(0), r(3)],
+                    scalar_bytes: Vec::new(),
+                },
+                Instruction::Return { src: r(4) },
+            ],
+        ),
+    ])
+}
+
+#[test]
+fn erased_overapplication_transfers_captures_and_checks_every_returned_closure() {
+    let _guard = lock();
+    for terminal in [false, true] {
+        let source = erased_overapplication(
+            terminal,
+            CallableResultOwnership::Erased,
+            ArgumentOwnership::Borrowed,
+        );
+        let owned = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+        let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+        let decoded = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        let replay = validate_ownership_candidate(
+            &source,
+            decoded,
+            owned.witness().clone(),
+            OwnershipLimits::default(),
+        )
+        .unwrap();
+        for program in [&source, replay.program()] {
+            shadow::enable();
+            let completed = returned(execute(program, ExecutionLimits::default(), None));
+            assert_eq!(value_kind(&completed.value), ValueKind::Ctor(3));
+            assert_eq!(
+                string_contents(&completed.value.ctor_child(0)),
+                "erased-overapplication"
+            );
+            assert_eq!(completed.value.ctor_child(1).unbox(), 42);
+            assert_eq!(completed.usage.peak_stack_depth, 2);
+            let expected_usage = completed.usage;
+            drop(completed);
+
+            let mut caches = InlineCaches::try_new(8).unwrap();
+            for _ in 0..2 {
+                let cached = returned(execute_cached(
+                    program,
+                    ExecutionLimits::default(),
+                    None,
+                    cache_context(1, 11, Mode::Sound),
+                    &mut caches,
+                ));
+                assert_eq!(cached.usage, expected_usage);
+                assert_eq!(value_kind(&cached.value), ValueKind::Ctor(3));
+                assert_eq!(
+                    string_contents(&cached.value.ctor_child(0)),
+                    "erased-overapplication"
+                );
+                assert_eq!(cached.value.ctor_child(1).unbox(), 42);
+            }
+            assert!(caches.stats().hits > 0);
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(live, 0, "erased overapplication releases captures");
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+            )));
+
+            for max_steps in 0..expected_usage.steps {
+                shadow::enable();
+                assert!(matches!(
+                    execute(
+                        program,
+                        ExecutionLimits {
+                            max_steps,
+                            ..ExecutionLimits::default()
+                        },
+                        None,
+                    ),
+                    Outcome::Inconclusive(_)
+                ));
+                let (events, live) = shadow::disable_and_drain();
+                assert_eq!(live, 0, "terminal={terminal}, max_steps={max_steps}");
+                assert!(events.iter().all(|event| !matches!(
+                    event.kind,
+                    shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+                )));
+            }
+            shadow::enable();
+            assert!(matches!(
+                execute(
+                    program,
+                    ExecutionLimits {
+                        max_stack_depth: 1,
+                        ..ExecutionLimits::default()
+                    },
+                    None,
+                ),
+                Outcome::Inconclusive(_)
+            ));
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(live, 0, "stack exhaustion releases pending arguments");
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+            )));
+        }
+    }
+}
+
+#[test]
+fn erased_overapplication_preserves_the_final_argument_and_result_contracts() {
+    let _guard = lock();
+    for terminal in [false, true] {
+        for (final_result, final_argument) in [
+            (CallableResultOwnership::Owned, ArgumentOwnership::Borrowed),
+            (CallableResultOwnership::Erased, ArgumentOwnership::Owned),
+        ] {
+            let source = erased_overapplication(terminal, final_result, final_argument);
+            let owned = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+            let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+            let replay = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+            shadow::enable();
+            for program in [&source, &replay] {
+                let outcome = execute(program, ExecutionLimits::default(), None);
+                if final_result == CallableResultOwnership::Owned {
+                    assert!(matches!(outcome, Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::ApplyResultOwnershipMismatch {
+                            function,
+                            expected: CallableResultOwnership::Owned,
+                            actual: CallableResultOwnership::Erased,
+                        }, ..
+                    }) if function == fid(3)));
+                } else {
+                    assert!(matches!(outcome, Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::ApplyOwnershipMismatch {
+                            function,
+                            argument: 0,
+                            expected: ArgumentOwnership::Owned,
+                            actual: ArgumentOwnership::Borrowed,
+                        }, ..
+                    }) if function == fid(3)));
+                }
+            }
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(
+                live, 0,
+                "later contract refusal releases captures and arguments"
+            );
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+            )));
+        }
+    }
+}
+
+#[test]
+fn erased_dynamic_contracts_refuse_mismatches_and_noncallable_overapplication() {
+    let _guard = lock();
+    for terminal in [false, true] {
+        for (callee_result, call_result, extra_argument, expected, actual) in [
+            (
+                CallableResultOwnership::Erased,
+                CallableResultOwnership::Owned,
+                false,
+                CallableResultOwnership::Erased,
+                CallableResultOwnership::Owned,
+            ),
+            (
+                CallableResultOwnership::Owned,
+                CallableResultOwnership::Erased,
+                false,
+                CallableResultOwnership::Owned,
+                CallableResultOwnership::Erased,
+            ),
+            (
+                CallableResultOwnership::OwnedOrScalar,
+                CallableResultOwnership::Erased,
+                false,
+                CallableResultOwnership::OwnedOrScalar,
+                CallableResultOwnership::Erased,
+            ),
+            (
+                CallableResultOwnership::Erased,
+                CallableResultOwnership::Erased,
+                true,
+                CallableResultOwnership::Owned,
+                CallableResultOwnership::Erased,
+            ),
+        ] {
+            let mut code = vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "retained-on-refusal".to_string(),
+                },
+                Instruction::Closure {
+                    dst: r(1),
+                    function: fid(1),
+                    captures: Vec::new(),
+                    capture_ownership: Vec::new(),
+                },
+            ];
+            let mut args = vec![r(0)];
+            let mut argument_ownership = vec![ArgumentOwnership::Owned];
+            if extra_argument {
+                code.push(Instruction::String {
+                    dst: r(2),
+                    value: "extra-owned-argument".to_string(),
+                });
+                args.push(r(2));
+                argument_ownership.push(ArgumentOwnership::Owned);
+            }
+            code.push(if terminal {
+                Instruction::TailApply {
+                    closure: r(1),
+                    args,
+                    argument_ownership,
+                    result_ownership: call_result,
+                }
+            } else {
+                Instruction::Apply {
+                    dst: r(3),
+                    closure: r(1),
+                    args,
+                    argument_ownership,
+                    result_ownership: call_result,
+                }
+            });
+            if !terminal {
+                code.push(Instruction::Return { src: r(3) });
+            }
+            let source = validated(vec![
+                function_with_callable_result(0, Vec::new(), call_result, 4, code),
+                function_with_callable_result(
+                    1,
+                    vec![ArgumentOwnership::Owned],
+                    callee_result,
+                    1,
+                    vec![Instruction::Return { src: r(0) }],
+                ),
+            ]);
+            let owned = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+            let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+            let replay = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+            shadow::enable();
+            for program in [&source, &replay] {
+                let outcome = execute(program, ExecutionLimits::default(), None);
+                if extra_argument {
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Complete(VmExit::Refused {
+                            refusal: VmRefusal::TypeMismatch {
+                                operation: "apply",
+                                argument: 0,
+                                expected: "Golem closure",
+                                actual: ValueKind::String,
+                            },
+                            ..
+                        })
+                    ));
+                } else {
+                    assert!(matches!(outcome,
+                        Outcome::Complete(VmExit::Refused {
+                            refusal: VmRefusal::ApplyResultOwnershipMismatch {
+                                function, expected: got_expected, actual: got_actual,
+                            }, ..
+                        }) if function == fid(1)
+                            && got_expected == expected && got_actual == actual
+                    ));
+                }
+            }
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(
+                live, 0,
+                "dynamic result refusal releases untransferred operands"
+            );
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+            )));
+        }
+    }
+}
+
+#[test]
+fn erased_partial_applications_transfer_owned_captures_through_stages_and_replay() {
+    let _guard = lock();
+    for mode in ["full", "partial", "staged"] {
+        for terminal in [false, true] {
+            let mut code = vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "erased-capture".to_string(),
+                },
+                Instruction::Nat {
+                    dst: r(1),
+                    value: 20,
+                },
+                Instruction::Nat {
+                    dst: r(2),
+                    value: 22,
+                },
+                Instruction::Closure {
+                    dst: r(3),
+                    function: fid(1),
+                    captures: Vec::new(),
+                    capture_ownership: Vec::new(),
+                },
+            ];
+            let (closure, args, argument_ownership) = if mode == "staged" {
+                code.extend([
+                    Instruction::Apply {
+                        dst: r(4),
+                        closure: r(3),
+                        args: vec![r(0)],
+                        argument_ownership: vec![ArgumentOwnership::Owned],
+                        result_ownership: CallableResultOwnership::Erased,
+                    },
+                    Instruction::Apply {
+                        dst: r(5),
+                        closure: r(4),
+                        args: vec![r(1)],
+                        argument_ownership: vec![ArgumentOwnership::Borrowed],
+                        result_ownership: CallableResultOwnership::Erased,
+                    },
+                    Instruction::Apply {
+                        dst: r(6),
+                        closure: r(5),
+                        args: vec![r(2)],
+                        argument_ownership: vec![ArgumentOwnership::Borrowed],
+                        result_ownership: CallableResultOwnership::Erased,
+                    },
+                ]);
+                // Reusing the partial closure transfers another owned handle
+                // to the same captured value; the first result stays alive.
+                (r(5), vec![r(2)], vec![ArgumentOwnership::Borrowed])
+            } else if mode == "partial" {
+                (r(3), vec![r(0)], vec![ArgumentOwnership::Owned])
+            } else {
+                (
+                    r(3),
+                    vec![r(0), r(1), r(2)],
+                    vec![
+                        ArgumentOwnership::Owned,
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                )
+            };
+            code.push(if terminal {
+                Instruction::TailApply {
+                    closure,
+                    args,
+                    argument_ownership,
+                    result_ownership: CallableResultOwnership::Erased,
+                }
+            } else {
+                Instruction::Apply {
+                    dst: r(7),
+                    closure,
+                    args,
+                    argument_ownership,
+                    result_ownership: CallableResultOwnership::Erased,
+                }
+            });
+            if !terminal {
+                code.push(Instruction::Return { src: r(7) });
+            }
+            let source = validated(vec![
+                function_with_callable_result(
+                    0,
+                    Vec::new(),
+                    CallableResultOwnership::Erased,
+                    8,
+                    code,
+                ),
+                function_with_callable_result(
+                    1,
+                    vec![
+                        ArgumentOwnership::Owned,
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                    CallableResultOwnership::Erased,
+                    3,
+                    vec![Instruction::Return { src: r(0) }],
+                ),
+            ]);
+            let owned = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+            let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+            let decoded = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+            let replay = validate_ownership_candidate(
+                &source,
+                decoded,
+                owned.witness().clone(),
+                OwnershipLimits::default(),
+            )
+            .unwrap();
+            shadow::enable();
+            for program in [&source, replay.program()] {
+                let completed = returned(execute(program, ExecutionLimits::default(), None));
+                if mode == "partial" {
+                    let (arity, captures) = completed.value.closure_shell_parts().unwrap();
+                    assert_eq!(arity, 4);
+                    assert_eq!(captures.len(), 2);
+                    assert_eq!(captures[0].unbox(), 1);
+                    assert_eq!(string_contents(&captures[1]), "erased-capture");
+                    assert_eq!(completed.usage.peak_stack_depth, 1);
+                } else {
+                    assert_eq!(string_contents(&completed.value), "erased-capture");
+                }
+            }
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(live, 0, "{mode}, terminal={terminal}");
+            assert!(events.iter().all(|event| !matches!(
+                event.kind,
+                shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+            )));
+        }
+    }
+}
+
+#[test]
+fn erased_partial_applications_preserve_typed_contracts_and_unique_capture_refusal() {
+    let _guard = lock();
+    for (callee_result, call_result, argument) in [
+        (
+            CallableResultOwnership::Owned,
+            CallableResultOwnership::Erased,
+            ArgumentOwnership::Owned,
+        ),
+        (
+            CallableResultOwnership::Erased,
+            CallableResultOwnership::Scalar,
+            ArgumentOwnership::Owned,
+        ),
+        (
+            CallableResultOwnership::Erased,
+            CallableResultOwnership::OwnedOrScalar,
+            ArgumentOwnership::Owned,
+        ),
+        (
+            CallableResultOwnership::Erased,
+            CallableResultOwnership::Erased,
+            ArgumentOwnership::Unique,
+        ),
+    ] {
+        let source = validated(vec![
+            function_with_callable_result(
+                0,
+                Vec::new(),
+                call_result,
+                3,
+                vec![
+                    Instruction::String {
+                        dst: r(0),
+                        value: "refused-erased-capture".to_string(),
+                    },
+                    Instruction::Closure {
+                        dst: r(1),
+                        function: fid(1),
+                        captures: Vec::new(),
+                        capture_ownership: Vec::new(),
+                    },
+                    Instruction::Apply {
+                        dst: r(2),
+                        closure: r(1),
+                        args: vec![r(0)],
+                        argument_ownership: vec![argument],
+                        result_ownership: call_result,
+                    },
+                    Instruction::Return { src: r(2) },
+                ],
+            ),
+            function_with_callable_result(
+                1,
+                vec![argument, ArgumentOwnership::Borrowed],
+                callee_result,
+                2,
+                vec![Instruction::Return { src: r(0) }],
+            ),
+        ]);
+        let owned = insert_ownership(&source, OwnershipLimits::default()).unwrap();
+        let bytes = encode_canonical(owned.program(), CodecLimits::default()).unwrap();
+        let replay = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        shadow::enable();
+        for program in [&source, &replay] {
+            let outcome = execute(program, ExecutionLimits::default(), None);
+            if argument == ArgumentOwnership::Unique {
+                assert!(matches!(outcome, Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::ApplyUniquePartial { function, argument: 0 }, ..
+                }) if function == fid(1)));
+            } else {
+                assert!(matches!(outcome, Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::ApplyResultOwnershipMismatch {
+                        function, expected: CallableResultOwnership::Owned, actual,
+                    }, ..
+                }) if function == fid(1) && actual == call_result));
+            }
+        }
+        let (events, live) = shadow::disable_and_drain();
+        assert_eq!(live, 0, "refused partial application retains no captures");
+        assert!(events.iter().all(|event| !matches!(
+            event.kind,
+            shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+        )));
+    }
+}
+
+#[test]
+fn nat_callable_union_still_refuses_strings_and_negative_mpz() {
+    let _guard = lock();
+    for negative_mpz in [false, true] {
+        let mut code = if negative_mpz {
+            vec![
+                Instruction::NatBig {
+                    dst: r(0),
+                    limbs_le: vec![0, 1],
+                },
+                intrinsic(r(1), "extern:Int.neg", vec![r(0)]),
+            ]
+        } else {
+            vec![Instruction::String {
+                dst: r(1),
+                value: "not-a-nat".to_string(),
+            }]
+        };
+        code.push(Instruction::Return { src: r(1) });
+        let source = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::OwnedOrScalar,
+            2,
+            code,
+        )]);
+        let expected_kind = if negative_mpz {
+            ValueKind::Mpz
+        } else {
+            ValueKind::String
+        };
+        shadow::enable();
+        assert!(matches!(execute(&source, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::CallableResultKind {
+                    function, expected: CallableResultOwnership::OwnedOrScalar, actual,
+                }, ..
+            }) if function == fid(0) && actual == expected_kind
+        ));
+        let (events, live) = shadow::disable_and_drain();
+        assert_eq!(live, 0, "Nat result refusal releases non-Nat objects");
+        assert!(events.iter().all(|event| !matches!(
+            event.kind,
+            shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+        )));
+    }
 }
 
 #[test]
@@ -2159,6 +3022,89 @@ fn core_expr_ingress_reaches_canonical_flbc_and_golem_without_host_evaluation() 
 }
 
 #[test]
+fn core_expr_shared_owned_string_operands_survive_canonical_vm_replay() {
+    let _guard = lock();
+    let append_name = Name::from_components(["String", "append"]);
+    let append = |left: Expr, right: Expr| {
+        Expr::app(
+            Expr::app(Expr::const_(append_name.clone(), Vec::new()), left),
+            right,
+        )
+    };
+    let string_type = || Expr::const_(Name::from_components(["String"]), Vec::new());
+    let bound = |index| Expr::bvar(index).expect("small de Bruijn index");
+    let source_shared = Expr::let_e(
+        Name::from_components(["s"]),
+        string_type(),
+        Expr::lit(Literal::Str("abc".to_string())),
+        append(append(bound(0), bound(0)), append(bound(0), bound(0))),
+        false,
+    );
+    let source_cow = Expr::let_e(
+        Name::from_components(["s"]),
+        string_type(),
+        Expr::lit(Literal::Str("abc".to_string())),
+        Expr::let_e(
+            Name::from_components(["extended"]),
+            string_type(),
+            append(bound(0), Expr::lit(Literal::Str("!".to_string()))),
+            // The original s is still "abc" after extending its owned alias.
+            append(bound(1), bound(0)),
+            false,
+        ),
+        false,
+    );
+    let binding = ingress::IntrinsicBinding {
+        name: append_name,
+        universe_arity: 0,
+        row: "extern:String.append".to_string(),
+        argument_ownership: contract_argument_ownership("extern:String.append", 2),
+        result_ownership: contract_result_ownership("extern:String.append"),
+        arguments: vec![fir::ValueType::String, fir::ValueType::String],
+        result: fir::ValueType::String,
+        effect: fir::EffectClass::Pure,
+    };
+
+    shadow::enable();
+    for (source, expected) in [(source_shared, "abcabcabcabc"), (source_cow, "abcabc!")] {
+        let ingress = ingress::lower_closed_expr_with_intrinsics(
+            &source,
+            std::slice::from_ref(&binding),
+            ingress::IngressLimits::default(),
+        )
+        .expect("source aliases across owned String.append operands enter valid FIR");
+        let lowered = fir::lower_to_flbc(ingress.fir())
+            .expect("shared source values lower through ordinary FIR");
+        let owned = fir::lower_to_flbc_with_ownership(ingress.fir(), OwnershipLimits::default())
+            .expect("ownership insertion retains live aliases before consuming operands");
+        for program in [&lowered, owned.program()] {
+            let bytes = encode_canonical(program, CodecLimits::default())
+                .expect("shared string operands serialize to canonical FLBC");
+            let decoded = decode_canonical(&bytes, CodecLimits::default())
+                .expect("replayed ownership graph passes independent FLBC validation");
+            assert_eq!(
+                encode_canonical(&decoded, CodecLimits::default()).unwrap(),
+                bytes
+            );
+            let completed = returned(execute(program, ExecutionLimits::default(), None));
+            let replayed = returned(execute(&decoded, ExecutionLimits::default(), None));
+            assert_eq!(string_contents(&completed.value), expected);
+            assert_eq!(string_contents(&replayed.value), expected);
+            assert_eq!(replayed.usage, completed.usage);
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "shared owned string operands and canonical replays retain no ABI object"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
 fn core_check_system_expr_reaches_static_and_computed_golem_checkpoints() {
     let _guard = lock();
     let source = Expr::app(
@@ -2402,7 +3348,7 @@ fn core_linear_ownership_drops_dead_heap_values_at_their_final_use() {
     assert_eq!(
         owned.witness().canonical_text(),
         concat!(
-            "flbc-ownership/14\n",
+            "flbc-ownership/18\n",
             "function f0 mode=inserted-linear result=owned source=3 emitted=4 drops=1 moves=0 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
         )
     );
@@ -2518,7 +3464,7 @@ fn straight_line_register_reuse_releases_each_value_epoch_without_leaking() {
     assert_eq!(
         owned.witness().canonical_text(),
         concat!(
-            "flbc-ownership/14\n",
+            "flbc-ownership/18\n",
             "function f0 mode=inserted-linear-reuse result=owned source=7 emitted=9 drops=2 moves=3 redefs=3 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
         )
     );
@@ -2651,7 +3597,7 @@ fn acyclic_cfg_register_reuse_executes_both_value_epochs_without_leaking() {
         assert_eq!(
             owned.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg-reuse result=owned source=8 emitted=14 drops=3 moves=1 redefs=2 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -2749,7 +3695,7 @@ fn cyclic_cfg_register_reuse_executes_zero_one_and_bounded_many_iterations() {
         assert_eq!(
             owned.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg-reuse result=owned source=7 emitted=13 drops=3 moves=0 redefs=2 edges=3 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -2915,7 +3861,7 @@ fn preowned_flbc_is_checked_before_golem_and_preserves_transfer_events() {
     assert_eq!(
         owned.witness().canonical_text(),
         concat!(
-            "flbc-ownership/14\n",
+            "flbc-ownership/18\n",
             "function f0 mode=validated-existing-ownership result=owned source=7 emitted=7 drops=0 moves=0 existing_drops=2 existing_moves=1 redefs=0 edges=0 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
         )
     );
@@ -3112,7 +4058,7 @@ fn fir_acyclic_cfg_ownership_executes_both_edges_with_balanced_marrow() {
         assert_eq!(
             owned.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-acyclic-cfg result=owned source=9 emitted=18 drops=5 moves=1 redefs=0 edges=4 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -3253,7 +4199,7 @@ fn fir_cyclic_cfg_ownership_returns_or_stops_bounded_without_leaking() {
         assert_eq!(
             owned.witness().canonical_text(),
             concat!(
-                "flbc-ownership/14\n",
+                "flbc-ownership/18\n",
                 "function f0 mode=inserted-cyclic-cfg result=owned source=8 emitted=15 drops=3 moves=0 redefs=0 edges=4 extern_consumes=0 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=0 owned_callable_results=0 scalar_callable_results=0\n",
             )
         );
@@ -3819,11 +4765,11 @@ fn typed_local_core_closures_execute_nat_and_string_captures_with_balanced_owner
     shadow::enable();
     let nat = returned(execute(&nat_program, ExecutionLimits::default(), None));
     assert_eq!(nat.value.unbox(), 42);
-    assert_eq!(nat.usage.peak_stack_depth, 2);
+    assert_eq!(nat.usage.peak_stack_depth, 1);
     drop(nat);
     let string = returned(execute(&string_program, ExecutionLimits::default(), None));
     assert_eq!(string_contents(&string.value), "core-golem");
-    assert_eq!(string.usage.peak_stack_depth, 2);
+    assert_eq!(string.usage.peak_stack_depth, 1);
     drop(string);
     let (events, live) = shadow::disable_and_drain();
     assert_eq!(live, 0, "local closure execution releases every ABI object");
@@ -4308,7 +5254,9 @@ fn typed_core_partial_and_overapplication_execute_on_golem_and_marrow() {
             .iter()
             .flat_map(|function| &function.code)
             .filter_map(|instruction| match instruction {
-                Instruction::Apply { args, .. } => Some(args.len()),
+                Instruction::Apply { args, .. } | Instruction::TailApply { args, .. } => {
+                    Some(args.len())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -4592,11 +5540,11 @@ fn self_recursive_core_closures_return_acyclic_environments_and_stop_typed() {
         Outcome::Inconclusive(inconclusive) => match inconclusive.cause {
             InconclusiveCause::ResourceExhausted { usage } => {
                 assert!(usage.is_genuine_exhaustion());
-                assert_eq!(usage.allowed, 3);
-                assert_eq!(usage.observed, 4);
-                assert_eq!(usage.reason, ResourceReason::RecursionDepth { limit: 3 });
+                assert_eq!(usage.allowed, 100);
+                assert_eq!(usage.observed, 101);
+                assert_eq!(usage.reason, ResourceReason::ExecutionSteps);
             }
-            other => panic!("expected recursive depth exhaustion, got {other:?}"),
+            other => panic!("expected recursive execution-step exhaustion, got {other:?}"),
         },
         other => panic!("expected recursive Inconclusive, got {other:?}"),
     }
@@ -4817,11 +5765,11 @@ fn mutual_recursive_core_closures_return_peers_and_stop_typed_without_cycles() {
         Outcome::Inconclusive(inconclusive) => match inconclusive.cause {
             InconclusiveCause::ResourceExhausted { usage } => {
                 assert!(usage.is_genuine_exhaustion());
-                assert_eq!(usage.allowed, 3);
-                assert_eq!(usage.observed, 4);
-                assert_eq!(usage.reason, ResourceReason::RecursionDepth { limit: 3 });
+                assert_eq!(usage.allowed, 100);
+                assert_eq!(usage.observed, 101);
+                assert_eq!(usage.reason, ResourceReason::ExecutionSteps);
             }
-            other => panic!("expected mutual recursion depth exhaustion, got {other:?}"),
+            other => panic!("expected mutual recursion execution-step exhaustion, got {other:?}"),
         },
         other => panic!("expected mutual recursion Inconclusive, got {other:?}"),
     }
@@ -6435,141 +7383,201 @@ fn managerless_io_wait_any_selects_the_first_finished_task_in_list_order() {
 #[test]
 fn delayed_thunk_forces_once_and_caches_the_same_abi_value() {
     let _guard = lock();
-    let program = validated(vec![
-        function(
-            0,
-            0,
-            8,
-            vec![
-                Instruction::Nat {
-                    dst: r(0),
-                    value: 0,
-                },
-                intrinsic(r(1), "extern:ST.Prim.mkRef", vec![r(0)]),
-                Instruction::Closure {
-                    dst: r(2),
-                    function: fid(1),
-                    captures: vec![r(1)],
-                    capture_ownership: vec![ArgumentOwnership::Borrowed],
-                },
-                intrinsic(r(3), "extern:Thunk.mk", vec![r(2)]),
-                intrinsic(r(4), "extern:Thunk.get", vec![r(3)]),
-                intrinsic(r(5), "extern:Thunk.get", vec![r(3)]),
-                intrinsic(r(6), "extern:ST.Prim.Ref.get", vec![r(1)]),
-                Instruction::Array {
-                    dst: r(7),
-                    items: vec![r(3), r(4), r(5), r(6)],
-                },
-                Instruction::Return { src: r(7) },
-            ],
-        ),
-        function_with_ownership(
-            1,
-            vec![ArgumentOwnership::Borrowed, ArgumentOwnership::Scalar],
-            7,
-            vec![
-                intrinsic(r(2), "extern:ST.Prim.Ref.get", vec![r(0)]),
-                Instruction::Nat {
-                    dst: r(3),
-                    value: 1,
-                },
-                intrinsic(r(4), "extern:Nat.add", vec![r(2), r(3)]),
-                intrinsic(r(5), "extern:ST.Prim.Ref.set", vec![r(0), r(4)]),
-                Instruction::String {
-                    dst: r(6),
-                    value: "forced".to_string(),
-                },
-                Instruction::Return { src: r(6) },
-            ],
-        ),
-    ]);
+    for unit_ownership in [
+        ArgumentOwnership::Scalar,
+        ArgumentOwnership::Borrowed,
+        ArgumentOwnership::Owned,
+    ] {
+        let program = validated(vec![
+            function(
+                0,
+                0,
+                8,
+                vec![
+                    Instruction::Nat {
+                        dst: r(0),
+                        value: 0,
+                    },
+                    intrinsic(r(1), "extern:ST.Prim.mkRef", vec![r(0)]),
+                    Instruction::Closure {
+                        dst: r(2),
+                        function: fid(1),
+                        captures: vec![r(1)],
+                        capture_ownership: vec![ArgumentOwnership::Borrowed],
+                    },
+                    intrinsic(r(3), "extern:Thunk.mk", vec![r(2)]),
+                    intrinsic(r(4), "extern:Thunk.get", vec![r(3)]),
+                    intrinsic(r(5), "extern:Thunk.get", vec![r(3)]),
+                    intrinsic(r(6), "extern:ST.Prim.Ref.get", vec![r(1)]),
+                    Instruction::Array {
+                        dst: r(7),
+                        items: vec![r(3), r(4), r(5), r(6)],
+                    },
+                    Instruction::Return { src: r(7) },
+                ],
+            ),
+            function_with_ownership(
+                1,
+                vec![ArgumentOwnership::Borrowed, unit_ownership],
+                7,
+                vec![
+                    intrinsic(r(2), "extern:ST.Prim.Ref.get", vec![r(0)]),
+                    Instruction::Nat {
+                        dst: r(3),
+                        value: 1,
+                    },
+                    intrinsic(r(4), "extern:Nat.add", vec![r(2), r(3)]),
+                    intrinsic(r(5), "extern:ST.Prim.Ref.set", vec![r(0), r(4)]),
+                    Instruction::String {
+                        dst: r(6),
+                        value: "forced".to_string(),
+                    },
+                    Instruction::Return { src: r(6) },
+                ],
+            ),
+        ]);
 
-    shadow::enable();
-    let completed = returned(execute(&program, ExecutionLimits::default(), None));
-    assert_eq!(completed.value.array_view(), (4, 4));
-    assert_eq!(completed.usage.peak_stack_depth, 2);
-    {
-        let thunk = completed.value.array_child(0);
-        let first = completed.value.array_child(1);
-        let cached = completed.value.array_child(2);
-        assert_eq!(value_kind(&thunk), ValueKind::Thunk);
-        assert_eq!(string_contents(&first), "forced");
-        assert_eq!(string_contents(&cached), "forced");
-        assert_eq!(
-            first.identity_token(),
-            cached.identity_token(),
-            "the second force retains the cached object instead of re-running"
-        );
-        let stored = thunk
-            .evaluated_thunk_value()
-            .expect("successful force completes the ABI thunk");
-        assert_eq!(stored.identity_token(), first.identity_token());
-        assert_eq!(
-            completed.value.array_child(3).unbox(),
-            1,
-            "the captured cell proves the delayed closure ran exactly once"
+        shadow::enable();
+        let completed = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(completed.value.array_view(), (4, 4));
+        assert_eq!(completed.usage.peak_stack_depth, 2);
+        {
+            let thunk = completed.value.array_child(0);
+            let first = completed.value.array_child(1);
+            let cached = completed.value.array_child(2);
+            assert_eq!(value_kind(&thunk), ValueKind::Thunk);
+            assert_eq!(string_contents(&first), "forced");
+            assert_eq!(string_contents(&cached), "forced");
+            assert_eq!(
+                first.identity_token(),
+                cached.identity_token(),
+                "the second force retains the cached object instead of re-running"
+            );
+            let stored = thunk
+                .evaluated_thunk_value()
+                .expect("successful force completes the ABI thunk");
+            assert_eq!(stored.identity_token(), first.identity_token());
+            assert_eq!(
+                completed.value.array_child(3).unbox(),
+                1,
+                "the captured cell proves the delayed closure ran exactly once"
+            );
+        }
+        drop(completed);
+        let (events, live) = shadow::disable_and_drain();
+        assert_eq!(live, 0, "forced thunk execution leaves no live ABI object");
+        assert!(
+            events.iter().all(|event| {
+                event.kind != shadow::EventKind::DoubleRelease
+                    && event.kind != shadow::EventKind::ForeignPointer
+            }),
+            "forcing and cached reads preserve exact ownership"
         );
     }
-    drop(completed);
-    let (events, live) = shadow::disable_and_drain();
-    assert_eq!(live, 0, "forced thunk execution leaves no live ABI object");
-    assert!(
-        events.iter().all(|event| {
-            event.kind != shadow::EventKind::DoubleRelease
-                && event.kind != shadow::EventKind::ForeignPointer
-        }),
-        "forcing and cached reads preserve exact ownership"
-    );
 }
 
 #[test]
 fn delayed_thunk_caches_an_under_applied_closure_without_entering_it() {
     let _guard = lock();
-    let program = validated(vec![
-        function(
-            0,
-            0,
-            5,
-            vec![
-                Instruction::Closure {
-                    dst: r(0),
-                    function: fid(1),
-                    captures: Vec::new(),
-                    capture_ownership: Vec::new(),
-                },
-                intrinsic(r(1), "extern:Thunk.mk", vec![r(0)]),
-                intrinsic(r(2), "extern:Thunk.get", vec![r(1)]),
-                intrinsic(r(3), "extern:Thunk.get", vec![r(1)]),
-                Instruction::Array {
-                    dst: r(4),
-                    items: vec![r(2), r(3)],
-                },
-                Instruction::Return { src: r(4) },
-            ],
-        ),
-        function_with_ownership(
-            1,
-            vec![ArgumentOwnership::Scalar, ArgumentOwnership::Borrowed],
-            2,
-            vec![Instruction::Return { src: r(0) }],
-        ),
-    ]);
+    for unit_ownership in [
+        ArgumentOwnership::Scalar,
+        ArgumentOwnership::Borrowed,
+        ArgumentOwnership::Owned,
+    ] {
+        let program = validated(vec![
+            function(
+                0,
+                0,
+                5,
+                vec![
+                    Instruction::Closure {
+                        dst: r(0),
+                        function: fid(1),
+                        captures: Vec::new(),
+                        capture_ownership: Vec::new(),
+                    },
+                    intrinsic(r(1), "extern:Thunk.mk", vec![r(0)]),
+                    intrinsic(r(2), "extern:Thunk.get", vec![r(1)]),
+                    intrinsic(r(3), "extern:Thunk.get", vec![r(1)]),
+                    Instruction::Array {
+                        dst: r(4),
+                        items: vec![r(2), r(3)],
+                    },
+                    Instruction::Return { src: r(4) },
+                ],
+            ),
+            function_with_ownership(
+                1,
+                vec![unit_ownership, ArgumentOwnership::Borrowed],
+                2,
+                vec![Instruction::Return { src: r(0) }],
+            ),
+        ]);
 
-    let completed = returned(execute(&program, ExecutionLimits::default(), None));
-    assert_eq!(
-        completed.usage.peak_stack_depth, 1,
-        "under-application completes without entering the target"
-    );
-    let first = completed.value.array_child(0);
-    let cached = completed.value.array_child(1);
-    assert_eq!(value_kind(&first), ValueKind::Closure);
-    assert_eq!(first.closure_view(), (3, 2));
-    assert_eq!(first.identity_token(), cached.identity_token());
-    let (_, fixed) = first
-        .closure_shell_parts()
-        .expect("the cached partial application stays a Golem shell");
-    assert_eq!(fixed[0].unbox(), 1);
-    assert_eq!(fixed[1].unbox(), 0, "Thunk.get supplies Unit");
+        let completed = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(
+            completed.usage.peak_stack_depth, 1,
+            "under-application completes without entering the target"
+        );
+        let first = completed.value.array_child(0);
+        let cached = completed.value.array_child(1);
+        assert_eq!(value_kind(&first), ValueKind::Closure);
+        assert_eq!(first.closure_view(), (3, 2));
+        assert_eq!(first.identity_token(), cached.identity_token());
+        let (_, fixed) = first
+            .closure_shell_parts()
+            .expect("the cached partial application stays a Golem shell");
+        assert_eq!(fixed[0].unbox(), 1);
+        assert_eq!(fixed[1].unbox(), 0, "Thunk.get supplies Unit");
+    }
+}
+
+#[test]
+fn delayed_thunk_refuses_a_unique_unit_parameter_before_call_or_partial_application() {
+    let _guard = lock();
+    for parameters in [
+        vec![ArgumentOwnership::Unique],
+        vec![ArgumentOwnership::Unique, ArgumentOwnership::Borrowed],
+    ] {
+        let program = validated(vec![
+            function(
+                0,
+                0,
+                3,
+                vec![
+                    Instruction::Closure {
+                        dst: r(0),
+                        function: fid(1),
+                        captures: vec![],
+                        capture_ownership: vec![],
+                    },
+                    intrinsic(r(1), "extern:Thunk.mk", vec![r(0)]),
+                    intrinsic(r(2), "extern:Thunk.get", vec![r(1)]),
+                    Instruction::Return { src: r(2) },
+                ],
+            ),
+            function_with_ownership(1, parameters, 2, vec![Instruction::Return { src: r(0) }]),
+        ]);
+        shadow::enable();
+        assert!(matches!(
+            execute(&program, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::ApplyOwnershipMismatch {
+                    function,
+                    argument: 0,
+                    expected: ArgumentOwnership::Unique,
+                    actual: ArgumentOwnership::Scalar,
+                },
+                ..
+            }) if function == fid(1)
+        ));
+        let (events, live) = shadow::disable_and_drain();
+        assert_eq!(live, 0, "refusing a force reclaims the claimed thunk");
+        assert!(events.iter().all(|event| {
+            event.kind != shadow::EventKind::DoubleRelease
+                && event.kind != shadow::EventKind::ForeignPointer
+        }));
+    }
 }
 
 #[test]
@@ -6957,6 +7965,370 @@ fn managerless_base_io_as_task_runs_the_action_and_preserves_borrowed_arguments(
 }
 
 #[test]
+fn managerless_task_world_callbacks_honor_borrows_and_refuse_unique() {
+    let _guard = lock();
+    for row in ["extern:BaseIO.asTask", "extern:Task.spawn"] {
+        for ownership in [
+            ArgumentOwnership::Borrowed,
+            ArgumentOwnership::Owned,
+            ArgumentOwnership::Scalar,
+            ArgumentOwnership::Unique,
+        ] {
+            let program = validated(vec![
+                function(
+                    0,
+                    0,
+                    5,
+                    vec![
+                        Instruction::String {
+                            dst: r(0),
+                            value: "captured task argument".to_string(),
+                        },
+                        Instruction::Closure {
+                            dst: r(1),
+                            function: fid(1),
+                            captures: vec![r(0)],
+                            capture_ownership: vec![ArgumentOwnership::Borrowed],
+                        },
+                        Instruction::Nat {
+                            dst: r(2),
+                            value: 0,
+                        },
+                        intrinsic(r(3), row, vec![r(1), r(2)]),
+                        intrinsic(r(4), "extern:Task.get", vec![r(3)]),
+                        Instruction::Return { src: r(4) },
+                    ],
+                ),
+                function_with_ownership(
+                    1,
+                    vec![ArgumentOwnership::Borrowed, ownership],
+                    3,
+                    vec![
+                        Instruction::Array {
+                            dst: r(2),
+                            items: vec![r(0), r(1)],
+                        },
+                        Instruction::Return { src: r(2) },
+                    ],
+                ),
+            ]);
+            shadow::enable();
+            let outcome = execute(&program, ExecutionLimits::default(), None);
+            if ownership == ArgumentOwnership::Unique {
+                assert!(matches!(
+                    outcome,
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::ApplyOwnershipMismatch {
+                            function,
+                            argument: 0,
+                            expected: ArgumentOwnership::Unique,
+                            actual: ArgumentOwnership::Scalar,
+                        },
+                        ..
+                    }) if function == fid(1)
+                ));
+            } else {
+                let completed = returned(outcome);
+                assert_eq!(completed.value.array_view(), (2, 2));
+                assert_eq!(
+                    string_contents(&completed.value.array_child(0)),
+                    "captured task argument",
+                    "{row} {ownership:?}"
+                );
+                assert_eq!(completed.value.array_child(1).unbox(), 0);
+                drop(completed);
+            }
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(live, 0, "{row} {ownership:?} releases every object");
+            assert!(
+                events.iter().all(|event| {
+                    event.kind != shadow::EventKind::DoubleRelease
+                        && event.kind != shadow::EventKind::ForeignPointer
+                }),
+                "{row} {ownership:?} preserves the ownership graph"
+            );
+        }
+    }
+}
+
+fn base_io_composition_callback_program(
+    row: &str,
+    scalar_payload: bool,
+    callback: Function,
+) -> ValidatedProgram {
+    validated(vec![
+        function(
+            0,
+            0,
+            13,
+            vec![
+                if scalar_payload {
+                    Instruction::Nat {
+                        dst: r(0),
+                        value: 41,
+                    }
+                } else {
+                    Instruction::String {
+                        dst: r(0),
+                        value: "retained task payload".to_string(),
+                    }
+                },
+                // Task.pure consumes its argument. Keep the original alias
+                // alive so the assertions can compare its exact identity.
+                Instruction::Copy {
+                    dst: r(10),
+                    src: r(0),
+                },
+                intrinsic(r(1), "extern:Task.pure", vec![r(10)]),
+                Instruction::String {
+                    dst: r(2),
+                    value: "captured composition argument".to_string(),
+                },
+                Instruction::Closure {
+                    dst: r(3),
+                    function: fid(1),
+                    captures: vec![r(2)],
+                    capture_ownership: vec![ArgumentOwnership::Borrowed],
+                },
+                Instruction::Nat {
+                    dst: r(4),
+                    value: 0,
+                },
+                Instruction::Nat {
+                    dst: r(5),
+                    value: 0,
+                },
+                intrinsic(
+                    r(6),
+                    row,
+                    if row == "extern:BaseIO.mapTask" {
+                        vec![r(3), r(1), r(4), r(5)]
+                    } else {
+                        vec![r(1), r(3), r(4), r(5)]
+                    },
+                ),
+                // Task.get consumes its task; retain both task aliases for
+                // the later identity and finished-state assertions.
+                Instruction::Copy {
+                    dst: r(11),
+                    src: r(6),
+                },
+                intrinsic(r(7), "extern:Task.get", vec![r(11)]),
+                Instruction::Copy {
+                    dst: r(12),
+                    src: r(1),
+                },
+                intrinsic(r(8), "extern:Task.get", vec![r(12)]),
+                Instruction::Array {
+                    dst: r(9),
+                    items: vec![r(0), r(1), r(2), r(3), r(6), r(7), r(8)],
+                },
+                Instruction::Return { src: r(9) },
+            ],
+        ),
+        callback,
+    ])
+}
+
+#[test]
+fn managerless_base_io_composition_honors_callback_ownership_without_claiming_unique() {
+    let _guard = lock();
+    let dispositions = [
+        ArgumentOwnership::Borrowed,
+        ArgumentOwnership::Owned,
+        ArgumentOwnership::Scalar,
+        ArgumentOwnership::Unique,
+    ];
+    for row in ["extern:BaseIO.mapTask", "extern:BaseIO.bindTask"] {
+        for scalar_payload in [false, true] {
+            for payload in dispositions {
+                for world in dispositions {
+                    let mut code = vec![Instruction::Array {
+                        dst: r(3),
+                        items: vec![r(0), r(1), r(2)],
+                    }];
+                    if row == "extern:BaseIO.bindTask" {
+                        code.push(intrinsic(r(4), "extern:Task.pure", vec![r(3)]));
+                        code.push(Instruction::Return { src: r(4) });
+                    } else {
+                        code.push(Instruction::Return { src: r(3) });
+                    }
+                    let program = base_io_composition_callback_program(
+                        row,
+                        scalar_payload,
+                        function_with_ownership(
+                            1,
+                            vec![ArgumentOwnership::Borrowed, payload, world],
+                            5,
+                            code,
+                        ),
+                    );
+                    let invalid_payload = payload == ArgumentOwnership::Unique
+                        || (payload == ArgumentOwnership::Scalar && !scalar_payload);
+                    let invalid_world = world == ArgumentOwnership::Unique;
+                    shadow::enable();
+                    let outcome = execute(&program, ExecutionLimits::default(), None);
+                    if invalid_payload || invalid_world {
+                        let argument = usize::from(!invalid_payload);
+                        let expected = if invalid_payload { payload } else { world };
+                        let actual = if invalid_payload && !scalar_payload {
+                            ArgumentOwnership::Owned
+                        } else {
+                            ArgumentOwnership::Scalar
+                        };
+                        assert!(
+                            matches!(
+                                outcome,
+                                Outcome::Complete(VmExit::Refused {
+                                    refusal: VmRefusal::ApplyOwnershipMismatch {
+                                        function,
+                                        argument: observed_argument,
+                                        expected: observed_expected,
+                                        actual: observed_actual,
+                                    },
+                                    usage,
+                                }) if function == fid(1)
+                                    && observed_argument == argument
+                                    && observed_expected == expected
+                                    && observed_actual == actual
+                                    && usage.peak_stack_depth == 1
+                            ),
+                            "{row}, scalar payload {scalar_payload}, {payload:?}/{world:?}"
+                        );
+                    } else {
+                        let completed = returned(outcome);
+                        assert_eq!(completed.value.array_view(), (7, 7));
+                        assert_eq!(completed.usage.peak_stack_depth, 2);
+                        let retained = completed.value.array_child(0);
+                        if scalar_payload {
+                            assert_eq!(retained.unbox(), 41);
+                        } else {
+                            assert_eq!(string_contents(&retained), "retained task payload");
+                        }
+                        let original = completed
+                            .value
+                            .array_child(1)
+                            .finished_task_value()
+                            .expect("the original task is still finished");
+                        assert_eq!(original.identity_token(), retained.identity_token());
+                        let captured = completed.value.array_child(2);
+                        assert_eq!(string_contents(&captured), "captured composition argument");
+                        assert_eq!(
+                            value_kind(&completed.value.array_child(3)),
+                            ValueKind::Closure
+                        );
+                        let result = completed.value.array_child(5);
+                        assert_eq!(result.array_view(), (3, 3));
+                        assert_eq!(
+                            result.array_child(0).identity_token(),
+                            captured.identity_token()
+                        );
+                        assert_eq!(
+                            result.array_child(1).identity_token(),
+                            retained.identity_token()
+                        );
+                        assert_eq!(result.array_child(2).unbox(), 0);
+                        let composed = completed
+                            .value
+                            .array_child(4)
+                            .finished_task_value()
+                            .expect("the composed task is finished");
+                        assert_eq!(composed.identity_token(), result.identity_token());
+                        assert_eq!(
+                            completed.value.array_child(6).identity_token(),
+                            retained.identity_token(),
+                            "a later read of the original task retains its exact payload"
+                        );
+                        drop(composed);
+                        drop(result);
+                        drop(captured);
+                        drop(original);
+                        drop(retained);
+                        drop(completed);
+                    }
+                    let (events, live) = shadow::disable_and_drain();
+                    assert_eq!(
+                        live, 0,
+                        "{row}, scalar payload {scalar_payload}, {payload:?}/{world:?}"
+                    );
+                    assert!(events.iter().all(|event| {
+                        event.kind != shadow::EventKind::DoubleRelease
+                            && event.kind != shadow::EventKind::ForeignPointer
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn managerless_base_io_composition_refuses_overapplication_and_retains_partial_callbacks() {
+    let _guard = lock();
+    for row in ["extern:BaseIO.mapTask", "extern:BaseIO.bindTask"] {
+        for remaining in [1, 3] {
+            let arity = remaining + 1;
+            let program = base_io_composition_callback_program(
+                row,
+                false,
+                function_with_ownership(
+                    1,
+                    vec![ArgumentOwnership::Borrowed; arity],
+                    u16::try_from(arity).unwrap(),
+                    vec![Instruction::Panic { message: r(0) }],
+                ),
+            );
+            shadow::enable();
+            let outcome = execute(&program, ExecutionLimits::default(), None);
+            if remaining == 1 {
+                assert!(matches!(
+                    outcome,
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::MalformedClosure {
+                            reason: "task composition continuation parameters are absent",
+                        },
+                        usage,
+                    }) if usage.peak_stack_depth == 1
+                ));
+            } else if row == "extern:BaseIO.bindTask" {
+                assert!(matches!(
+                    outcome,
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::TypeMismatch {
+                            operation: "Task.bind result",
+                            argument: 0,
+                            expected: "finished Task",
+                            actual: ValueKind::Closure,
+                        },
+                        usage,
+                    }) if usage.peak_stack_depth == 1
+                ));
+            } else {
+                let completed = returned(outcome);
+                assert_eq!(completed.usage.peak_stack_depth, 1);
+                let partial = completed.value.array_child(5);
+                assert_eq!(value_kind(&partial), ValueKind::Closure);
+                let (arity, fixed) = partial.closure_shell_parts().unwrap();
+                assert_eq!(arity, 5);
+                assert_eq!(fixed.len(), 4);
+                assert_eq!(fixed[0].unbox(), 1);
+                assert_eq!(string_contents(&fixed[1]), "captured composition argument");
+                assert_eq!(string_contents(&fixed[2]), "retained task payload");
+                assert_eq!(fixed[3].unbox(), 0);
+                drop(fixed);
+                drop(partial);
+                drop(completed);
+            }
+            let (events, live) = shadow::disable_and_drain();
+            assert_eq!(live, 0, "{row}, remaining parameters {remaining}");
+            assert!(events.iter().all(|event| {
+                event.kind != shadow::EventKind::DoubleRelease
+                    && event.kind != shadow::EventKind::ForeignPointer
+            }));
+        }
+    }
+}
+
+#[test]
 fn managerless_base_io_map_and_bind_apply_real_world_and_compose_finished_tasks() {
     let _guard = lock();
     let program = validated(vec![
@@ -7221,36 +8593,38 @@ fn managerless_task_spawn_wraps_an_under_applied_closure_without_entering_it() {
 #[test]
 fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
     let _guard = lock();
-    let thunk = validated(vec![
-        function(
-            0,
-            0,
-            3,
-            vec![
-                Instruction::Closure {
-                    dst: r(0),
-                    function: fid(1),
-                    captures: Vec::new(),
-                    capture_ownership: Vec::new(),
-                },
-                intrinsic(r(1), "extern:Thunk.mk", vec![r(0)]),
-                intrinsic(r(2), "extern:Thunk.get", vec![r(1)]),
-                Instruction::Return { src: r(2) },
-            ],
-        ),
-        function_with_ownership(
-            1,
-            vec![ArgumentOwnership::Borrowed],
-            2,
-            vec![
-                Instruction::String {
-                    dst: r(1),
-                    value: "unreachable".to_string(),
-                },
-                Instruction::Return { src: r(1) },
-            ],
-        ),
-    ]);
+    let thunk = |ownership| {
+        validated(vec![
+            function(
+                0,
+                0,
+                3,
+                vec![
+                    Instruction::Closure {
+                        dst: r(0),
+                        function: fid(1),
+                        captures: Vec::new(),
+                        capture_ownership: Vec::new(),
+                    },
+                    intrinsic(r(1), "extern:Thunk.mk", vec![r(0)]),
+                    intrinsic(r(2), "extern:Thunk.get", vec![r(1)]),
+                    Instruction::Return { src: r(2) },
+                ],
+            ),
+            function_with_ownership(
+                1,
+                vec![ownership],
+                2,
+                vec![
+                    Instruction::String {
+                        dst: r(1),
+                        value: "unit result".to_string(),
+                    },
+                    Instruction::Return { src: r(1) },
+                ],
+            ),
+        ])
+    };
     let spawn = validated(vec![
         function(
             0,
@@ -7273,7 +8647,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
         ),
         function_with_ownership(
             1,
-            vec![ArgumentOwnership::Owned],
+            vec![ArgumentOwnership::Unique],
             2,
             vec![
                 Instruction::String {
@@ -7284,6 +8658,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
             ],
         ),
     ]);
+    // A retained heap payload may be borrowed, but cannot be relabeled as a scalar.
     let map = validated(vec![
         function(
             0,
@@ -7315,7 +8690,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
         ),
         function_with_ownership(
             1,
-            vec![ArgumentOwnership::Borrowed],
+            vec![ArgumentOwnership::Scalar],
             1,
             vec![Instruction::Return { src: r(0) }],
         ),
@@ -7366,20 +8741,20 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
     let cases = [
         (
             "Thunk.get",
-            thunk,
-            ArgumentOwnership::Borrowed,
+            thunk(ArgumentOwnership::Unique),
+            ArgumentOwnership::Unique,
             ArgumentOwnership::Scalar,
         ),
         (
             "Task.spawn",
             spawn,
-            ArgumentOwnership::Owned,
+            ArgumentOwnership::Unique,
             ArgumentOwnership::Scalar,
         ),
         (
             "Task.map",
             map,
-            ArgumentOwnership::Borrowed,
+            ArgumentOwnership::Scalar,
             ArgumentOwnership::Owned,
         ),
         (
@@ -7391,6 +8766,16 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
     ];
 
     shadow::enable();
+    // An internally supplied Unit has no heap ownership to transfer. Source
+    // thunks borrow it; only a Unique claim is refused before entering them.
+    let completed = returned(execute(
+        &thunk(ArgumentOwnership::Borrowed),
+        ExecutionLimits::default(),
+        None,
+    ));
+    assert_eq!(string_contents(&completed.value), "unit result");
+    assert_eq!(completed.usage.peak_stack_depth, 2);
+    drop(completed);
     for (row, program, expected, actual) in cases {
         assert!(
             matches!(
@@ -7847,6 +9232,104 @@ fn st_ref_get_take_and_swap_on_an_empty_cell_are_typed_refusals() {
 }
 
 #[test]
+fn monotonic_clock_rows_execute_from_canonical_flbc_and_respect_stops() {
+    let _guard = lock();
+    let program = validated(vec![function(
+        0,
+        0,
+        4,
+        vec![
+            intrinsic(r(0), "extern:IO.monoNanosNow", vec![]),
+            intrinsic(r(1), "extern:IO.monoMsNow", vec![]),
+            intrinsic(r(2), "extern:IO.monoNanosNow", vec![]),
+            Instruction::Array {
+                dst: r(3),
+                items: vec![r(0), r(1), r(2)],
+            },
+            Instruction::Return { src: r(3) },
+        ],
+    )]);
+    let bytes = encode_canonical(&program, CodecLimits::default()).unwrap();
+    let program = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+    let mut caches = InlineCaches::try_new(16).unwrap();
+    let context = cache_context(0, 0, Mode::Sound);
+    let mut previous = 0;
+    shadow::enable();
+    for _ in 0..2 {
+        let result = returned(execute_cached(
+            &program,
+            ExecutionLimits::default(),
+            None,
+            context,
+            &mut caches,
+        ));
+        let number = |index| {
+            let value = result.value.array_child(index);
+            if value.is_scalar() {
+                value.unbox() as u64
+            } else {
+                let (_, size, limbs) = value.mpz_view();
+                assert_eq!(size, 1);
+                assert_eq!(limbs.len(), 1);
+                limbs[0]
+            }
+        };
+        let (first, millis, last) = (number(0), number(1), number(2));
+        assert!(first > 0);
+        assert!(first >= previous);
+        assert!(first <= last);
+        assert!(first / 1_000_000 <= millis);
+        assert!(millis <= last / 1_000_000);
+        assert_eq!(result.usage.steps, 5);
+        previous = last;
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+
+    assert!(matches!(
+        execute(
+            &program,
+            ExecutionLimits {
+                max_steps: 0,
+                ..ExecutionLimits::default()
+            },
+            None,
+        ),
+        Outcome::Inconclusive(_)
+    ));
+    assert!(matches!(
+        execute(&program, ExecutionLimits::default(), Some(&|| true)),
+        Outcome::Inconclusive(_)
+    ));
+    for row in ["extern:IO.monoMsNow", "extern:IO.monoNanosNow"] {
+        let wrong_arity = validated(vec![function(
+            0,
+            0,
+            2,
+            vec![
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 0,
+                },
+                intrinsic(r(1), row, vec![r(0)]),
+                Instruction::Return { src: r(1) },
+            ],
+        )]);
+        assert!(matches!(
+            execute(&wrong_arity, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::IntrinsicArity { .. },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn heartbeat_io_intrinsics_share_marrow_state_through_the_u64_boundary() {
     let _guard = lock();
     heartbeat::set_allocation_heartbeats(0);
@@ -8077,7 +9560,10 @@ fn generated_array_read_family_preserves_values_ownership_and_hostile_refusals()
     assert_eq!(string_contents(&source.array_child(0)), "zero");
     assert_eq!(string_contents(&source.array_child(1)), "one");
     assert_eq!(string_contents(&completed.value.array_child(1)), "one");
-    assert_eq!(completed.value.array_child(2).unbox(), 2);
+    assert_eq!(
+        completed.value.array_child(2).try_ctor_scalar_u64(0),
+        Some(2)
+    );
     assert_eq!(string_contents(&completed.value.array_child(3)), "one");
     drop(source);
     drop(completed);
@@ -8146,6 +9632,329 @@ fn generated_array_read_family_preserves_values_ownership_and_hostile_refusals()
         }),
         "array read paths preserve the Marrow ownership graph"
     );
+}
+
+#[test]
+fn generated_array_push_reuses_transferred_capacity() {
+    let _guard = lock();
+    let mut code = vec![Instruction::Array {
+        dst: r(0),
+        items: Vec::new(),
+    }];
+    for value in 0..2048 {
+        code.push(Instruction::Nat { dst: r(1), value });
+        code.push(intrinsic(r(0), "extern:Array.push", vec![r(0), r(1)]));
+    }
+    code.push(Instruction::Return { src: r(0) });
+    let program = validated(vec![function(0, 0, 2, code)]);
+    let bytes = encode_canonical(&program, CodecLimits::default()).expect("encode array pushes");
+    let program = decode_canonical(&bytes, CodecLimits::default()).expect("decode array pushes");
+
+    shadow::enable();
+    let result = returned(execute(&program, ExecutionLimits::default(), None));
+    assert_eq!(result.value.array_view().0, 2048);
+    for index in 0..2048 {
+        assert_eq!(result.value.array_child(index).unbox(), index);
+    }
+    drop(result);
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    let allocations = events
+        .iter()
+        .filter(|event| {
+            event.kind == shadow::EventKind::Alloc && event.category == Some(abi::TAG_ARRAY)
+        })
+        .count();
+    assert!(
+        allocations <= 16,
+        "Array.push copied each prefix: {allocations}"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn generated_array_push_preserves_shared_aliases_and_owned_children() {
+    let _guard = lock();
+    let program = validated(vec![function(
+        0,
+        0,
+        6,
+        vec![
+            Instruction::String {
+                dst: r(0),
+                value: "old".to_owned(),
+            },
+            Instruction::Array {
+                dst: r(1),
+                items: vec![r(0)],
+            },
+            Instruction::Copy {
+                dst: r(2),
+                src: r(1),
+            },
+            Instruction::String {
+                dst: r(3),
+                value: "new".to_owned(),
+            },
+            intrinsic(r(4), "extern:Array.push", vec![r(1), r(3)]),
+            Instruction::Array {
+                dst: r(5),
+                items: vec![r(2), r(4)],
+            },
+            Instruction::Return { src: r(5) },
+        ],
+    )]);
+    shadow::enable();
+    let result = returned(execute(&program, ExecutionLimits::default(), None));
+    let original = result.value.array_child(0);
+    let pushed = result.value.array_child(1);
+    assert_eq!(original.array_view().0, 1);
+    assert_eq!(pushed.array_view().0, 2);
+    assert_eq!(original.array_child(0).string_view().3, b"old\0");
+    assert_eq!(pushed.array_child(0).string_view().3, b"old\0");
+    assert_eq!(pushed.array_child(1).string_view().3, b"new\0");
+    drop((original, pushed, result));
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn generated_byte_array_push_reuses_transferred_capacity() {
+    let _guard = lock();
+    let mut code = vec![
+        Instruction::Array {
+            dst: r(0),
+            items: Vec::new(),
+        },
+        intrinsic(r(0), "extern:ByteArray.mk", vec![r(0)]),
+    ];
+    for value in 0..2048 {
+        code.push(Instruction::Nat {
+            dst: r(1),
+            value: value % 256,
+        });
+        code.push(intrinsic(r(0), "extern:ByteArray.push", vec![r(0), r(1)]));
+    }
+    code.push(Instruction::Return { src: r(0) });
+    let program = validated(vec![function(0, 0, 2, code)]);
+    let bytes = encode_canonical(&program, CodecLimits::default()).expect("encode byte pushes");
+    let program = decode_canonical(&bytes, CodecLimits::default()).expect("decode byte pushes");
+
+    shadow::enable();
+    let result = returned(execute(&program, ExecutionLimits::default(), None));
+    let (element_size, size, capacity, bytes) = result.value.try_borrow_sarray_view().unwrap();
+    assert_eq!((element_size, size, capacity), (1, 2048, 4094));
+    for (index, &byte) in bytes.iter().enumerate() {
+        assert_eq!(usize::from(byte), index % 256);
+    }
+    drop(result);
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    let allocations = events
+        .iter()
+        .filter(|event| {
+            event.kind == shadow::EventKind::Alloc && event.category == Some(abi::TAG_SCALAR_ARRAY)
+        })
+        .count();
+    assert!(
+        allocations <= 16,
+        "ByteArray.push copied each prefix: {allocations}"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn generated_byte_array_push_preserves_shared_aliases_and_scalar_operands() {
+    let _guard = lock();
+    let program = validated(vec![function(
+        0,
+        0,
+        5,
+        vec![
+            Instruction::Nat {
+                dst: r(0),
+                value: 65,
+            },
+            Instruction::Array {
+                dst: r(1),
+                items: vec![r(0)],
+            },
+            intrinsic(r(1), "extern:ByteArray.mk", vec![r(1)]),
+            Instruction::Nat {
+                dst: r(0),
+                value: 66,
+            },
+            intrinsic(r(1), "extern:ByteArray.push", vec![r(1), r(0)]),
+            Instruction::Copy {
+                dst: r(2),
+                src: r(1),
+            },
+            Instruction::Nat {
+                dst: r(0),
+                value: 255,
+            },
+            intrinsic(r(3), "extern:ByteArray.push", vec![r(1), r(0)]),
+            Instruction::Array {
+                dst: r(4),
+                items: vec![r(2), r(3), r(0)],
+            },
+            Instruction::Return { src: r(4) },
+        ],
+    )]);
+    shadow::enable();
+    let result = returned(execute(&program, ExecutionLimits::default(), None));
+    let original = result.value.array_child(0);
+    let pushed = result.value.array_child(1);
+    assert_eq!(
+        original.try_borrow_sarray_view().unwrap(),
+        (1, 2, 4, b"AB".as_slice())
+    );
+    assert_eq!(
+        pushed.try_borrow_sarray_view().unwrap(),
+        (1, 3, 4, b"AB\xff".as_slice())
+    );
+    assert_eq!(result.value.array_child(2).unbox(), 255);
+    drop((original, pushed, result));
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn generated_byte_array_push_refuses_wrong_categories_and_wide_bytes() {
+    let _guard = lock();
+    let program = |byte_array, value| {
+        let mut code = vec![Instruction::Array {
+            dst: r(0),
+            items: Vec::new(),
+        }];
+        if byte_array {
+            code.push(intrinsic(r(0), "extern:ByteArray.mk", vec![r(0)]));
+        }
+        code.extend([
+            Instruction::Nat { dst: r(1), value },
+            intrinsic(r(2), "extern:ByteArray.push", vec![r(0), r(1)]),
+            Instruction::Return { src: r(2) },
+        ]);
+        validated(vec![function(0, 0, 3, code)])
+    };
+    shadow::enable();
+    assert!(matches!(
+        execute(&program(false, 7), ExecutionLimits::default(), None),
+        Outcome::Complete(VmExit::Refused {
+            refusal: VmRefusal::TypeMismatch {
+                operation: "ByteArray.push",
+                argument: 0,
+                expected: "ByteArray",
+                actual: ValueKind::Array,
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        execute(&program(true, 256), ExecutionLimits::default(), None),
+        Outcome::Complete(VmExit::Refused {
+            refusal: VmRefusal::NatOverflow {
+                operation: "ByteArray.push"
+            },
+            ..
+        })
+    ));
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+}
+
+#[test]
+fn generated_byte_array_reads_replay_and_recover_from_resource_stops() {
+    let _guard = lock();
+    let text = "aλ😀\0z".repeat(257);
+    let expected = text.bytes().map(u64::from).sum::<u64>() + text.len() as u64;
+    let mut code = vec![
+        Instruction::String {
+            dst: r(0),
+            value: text.clone(),
+        },
+        intrinsic(r(0), "extern:String.toByteArray", vec![r(0)]),
+        Instruction::Nat {
+            dst: r(1),
+            value: 0,
+        },
+    ];
+    for index in 0..text.len() {
+        code.push(Instruction::Nat {
+            dst: r(2),
+            value: index as u64,
+        });
+        let row = match index % 3 {
+            0 => "extern:ByteArray.get",
+            1 => "extern:ByteArray.get!",
+            _ => "extern:ByteArray.uget",
+        };
+        code.push(intrinsic(r(3), row, vec![r(0), r(2)]));
+        code.push(intrinsic(r(1), "extern:Nat.add", vec![r(1), r(3)]));
+    }
+    code.extend([
+        intrinsic(r(2), "extern:ByteArray.size", vec![r(0)]),
+        intrinsic(r(1), "extern:Nat.add", vec![r(1), r(2)]),
+        Instruction::Return { src: r(1) },
+    ]);
+    let expected_steps = code.len() as u64;
+    let program = validated(vec![function(0, 0, 4, code)]);
+    let bytes = encode_canonical(&program, CodecLimits::default()).expect("encode byte reads");
+    let program = decode_canonical(&bytes, CodecLimits::default()).expect("decode byte reads");
+
+    shadow::enable();
+    let first = returned(execute(&program, ExecutionLimits::default(), None));
+    assert_eq!(nat_limbs(&first.value), vec![expected]);
+    assert_eq!(first.usage.steps, expected_steps);
+    let expected_usage = first.usage;
+    drop(first);
+    let stopped = execute(
+        &program,
+        ExecutionLimits {
+            max_steps: 10,
+            ..ExecutionLimits::default()
+        },
+        None,
+    );
+    match stopped {
+        Outcome::Inconclusive(inconclusive) => match inconclusive.cause {
+            InconclusiveCause::ResourceExhausted { usage } => {
+                assert_eq!(usage.reason, ResourceReason::ExecutionSteps);
+                assert_eq!(usage.allowed, 10);
+                assert_eq!(usage.observed, 11);
+            }
+            other => panic!("expected byte-read step exhaustion, got {other:?}"),
+        },
+        other => panic!("expected byte-read Inconclusive, got {other:?}"),
+    }
+    let retry = returned(execute(&program, ExecutionLimits::default(), None));
+    assert_eq!(nat_limbs(&retry.value), vec![expected]);
+    assert_eq!(retry.usage, expected_usage);
+    drop(retry);
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
 }
 
 #[test]
@@ -8575,6 +10384,189 @@ fn control_flow_copy_move_drop_and_constructor_ownership_are_executable() {
 }
 
 #[test]
+fn dynamic_constructor_projection_retains_heap_children_through_parent_release_and_replay() {
+    let _guard = lock();
+    for tag in [0, 7, abi::TAG_MAX_CTOR_TAG] {
+        for same_register in [false, true] {
+            let destination = if same_register { r(2) } else { r(3) };
+            let source = validated(vec![function_with_callable_result(
+                0,
+                Vec::new(),
+                CallableResultOwnership::Erased,
+                4,
+                vec![
+                    Instruction::String {
+                        dst: r(0),
+                        value: "retained λ 🦀".to_string(),
+                    },
+                    Instruction::Nat {
+                        dst: r(1),
+                        value: 19,
+                    },
+                    Instruction::Ctor {
+                        dst: r(2),
+                        tag,
+                        fields: vec![r(1), r(0)],
+                        scalar_bytes: vec![0xA5, 0x5A],
+                    },
+                    Instruction::CtorFieldDynamic {
+                        dst: destination,
+                        src: r(2),
+                        field: 1,
+                    },
+                    Instruction::Return { src: destination },
+                ],
+            )]);
+            let owned = insert_ownership(&source, OwnershipLimits::default())
+                .expect("projection retains its child independently of the parent");
+            let bytes = encode_canonical(owned.program(), CodecLimits::default())
+                .expect("encode dynamic projection");
+            let replay = decode_canonical(&bytes, CodecLimits::default())
+                .expect("replay dynamic projection");
+            for program in [&source, owned.program(), &replay] {
+                shadow::enable();
+                let completed = returned(execute(program, ExecutionLimits::default(), None));
+                assert_eq!(string_contents(&completed.value), "retained λ 🦀");
+                drop(completed);
+                let (events, live) = shadow::disable_and_drain();
+                assert_eq!(
+                    live, 0,
+                    "projection must release the parent and child exactly once"
+                );
+                assert!(events.iter().all(|event| {
+                    event.kind != shadow::EventKind::DoubleRelease
+                        && event.kind != shadow::EventKind::ForeignPointer
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn dynamic_constructor_projection_preserves_scalar_children() {
+    let _guard = lock();
+    let source = validated(vec![function_with_callable_result(
+        0,
+        Vec::new(),
+        CallableResultOwnership::Erased,
+        3,
+        vec![
+            Instruction::Nat {
+                dst: r(0),
+                value: 42,
+            },
+            Instruction::Ctor {
+                dst: r(1),
+                tag: 3,
+                fields: vec![r(0)],
+                scalar_bytes: Vec::new(),
+            },
+            Instruction::CtorFieldDynamic {
+                dst: r(2),
+                src: r(1),
+                field: 0,
+            },
+            Instruction::Drop { src: r(1) },
+            Instruction::Return { src: r(2) },
+        ],
+    )]);
+    let completed = returned(execute(&source, ExecutionLimits::default(), None));
+    assert_eq!(value_kind(&completed.value), ValueKind::Scalar);
+    assert_eq!(completed.value.unbox(), 42);
+}
+
+#[test]
+fn dynamic_constructor_projection_refuses_nonconstructors_and_actual_field_overflow() {
+    let _guard = lock();
+    let cases = [
+        (
+            vec![Instruction::Nat {
+                dst: r(0),
+                value: 7,
+            }],
+            0,
+            VmRefusal::TypeMismatch {
+                operation: "constructor object projection",
+                argument: 0,
+                expected: "constructor",
+                actual: ValueKind::Scalar,
+            },
+        ),
+        (
+            vec![Instruction::String {
+                dst: r(0),
+                value: "not a constructor".to_string(),
+            }],
+            0,
+            VmRefusal::TypeMismatch {
+                operation: "constructor object projection",
+                argument: 0,
+                expected: "constructor",
+                actual: ValueKind::String,
+            },
+        ),
+        (
+            vec![Instruction::Ctor {
+                dst: r(0),
+                tag: 4,
+                fields: Vec::new(),
+                scalar_bytes: vec![0; 16],
+            }],
+            0,
+            VmRefusal::ConstructorProjectionIndex {
+                field: 0,
+                actual_fields: 0,
+            },
+        ),
+        (
+            vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "only object field".to_string(),
+                },
+                Instruction::Ctor {
+                    dst: r(0),
+                    tag: 8,
+                    fields: vec![r(0)],
+                    scalar_bytes: vec![0; 16],
+                },
+            ],
+            1,
+            VmRefusal::ConstructorProjectionIndex {
+                field: 1,
+                actual_fields: 1,
+            },
+        ),
+    ];
+    for (mut code, field, expected) in cases {
+        code.push(Instruction::CtorFieldDynamic {
+            dst: r(1),
+            src: r(0),
+            field,
+        });
+        code.push(Instruction::Return { src: r(1) });
+        let program = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Erased,
+            2,
+            code,
+        )]);
+        shadow::enable();
+        assert!(matches!(
+            execute(&program, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused { refusal, .. }) if refusal == expected
+        ));
+        let (events, live) = shadow::disable_and_drain();
+        assert_eq!(live, 0, "projection refusal releases every object");
+        assert!(events.iter().all(|event| {
+            event.kind != shadow::EventKind::DoubleRelease
+                && event.kind != shadow::EventKind::ForeignPointer
+        }));
+    }
+}
+
+#[test]
 fn constructor_projection_refuses_scalar_wrong_tag_and_wrong_shape_before_reading() {
     let scalar = validated(vec![function(
         0,
@@ -8724,7 +10716,7 @@ fn generated_array_ownership_transfers_exactly_and_refuses_drift_before_executio
     assert_eq!(
         owned.witness().canonical_text(),
         concat!(
-            "flbc-ownership/14\n",
+            "flbc-ownership/18\n",
             "function f0 mode=inserted-linear result=owned source=6 emitted=8 drops=2 moves=0 redefs=0 edges=0 extern_consumes=2 call_consumes=0 closure_consumes=0 apply_consumes=0 borrowed_results=0 raw_results=2 owned_callable_results=0 scalar_callable_results=0\n",
         )
     );
@@ -8750,7 +10742,9 @@ fn generated_array_ownership_transfers_exactly_and_refuses_drift_before_executio
 
     shadow::enable();
     let completed = returned(execute(rebound.program(), ExecutionLimits::default(), None));
-    assert_eq!(completed.value.array_view(), (2, 2));
+    // The pinned push export grows a full one-element array to capacity four;
+    // the VM must preserve that spare capacity for subsequent owned appends.
+    assert_eq!(completed.value.array_view(), (2, 4));
     assert_eq!(string_contents(&completed.value.array_child(0)), "first");
     assert_eq!(string_contents(&completed.value.array_child(1)), "second");
     drop(completed);
@@ -9305,8 +11299,8 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                 Instruction::Ctor {
                     dst: r(1),
                     tag: abi::TAG_MAX_CTOR_TAG,
-                    fields: vec![r(0); abi::MAX_CTOR_FIELDS - 1],
-                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE - 1],
+                    fields: vec![r(0); abi::MAX_CTOR_NUM_OBJS],
+                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE],
                 },
                 Instruction::Return { src: r(1) },
             ],
@@ -9314,7 +11308,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     );
     assert!(
         validate(largest_valid).is_ok(),
-        "the strict contract maxima admit their predecessor"
+        "the inclusive contract maxima are admitted"
     );
 
     let too_many_fields = Program::new(
@@ -9331,7 +11325,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                 Instruction::Ctor {
                     dst: r(1),
                     tag: 0,
-                    fields: vec![r(0); abi::MAX_CTOR_FIELDS],
+                    fields: vec![r(0); abi::MAX_CTOR_NUM_OBJS + 1],
                     scalar_bytes: Vec::new(),
                 },
                 Instruction::Return { src: r(1) },
@@ -9341,7 +11335,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     assert!(matches!(
         validate(too_many_fields),
         Err(ValidationError::TooManyCtorFields { count, .. })
-            if count == abi::MAX_CTOR_FIELDS
+            if count == abi::MAX_CTOR_NUM_OBJS + 1
     ));
 
     let too_many_scalars = Program::new(
@@ -9355,7 +11349,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                     dst: r(0),
                     tag: 0,
                     fields: Vec::new(),
-                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE],
+                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1],
                 },
                 Instruction::Return { src: r(0) },
             ],
@@ -9364,7 +11358,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     assert!(matches!(
         validate(too_many_scalars),
         Err(ValidationError::TooManyCtorScalarBytes { count, .. })
-            if count == abi::MAX_CTOR_SCALARS_SIZE
+            if count == abi::MAX_CTOR_SCALARS_SIZE + 1
     ));
 }
 
@@ -10177,4 +12171,1896 @@ fn intrinsic_plan_slot_collisions_are_never_dispatch_authority() {
         event.kind != shadow::EventKind::DoubleRelease
             && event.kind != shadow::EventKind::ForeignPointer
     }));
+}
+
+#[test]
+fn float_intrinsics_execute_ieee_arithmetic_at_each_native_precision() {
+    let _guard = lock();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        for (operation, left, right, expected) in [
+            ("add", 1.5, 2.25, 3.75),
+            ("sub", 1.5, 2.25, -0.75),
+            ("mul", -1.5, 2.0, -3.0),
+            ("div", 7.0, 2.0, 3.5),
+            ("div", 1.0, 0.0, f64::INFINITY),
+            ("div", 1.0, -0.0, f64::NEG_INFINITY),
+            ("mul", -0.0, 2.0, -0.0),
+            ("div", 0.0, 0.0, f64::NAN),
+            ("sub", f64::INFINITY, f64::INFINITY, f64::NAN),
+            ("mul", 0.0, f64::INFINITY, f64::NAN),
+        ] {
+            let value = run_float(
+                &format!("extern:{family}.{operation}"),
+                vec![
+                    float_operand(r(0), binary32, left),
+                    float_operand(r(1), binary32, right),
+                ],
+                true,
+            );
+            let actual = float_contents(&value, binary32);
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "{family}.{operation}({left}, {right})");
+            } else {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{family}.{operation}({left}, {right})"
+                );
+            }
+        }
+        for (operation, input, expected) in [
+            ("neg", 0.0, -0.0_f64),
+            ("neg", -0.0, 0.0),
+            ("neg", 2.5, -2.5),
+            ("abs", -0.0, 0.0),
+            ("abs", -2.5, 2.5),
+        ] {
+            let value = run_float(
+                &format!("extern:{family}.{operation}"),
+                vec![float_operand(r(0), binary32, input)],
+                true,
+            );
+            assert_eq!(
+                float_contents(&value, binary32).to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    let rounded = run_float(
+        "extern:Float32.add",
+        vec![
+            float_operand(r(0), true, 16_777_216.0),
+            float_operand(r(1), true, 1.0),
+        ],
+        true,
+    );
+    assert_eq!(float_contents(&rounded, true), 16_777_216.0);
+    let exact = run_float(
+        "extern:Float.add",
+        vec![
+            float_operand(r(0), false, 16_777_216.0),
+            float_operand(r(1), false, 1.0),
+        ],
+        true,
+    );
+    assert_eq!(float_contents(&exact, false), 16_777_217.0);
+}
+
+#[test]
+fn float_unary_math_and_pow_atan2_execute_on_the_owned_numerics_plane() {
+    let _guard = lock();
+    // IEEE-exact rows: these goldens are definitional, independent of any
+    // libm, so they anchor the plane absolutely.
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        for (operation, input, expected) in [
+            ("sqrt", 4.0, 2.0_f64),
+            ("sqrt", 2.25, 1.5),
+            ("sqrt", -1.0, f64::NAN),
+            ("ceil", 2.1, 3.0),
+            ("ceil", -2.9, -2.0),
+            ("floor", 2.9, 2.0),
+            ("floor", -2.1, -3.0),
+            // Ties away from zero: the pin's extern symbol is C `round`.
+            ("round", 2.5, 3.0),
+            ("round", -2.5, -3.0),
+            ("round", 2.4, 2.0),
+        ] {
+            let value = run_float(
+                &format!("extern:{family}.{operation}"),
+                vec![float_operand(r(0), binary32, input)],
+                true,
+            );
+            let actual = float_contents(&value, binary32);
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "{family}.{operation}({input})");
+            } else {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{family}.{operation}({input})"
+                );
+            }
+        }
+    }
+    // Transcendental rows return fln-libm's exact bits at the row's own
+    // precision — the owned plane is the semantics owner (§6.8, D21). The
+    // window assertion keeps the wiring check from being purely circular,
+    // and the Float32 comparison fails if a row evaluates at the wrong width.
+    for (operation, input, low, high) in [
+        ("sin", 1.0, 0.841, 0.842),
+        ("cos", 1.0, 0.540, 0.541),
+        ("tan", 1.0, 1.557, 1.558),
+        ("asin", 0.5, 0.523, 0.524),
+        ("acos", 0.5, 1.047, 1.048),
+        ("atan", 1.0, 0.785, 0.786),
+        ("sinh", 1.0, 1.175, 1.176),
+        ("cosh", 1.0, 1.543, 1.544),
+        ("tanh", 1.0, 0.761, 0.762),
+        ("asinh", 1.0, 0.881, 0.882),
+        ("acosh", 2.0, 1.316, 1.317),
+        ("atanh", 0.5, 0.549, 0.550),
+        (
+            "exp",
+            1.0,
+            std::f64::consts::E - 1e-3,
+            std::f64::consts::E + 1e-3,
+        ),
+        ("exp2", 1.5, 2.828, 2.829),
+        ("log", 2.0, 0.693, 0.694),
+        ("log2", 5.0, 2.321, 2.322),
+        ("log10", 5.0, 0.698, 0.699),
+        ("cbrt", 2.0, 1.259, 1.260),
+    ] {
+        let wide = run_float(
+            &format!("extern:Float.{operation}"),
+            vec![float_operand(r(0), false, input)],
+            true,
+        );
+        let wide = float_contents(&wide, false);
+        assert!(
+            low < wide && wide < high,
+            "Float.{operation}({input}) = {wide}"
+        );
+        let owned = match operation {
+            "sin" => fln_libm::sin(input),
+            "cos" => fln_libm::cos(input),
+            "tan" => fln_libm::tan(input),
+            "asin" => fln_libm::asin(input),
+            "acos" => fln_libm::acos(input),
+            "atan" => fln_libm::atan(input),
+            "sinh" => fln_libm::sinh(input),
+            "cosh" => fln_libm::cosh(input),
+            "tanh" => fln_libm::tanh(input),
+            "asinh" => fln_libm::asinh(input),
+            "acosh" => fln_libm::acosh(input),
+            "atanh" => fln_libm::atanh(input),
+            "exp" => fln_libm::exp(input),
+            "exp2" => fln_libm::exp2(input),
+            "log" => fln_libm::log(input),
+            "log2" => fln_libm::log2(input),
+            "log10" => fln_libm::log10(input),
+            "cbrt" => fln_libm::cbrt(input),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            wide.to_bits(),
+            owned.to_bits(),
+            "Float.{operation}({input})"
+        );
+        let narrow = run_float(
+            &format!("extern:Float32.{operation}"),
+            vec![float_operand(r(0), true, input)],
+            true,
+        );
+        let narrow = float_contents(&narrow, true);
+        let owned32 = match operation {
+            "sin" => fln_libm::f32::sin(input as f32),
+            "cos" => fln_libm::f32::cos(input as f32),
+            "tan" => fln_libm::f32::tan(input as f32),
+            "asin" => fln_libm::f32::asin(input as f32),
+            "acos" => fln_libm::f32::acos(input as f32),
+            "atan" => fln_libm::f32::atan(input as f32),
+            "sinh" => fln_libm::f32::sinh(input as f32),
+            "cosh" => fln_libm::f32::cosh(input as f32),
+            "tanh" => fln_libm::f32::tanh(input as f32),
+            "asinh" => fln_libm::f32::asinh(input as f32),
+            "acosh" => fln_libm::f32::acosh(input as f32),
+            "atanh" => fln_libm::f32::atanh(input as f32),
+            "exp" => fln_libm::f32::exp(input as f32),
+            "exp2" => fln_libm::f32::exp2(input as f32),
+            "log" => fln_libm::f32::log(input as f32),
+            "log2" => fln_libm::f32::log2(input as f32),
+            "log10" => fln_libm::f32::log10(input as f32),
+            "cbrt" => fln_libm::f32::cbrt(input as f32),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            narrow.to_bits(),
+            f64::from(owned32).to_bits(),
+            "Float32.{operation}({input})"
+        );
+    }
+    // Domain edges leave the real line: the result is NaN, not a refusal.
+    for (operation, input) in [("log", -1.0), ("acosh", 0.5), ("atanh", 2.0), ("asin", 2.0)] {
+        let value = run_float(
+            &format!("extern:Float.{operation}"),
+            vec![float_operand(r(0), false, input)],
+            true,
+        );
+        assert!(
+            float_contents(&value, false).is_nan(),
+            "Float.{operation}({input})"
+        );
+    }
+    // pow(2, 10) is exact at both widths.
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let value = run_float(
+            &format!("extern:{family}.pow"),
+            vec![
+                float_operand(r(0), binary32, 2.0),
+                float_operand(r(1), binary32, 10.0),
+            ],
+            true,
+        );
+        assert_eq!(
+            float_contents(&value, binary32).to_bits(),
+            1024.0_f64.to_bits()
+        );
+    }
+    // atan2's first argument is y, as in the pin's `atan2 (y x : Float)`:
+    // atan2(1, 0) = +pi/2, while the swapped reading would give 0.
+    let quadrant = run_float(
+        "extern:Float.atan2",
+        vec![
+            float_operand(r(0), false, 1.0),
+            float_operand(r(1), false, 0.0),
+        ],
+        true,
+    );
+    let quadrant = float_contents(&quadrant, false);
+    assert!(
+        (quadrant - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+        "atan2(y=1, x=0) = {quadrant}"
+    );
+    assert_eq!(quadrant.to_bits(), fln_libm::atan2(1.0, 0.0).to_bits());
+}
+
+#[test]
+fn float_frexp_returns_owned_pairs_with_exact_signed_ieee_decomposition() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let mut cases = vec![
+            (0.0, 0.0, 0),
+            (-0.0, -0.0, 0),
+            (1.0, 0.5, 1),
+            (-1.0, -0.5, 1),
+            (1.5, 0.75, 1),
+            (-6.0, -0.75, 3),
+            (0.25, 0.5, -1),
+            (-0.125, -0.5, -2),
+            (f64::INFINITY, f64::INFINITY, 0),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, 0),
+            (f64::NAN, f64::NAN, 0),
+        ];
+        // Exact IEEE endpoints, independently specified rather than read
+        // back from fln-libm. The largest subnormal is two significand ULPs
+        // below 1; the largest finite value is one ULP below 1.
+        if binary32 {
+            cases.extend([
+                (f64::from(f32::from_bits(1)), 0.5, -148),
+                (-f64::from(f32::from_bits(1)), -0.5, -148),
+                (
+                    f64::from(f32::from_bits(0x007f_ffff)),
+                    f64::from(f32::from_bits(0x3f7f_fffe)),
+                    -126,
+                ),
+                (f64::from(f32::MIN_POSITIVE), 0.5, -125),
+                (
+                    f64::from(f32::MAX),
+                    f64::from(f32::from_bits(0x3f7f_ffff)),
+                    128,
+                ),
+            ]);
+        } else {
+            cases.extend([
+                (f64::from_bits(1), 0.5, -1073),
+                (-f64::from_bits(1), -0.5, -1073),
+                (
+                    f64::from_bits(0x000f_ffff_ffff_ffff),
+                    f64::from_bits(0x3fef_ffff_ffff_fffe),
+                    -1022,
+                ),
+                (f64::MIN_POSITIVE, 0.5, -1021),
+                (f64::MAX, f64::from_bits(0x3fef_ffff_ffff_ffff), 1024),
+            ]);
+        }
+        let row = format!("extern:{family}.frExp");
+        assert_eq!(contract_result_ownership(&row), ResultOwnership::Owned);
+        for (input, expected_fraction, expected_exponent) in cases {
+            let pair = run_float(&row, vec![float_operand(r(0), binary32, input)], true);
+            assert_eq!(pair.header().tag, 0, "{family}.frExp({input})");
+            assert_eq!(pair.header().other, 2, "the result is Prod with two fields");
+            let fraction = float_contents(&pair.ctor_child(0), binary32);
+            let exponent = pair.ctor_child(1);
+            assert!(
+                exponent.is_scalar(),
+                "every IEEE exponent fits a scalar Int"
+            );
+            assert_eq!(exponent.unbox() as u32 as i32, expected_exponent);
+            if expected_fraction.is_nan() {
+                // The pin documents nonfinite significands as undefined;
+                // its runtime explicitly fixes their exponent to zero.
+                assert!(fraction.is_nan());
+            } else {
+                assert_eq!(
+                    fraction.to_bits(),
+                    expected_fraction.to_bits(),
+                    "{family}.frExp({input})"
+                );
+            }
+        }
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0, "frExp releases both the pair and its boxed float");
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_frexp_pairs_project_and_recompose_through_cached_vm_execution() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32, input) in [
+        ("Float", false, -f64::from_bits(1)),
+        ("Float32", true, -f64::from(f32::from_bits(1))),
+        ("Float", false, f64::MAX),
+        ("Float32", true, f64::from(f32::MAX)),
+        ("Float", false, -0.0),
+        ("Float32", true, -0.0),
+    ] {
+        let program = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            5,
+            vec![
+                float_operand(r(0), binary32, input),
+                intrinsic(r(1), &format!("extern:{family}.frExp"), vec![r(0)]),
+                Instruction::CtorField {
+                    dst: r(2),
+                    src: r(1),
+                    expected_tag: 0,
+                    expected_fields: 2,
+                    field: 0,
+                },
+                Instruction::CtorField {
+                    dst: r(3),
+                    src: r(1),
+                    expected_tag: 0,
+                    expected_fields: 2,
+                    field: 1,
+                },
+                intrinsic(r(4), &format!("extern:{family}.scaleB"), vec![r(2), r(3)]),
+                Instruction::Return { src: r(4) },
+            ],
+        )]);
+        let bytes = encode_canonical(&program, CodecLimits::default()).unwrap();
+        let decoded = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        let uncached = returned(execute(&decoded, ExecutionLimits::default(), None));
+        assert_eq!(
+            float_contents(&uncached.value, binary32).to_bits(),
+            input.to_bits()
+        );
+        drop(uncached);
+        let mut caches = InlineCaches::try_new(8).unwrap();
+        for _ in 0..2 {
+            let cached = returned(execute_cached(
+                &decoded,
+                ExecutionLimits::default(),
+                None,
+                cache_context(91, 17, Mode::Sound),
+                &mut caches,
+            ));
+            assert_eq!(
+                float_contents(&cached.value, binary32).to_bits(),
+                input.to_bits()
+            );
+        }
+        assert!(
+            caches.stats().hits > 0,
+            "repeat execution uses the validated intrinsic plans"
+        );
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "projecting the pair does not leak or duplicate its children"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_frexp_refuses_invalid_contracts_and_reclaims_unpublished_pairs() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let row = format!("extern:{family}.frExp");
+        let malformed = float_program(
+            &row,
+            vec![Instruction::Nat {
+                dst: r(0),
+                value: 0,
+            }],
+            true,
+        );
+        assert!(matches!(
+            execute(&malformed, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument: 0, .. },
+                ..
+            })
+        ));
+        let wrong_arity = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            1,
+            vec![
+                Instruction::Intrinsic {
+                    dst: r(0),
+                    row: row.clone(),
+                    args: Vec::new(),
+                    argument_ownership: Vec::new(),
+                    result_ownership: ResultOwnership::Owned,
+                },
+                Instruction::Return { src: r(0) },
+            ],
+        )]);
+        assert!(matches!(
+            execute(&wrong_arity, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::IntrinsicOwnershipContract { .. },
+                ..
+            })
+        ));
+        let wrong_result = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            2,
+            vec![
+                float_operand(r(0), binary32, 6.0),
+                Instruction::Intrinsic {
+                    dst: r(1),
+                    row: row.clone(),
+                    args: vec![r(0)],
+                    argument_ownership: contract_argument_ownership(&row, 1),
+                    result_ownership: ResultOwnership::Scalar,
+                },
+                Instruction::Return { src: r(1) },
+            ],
+        )]);
+        assert!(matches!(
+            execute(&wrong_result, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::IntrinsicResultOwnershipMismatch {
+                    expected: ResultOwnership::Owned,
+                    actual: ResultOwnership::Scalar,
+                    ..
+                },
+                ..
+            })
+        ));
+        let program = float_program(&row, vec![float_operand(r(0), binary32, 6.0)], true);
+        // Before the intrinsic, then after the pair and its float child
+        // are allocated but before Return can publish either of them.
+        for completed_steps in [1, 2] {
+            let stopped = execute(
+                &program,
+                ExecutionLimits {
+                    max_steps: completed_steps,
+                    ..ExecutionLimits::default()
+                },
+                None,
+            );
+            assert_eq!(stopped.authority(), Authority::NonAuthoritative);
+            assert!(matches!(
+                stopped,
+                Outcome::Inconclusive(ref inconclusive)
+                    if matches!(inconclusive.cause,
+                        InconclusiveCause::ResourceExhausted { ref usage }
+                            if usage.reason == ResourceReason::ExecutionSteps)
+            ));
+            let polls = Cell::new(0);
+            let cancel = || {
+                polls.set(polls.get() + 1);
+                polls.get() == completed_steps + 1
+            };
+            let stopped = execute(&program, ExecutionLimits::default(), Some(&cancel));
+            assert_eq!(stopped.authority(), Authority::NonAuthoritative);
+            assert!(matches!(
+                stopped,
+                Outcome::Inconclusive(ref inconclusive)
+                    if matches!(inconclusive.cause, InconclusiveCause::Cancelled { .. })
+            ));
+        }
+        let recovered = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(
+            float_contents(&recovered.value.ctor_child(0), binary32),
+            0.75
+        );
+        assert_eq!(recovered.value.ctor_child(1).unbox(), 3);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "frExp refusals and nonanswers retain no pair or child"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+fn float_scaling_program(binary32: bool, bits: u64, exponent: i64) -> ValidatedProgram {
+    let magnitude = if exponent < 0 {
+        exponent.unsigned_abs() - 1
+    } else {
+        exponent as u64
+    };
+    let row = if exponent < 0 {
+        "extern:Int.negSucc"
+    } else {
+        "extern:Int.ofNat"
+    };
+    let float_row = if binary32 {
+        "extern:Float32.scaleB"
+    } else {
+        "extern:Float.scaleB"
+    };
+    validated(vec![function_with_callable_result(
+        0,
+        Vec::new(),
+        CallableResultOwnership::Owned,
+        4,
+        vec![
+            boxed_scalar(
+                r(0),
+                if binary32 {
+                    (bits as u32).to_ne_bytes().to_vec()
+                } else {
+                    bits.to_ne_bytes().to_vec()
+                },
+            ),
+            Instruction::Nat {
+                dst: r(1),
+                value: magnitude,
+            },
+            intrinsic(r(2), row, vec![r(1)]),
+            intrinsic(r(3), float_row, vec![r(0), r(2)]),
+            Instruction::Return { src: r(3) },
+        ],
+    )])
+}
+
+#[test]
+fn float_scaling_executes_and_replays_exact_binary_boundaries() {
+    let _guard = lock();
+    // These cells force the exponent through the ordinary Int constructor
+    // intrinsic and scale through its census row, including the transition
+    // from a tagged i32 to an mpz. No compiler constant folding participates.
+    for (binary32, bits, exponent, expected) in [
+        (false, 0x3ff0_0000_0000_0000, 3, 0x4020_0000_0000_0000),
+        (false, 0xbff8_0000_0000_0000, -1, 0xbfe8_0000_0000_0000),
+        (false, 0x3ff0_0000_0000_0000, -1075, 0),
+        // Just above halfway must survive. Scaling by two host
+        // multiplications can lose this low bit before the final rounding.
+        (false, 0x3ff0_0000_0000_0001, -1075, 1),
+        (false, 0x3ff8_0000_0000_0000, -1074, 2),
+        (false, 0x3fff_ffff_ffff_ffff, -1023, 0x0010_0000_0000_0000),
+        (false, 1, 1074, 0x3ff0_0000_0000_0000),
+        (false, 0x000f_ffff_ffff_ffff, 1, 0x001f_ffff_ffff_fffe),
+        (false, 0x7fef_ffff_ffff_ffff, 1, 0x7ff0_0000_0000_0000),
+        (false, 0x8000_0000_0000_0000, -5, 0x8000_0000_0000_0000),
+        (false, 0xbff0_0000_0000_0001, -1075, 0x8000_0000_0000_0001),
+        (true, 0x3f80_0000, 3, 0x4100_0000),
+        (true, 0xbfc0_0000, -1, 0xbf40_0000),
+        (true, 0x3f80_0000, -150, 0),
+        (true, 0x3f80_0001, -150, 1),
+        (true, 0x3fc0_0000, -149, 2),
+        (true, 0x3fff_ffff, -127, 0x0080_0000),
+        (true, 1, 149, 0x3f80_0000),
+        (true, 0x007f_ffff, 1, 0x00ff_fffe),
+        (true, 0x7f7f_ffff, 1, 0x7f80_0000),
+        (true, 0x8000_0000, -5, 0x8000_0000),
+        (true, 0xbf80_0001, -150, 0x8000_0001),
+    ] {
+        let program = float_scaling_program(binary32, bits, exponent);
+        let bytes = encode_canonical(&program, CodecLimits::default()).unwrap();
+        let replay = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        for program in [&program, &replay] {
+            let execution = returned(execute(program, ExecutionLimits::default(), None));
+            let actual = if binary32 {
+                u64::from(execution.value.try_ctor_scalar_u32(0).unwrap())
+            } else {
+                execution.value.try_ctor_scalar_u64(0).unwrap()
+            };
+            assert_eq!(
+                actual, expected,
+                "binary32={binary32}, bits={bits:x}, exponent={exponent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn float_scaling_preserves_the_pins_scalar_and_mpz_int_branches() {
+    let _guard = lock();
+    for (binary32, sign, infinity, nan, one) in [
+        (
+            false,
+            1_u64 << 63,
+            0x7ff0_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+        ),
+        (true, 1_u64 << 31, 0x7f80_0000, 0x7fc0_0000, 0x3f80_0000),
+    ] {
+        for (bits, exponent, expected) in [
+            (sign, i64::from(i32::MIN), sign),
+            (sign, i64::from(i32::MIN) - 1, 0),
+            (infinity, i64::from(i32::MIN), infinity),
+            (infinity, i64::from(i32::MIN) - 1, 0),
+            (nan, i64::from(i32::MIN), nan),
+            (nan, i64::from(i32::MIN) - 1, 0),
+            (one | sign, i64::from(i32::MAX), infinity | sign),
+            (one | sign, i64::from(i32::MAX) + 1, infinity | sign),
+            (sign, i64::from(i32::MAX), sign),
+            (sign, i64::from(i32::MAX) + 1, 0),
+            (nan, i64::from(i32::MAX) + 1, nan),
+        ] {
+            let execution = returned(execute(
+                &float_scaling_program(binary32, bits, exponent),
+                ExecutionLimits::default(),
+                None,
+            ));
+            let actual = if binary32 {
+                u64::from(execution.value.try_ctor_scalar_u32(0).unwrap())
+            } else {
+                execution.value.try_ctor_scalar_u64(0).unwrap()
+            };
+            assert_eq!(
+                actual, expected,
+                "binary32={binary32}, bits={bits:x}, exponent={exponent}"
+            );
+        }
+        let row = if binary32 {
+            "extern:Float32.scaleB"
+        } else {
+            "extern:Float.scaleB"
+        };
+        let bad = float_program(
+            row,
+            vec![
+                float_operand(r(0), binary32, 1.0),
+                Instruction::String {
+                    dst: r(1),
+                    value: "not an Int".to_owned(),
+                },
+            ],
+            true,
+        );
+        assert!(matches!(
+            execute(&bad, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { .. },
+                ..
+            })
+        ));
+        let recovered = returned(execute(
+            &float_scaling_program(binary32, one, 0),
+            ExecutionLimits::default(),
+            None,
+        ));
+        assert_eq!(float_contents(&recovered.value, binary32), 1.0);
+    }
+}
+
+#[test]
+fn float_intrinsics_compare_nan_and_signed_zero_without_total_ordering() {
+    let _guard = lock();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        for (left, right, equal, le, lt) in [
+            (f64::NAN, f64::NAN, false, false, false),
+            (f64::NAN, 0.0, false, false, false),
+            (0.0, f64::NAN, false, false, false),
+            (0.0, -0.0, true, true, false),
+            (-0.0, 0.0, true, true, false),
+            (-1.0, 1.0, false, true, true),
+            (1.0, -1.0, false, false, false),
+            (f64::INFINITY, f64::INFINITY, true, true, false),
+        ] {
+            for (operation, expected) in [("beq", equal), ("decLe", le), ("decLt", lt)] {
+                let result = run_float(
+                    &format!("extern:{family}.{operation}"),
+                    vec![
+                        float_operand(r(0), binary32, left),
+                        float_operand(r(1), binary32, right),
+                    ],
+                    false,
+                );
+                assert!(result.is_scalar());
+                assert_eq!(
+                    result.unbox(),
+                    usize::from(expected),
+                    "{family}.{operation}"
+                );
+            }
+        }
+        let subnormal = if binary32 {
+            f64::from(f32::from_bits(1))
+        } else {
+            f64::from_bits(1)
+        };
+        for (input, nan, finite, infinite) in [
+            (f64::NAN, true, false, false),
+            (f64::INFINITY, false, false, true),
+            (f64::NEG_INFINITY, false, false, true),
+            (-0.0, false, true, false),
+            (subnormal, false, true, false),
+        ] {
+            for (operation, expected) in [("isNaN", nan), ("isFinite", finite), ("isInf", infinite)]
+            {
+                let result = run_float(
+                    &format!("extern:{family}.{operation}"),
+                    vec![float_operand(r(0), binary32, input)],
+                    false,
+                );
+                assert_eq!(
+                    result.unbox(),
+                    usize::from(expected),
+                    "{family}.{operation}"
+                );
+            }
+        }
+    }
+}
+
+/// Expectations come from the pinned runtime's NaN normalization and
+/// `tests/elab/floatBits.lean`; the high sign bit must survive the ABI box.
+#[test]
+fn float_bits_roundtrips_preserve_non_nan_bits_and_canonicalize_every_nan() {
+    let _guard = lock();
+    for (binary32, patterns, canonical) in [
+        (
+            false,
+            vec![
+                (0_u64, 0_u64),
+                (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+                (1, 1),
+                (0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0000),
+                (0xfff0_0000_0000_0000, 0xfff0_0000_0000_0000),
+                (4_608_285_800_708_723_180, 4_608_285_800_708_723_180),
+                (0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0000),
+                (0xfff8_0000_0000_1234, 0x7ff8_0000_0000_0000),
+            ],
+            0x7ff8_0000_0000_0000_u64,
+        ),
+        (
+            true,
+            vec![
+                (0, 0),
+                (0x8000_0000, 0x8000_0000),
+                (1, 1),
+                (0x7f80_0000, 0x7f80_0000),
+                (0xff80_0000, 0xff80_0000),
+                (1_067_408_425, 1_067_408_425),
+                (0x7f80_0001, 0x7fc0_0000),
+                (0xffc0_1234, 0x7fc0_0000),
+            ],
+            0x7fc0_0000,
+        ),
+    ] {
+        let family = if binary32 { "Float32" } else { "Float" };
+        for (bits, expected) in patterns {
+            let input = if binary32 {
+                Instruction::Nat {
+                    dst: r(0),
+                    value: bits,
+                }
+            } else {
+                boxed_scalar(r(0), bits.to_ne_bytes().to_vec())
+            };
+            let program = validated(vec![function_with_callable_result(
+                0,
+                Vec::new(),
+                if binary32 {
+                    CallableResultOwnership::Scalar
+                } else {
+                    CallableResultOwnership::Owned
+                },
+                3,
+                vec![
+                    input,
+                    intrinsic(r(1), &format!("extern:{family}.ofBits"), vec![r(0)]),
+                    intrinsic(r(2), &format!("extern:{family}.toBits"), vec![r(1)]),
+                    Instruction::Return { src: r(2) },
+                ],
+            )]);
+            let result = returned(execute(&program, ExecutionLimits::default(), None));
+            let actual = if binary32 {
+                u64::try_from(result.value.unbox()).unwrap()
+            } else {
+                result.value.try_ctor_scalar_u64(0).unwrap()
+            };
+            assert_eq!(actual, expected, "{family} bit roundtrip {bits:#x}");
+        }
+        // A payload arriving through a raw ABI box must normalize too;
+        // normalization cannot live only in the ofBits producer.
+        let payload = if binary32 {
+            0xffc0_1234_u32.to_ne_bytes().to_vec()
+        } else {
+            0xfff8_0000_0000_1234_u64.to_ne_bytes().to_vec()
+        };
+        let result = run_float(
+            &format!("extern:{family}.toBits"),
+            vec![boxed_scalar(r(0), payload)],
+            !binary32,
+        );
+        let actual = if binary32 {
+            u64::try_from(result.unbox()).unwrap()
+        } else {
+            result.try_ctor_scalar_u64(0).unwrap()
+        };
+        assert_eq!(actual, canonical);
+    }
+}
+
+#[test]
+fn float_integer_conversions_saturate_at_destination_width_and_truncate() {
+    let _guard = lock();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        for (unsigned, signed, bits, boxed) in [
+            ("UInt8", "Int8", 8, false),
+            ("UInt16", "Int16", 16, false),
+            ("UInt32", "Int32", 32, false),
+            ("UInt64", "Int64", 64, true),
+            ("USize", "ISize", usize::BITS, true),
+        ] {
+            let max_unsigned = u64::MAX >> (64 - bits);
+            let signed_min_bits = 1_u64 << (bits - 1);
+            let max_signed = signed_min_bits - 1;
+            for (target, cases) in [
+                (
+                    unsigned,
+                    vec![
+                        (f64::NAN, 0),
+                        (f64::NEG_INFINITY, 0),
+                        (f64::INFINITY, max_unsigned),
+                        (-5.75, 0),
+                        (-0.0, 0),
+                        (5.75, 5),
+                        (2.0_f64.powi(i32::try_from(bits).unwrap()), max_unsigned),
+                    ],
+                ),
+                (
+                    signed,
+                    vec![
+                        (f64::NAN, 0),
+                        (f64::NEG_INFINITY, signed_min_bits),
+                        (f64::INFINITY, max_signed),
+                        (-5.75, max_unsigned - 4),
+                        (-0.75, 0),
+                        (5.75, 5),
+                        (2.0_f64.powi(i32::try_from(bits - 1).unwrap()), max_signed),
+                    ],
+                ),
+            ] {
+                for (input, expected) in cases {
+                    let result = run_float(
+                        &format!("extern:{family}.to{target}"),
+                        vec![float_operand(r(0), binary32, input)],
+                        boxed,
+                    );
+                    let actual = if boxed {
+                        result.try_ctor_scalar_u64(0).unwrap()
+                    } else {
+                        u64::try_from(result.unbox()).unwrap()
+                    };
+                    assert_eq!(actual, expected, "{family}.to{target}({input})");
+                }
+            }
+        }
+        for (input, expected) in [(-129.0, 128), (-128.75, 128), (-127.75, 129), (127.75, 127)] {
+            let result = run_float(
+                &format!("extern:{family}.toInt8"),
+                vec![float_operand(r(0), binary32, input)],
+                false,
+            );
+            assert_eq!(result.unbox(), expected);
+        }
+    }
+
+    let rounded = run_float(
+        "extern:Float32.toUInt64",
+        vec![float_operand(r(0), true, 10_000_000_000_000_000_000.0)],
+        true,
+    );
+    assert_eq!(
+        rounded.try_ctor_scalar_u64(0),
+        Some(9_999_999_980_506_447_872),
+        "pinned float_conversions.lean vector preserves Float32 input rounding"
+    );
+}
+
+#[test]
+fn integer_to_float_uses_signed_carriers_and_avoids_double_rounding() {
+    let _guard = lock();
+    for (method, binary32) in [("toFloat", false), ("toFloat32", true)] {
+        for (unsigned, signed, bits, boxed) in [
+            ("UInt8", "Int8", 8, false),
+            ("UInt16", "Int16", 16, false),
+            ("UInt32", "Int32", 32, false),
+            ("UInt64", "Int64", 64, true),
+            ("USize", "ISize", usize::BITS, true),
+        ] {
+            let signed_carrier = u64::MAX >> (64 - bits);
+            for (source, carrier, expected) in
+                [(unsigned, 42, 42.0), (signed, signed_carrier, -1.0)]
+            {
+                let input = if boxed {
+                    boxed_scalar(r(0), carrier.to_ne_bytes().to_vec())
+                } else {
+                    Instruction::Nat {
+                        dst: r(0),
+                        value: carrier,
+                    }
+                };
+                let result = run_float(&format!("extern:{source}.{method}"), vec![input], true);
+                assert_eq!(
+                    float_contents(&result, binary32),
+                    expected,
+                    "{source}.{method}"
+                );
+            }
+        }
+    }
+
+    let midpoint_plus_one = (1_u64 << 63) + (1_u64 << 39) + 1;
+    let rounded = run_float(
+        "extern:UInt64.toFloat32",
+        vec![boxed_scalar(r(0), midpoint_plus_one.to_ne_bytes().to_vec())],
+        true,
+    );
+    assert_eq!(
+        rounded.try_ctor_scalar_u32(0),
+        Some(0x5f00_0001),
+        "an intermediate f64 loses the +1 and rounds to 0x5f000000"
+    );
+
+    for (input, expected) in [(1.5, 1.5_f64), (-0.0, -0.0), (16_777_217.0, 16_777_216.0)] {
+        let program = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            3,
+            vec![
+                float_operand(r(0), false, input),
+                intrinsic(r(1), "extern:Float.toFloat32", vec![r(0)]),
+                intrinsic(r(2), "extern:Float32.toFloat", vec![r(1)]),
+                Instruction::Return { src: r(2) },
+            ],
+        )]);
+        let result = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(
+            float_contents(&result.value, false).to_bits(),
+            expected.to_bits()
+        );
+    }
+}
+
+#[test]
+fn float_bits_compose_with_uint64_arithmetic_and_cached_execution() {
+    let _guard = lock();
+    let program = validated(vec![function_with_callable_result(
+        0,
+        Vec::new(),
+        CallableResultOwnership::Owned,
+        6,
+        vec![
+            float_operand(r(0), false, -0.0),
+            intrinsic(r(1), "extern:Float.toBits", vec![r(0)]),
+            boxed_scalar(r(2), 1_u64.to_ne_bytes().to_vec()),
+            intrinsic(r(3), "extern:UInt64.add", vec![r(1), r(2)]),
+            intrinsic(r(4), "extern:Float.ofBits", vec![r(3)]),
+            intrinsic(r(5), "extern:Float.toBits", vec![r(4)]),
+            Instruction::Return { src: r(5) },
+        ],
+    )]);
+    shadow::enable();
+    let uncached = returned(execute(&program, ExecutionLimits::default(), None));
+    assert_eq!(
+        uncached.value.try_ctor_scalar_u64(0),
+        Some(0x8000_0000_0000_0001)
+    );
+    let mut caches = InlineCaches::try_new(16).unwrap();
+    for _ in 0..2 {
+        let cached = returned(execute_cached(
+            &program,
+            ExecutionLimits::default(),
+            None,
+            cache_context(8, 18, Mode::Sound),
+            &mut caches,
+        ));
+        assert_eq!(
+            cached.value.try_ctor_scalar_u64(0),
+            Some(0x8000_0000_0000_0001)
+        );
+        assert_eq!(cached.usage, uncached.usage);
+    }
+    assert!(caches.stats().hits > 0);
+    drop(uncached);
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "boxed float/integer pipelines release every intermediate"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_intrinsics_refuse_malformed_objects_and_arity() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32, width) in [("Float", false, 8), ("Float32", true, 4)] {
+        for malformed in [
+            Instruction::Nat {
+                dst: r(0),
+                value: 0,
+            },
+            Instruction::String {
+                dst: r(0),
+                value: "not a float".to_string(),
+            },
+            Instruction::Ctor {
+                dst: r(0),
+                tag: 1,
+                fields: Vec::new(),
+                scalar_bytes: vec![0; width],
+            },
+            // The ABI records aligned, initialized scalar storage. Payloads
+            // of 1..8 bytes share an eight-byte area, so only an empty area
+            // lacks enough storage for a floating value on this target.
+            boxed_scalar(r(0), Vec::new()),
+            Instruction::Array {
+                dst: r(0),
+                items: Vec::new(),
+            },
+        ] {
+            let program = float_program(
+                &format!("extern:{family}.add"),
+                vec![malformed, float_operand(r(1), binary32, 1.0)],
+                true,
+            );
+            let result = execute(&program, ExecutionLimits::default(), None);
+            assert!(
+                matches!(
+                    result,
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::TypeMismatch { argument: 0, .. },
+                        ..
+                    })
+                ),
+                "{family} accepted or misclassified a malformed operand: {result:?}"
+            );
+        }
+        let bad_second = float_program(
+            &format!("extern:{family}.mul"),
+            vec![
+                float_operand(r(0), binary32, 1.0),
+                Instruction::Nat {
+                    dst: r(1),
+                    value: 1,
+                },
+            ],
+            true,
+        );
+        assert!(matches!(
+            execute(&bad_second, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument: 1, .. },
+                ..
+            })
+        ));
+        let child_bearing = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            3,
+            vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "owned child".to_string(),
+                },
+                Instruction::Ctor {
+                    dst: r(1),
+                    tag: 0,
+                    fields: vec![r(0)],
+                    scalar_bytes: vec![0; width],
+                },
+                intrinsic(r(2), &format!("extern:{family}.neg"), vec![r(1)]),
+                Instruction::Return { src: r(2) },
+            ],
+        )]);
+        assert!(matches!(
+            execute(&child_bearing, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument: 0, .. },
+                ..
+            })
+        ));
+        let row = format!("extern:{family}.add");
+        let wrong_arity = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            1,
+            vec![
+                Instruction::Intrinsic {
+                    dst: r(0),
+                    row: row.clone(),
+                    args: Vec::new(),
+                    argument_ownership: Vec::new(),
+                    result_ownership: contract_result_ownership(&row),
+                },
+                Instruction::Return { src: r(0) },
+            ],
+        )]);
+        let result = execute(&wrong_arity, ExecutionLimits::default(), None);
+        // The extracted C scalar signature binds arity before the numeric
+        // implementation is entered, so this is an ownership-contract refusal.
+        assert!(
+            matches!(
+                result,
+                Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::IntrinsicOwnershipContract {
+                        row: ref actual,
+                        ref reason,
+                    },
+                    ..
+                }) if actual == &row
+                    && reason == "ownership signature carries 2 executable arguments, FLBC carries 0"
+            ),
+            "{family} arity refusal: {result:?}"
+        );
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "malformed float objects release all children and operands"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_intrinsics_stop_on_budget_or_cancellation_without_publishing_or_leaking() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let program = float_program(
+            &format!("extern:{family}.add"),
+            vec![
+                float_operand(r(0), binary32, 20.0),
+                float_operand(r(1), binary32, 22.0),
+            ],
+            true,
+        );
+        // Stop immediately before dispatch, then after result allocation but
+        // before Return can publish it. Both sides must reclaim the graph.
+        for completed_steps in [2, 3] {
+            let exhausted = execute(
+                &program,
+                ExecutionLimits {
+                    max_steps: completed_steps,
+                    ..ExecutionLimits::default()
+                },
+                None,
+            );
+            assert_eq!(exhausted.authority(), Authority::NonAuthoritative);
+            assert!(matches!(
+                exhausted,
+                Outcome::Inconclusive(ref inconclusive)
+                    if matches!(inconclusive.cause,
+                        InconclusiveCause::ResourceExhausted { ref usage }
+                            if usage.reason == ResourceReason::ExecutionSteps)
+            ));
+            let polls = Cell::new(0);
+            let cancel = || {
+                polls.set(polls.get() + 1);
+                polls.get() == completed_steps + 1
+            };
+            let cancelled = execute(&program, ExecutionLimits::default(), Some(&cancel));
+            assert_eq!(cancelled.authority(), Authority::NonAuthoritative);
+            assert!(matches!(
+                cancelled,
+                Outcome::Inconclusive(ref inconclusive)
+                    if matches!(inconclusive.cause, InconclusiveCause::Cancelled { .. })
+            ));
+        }
+        let recovered = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(float_contents(&recovered.value, binary32), 42.0);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "float cancellation and exhaustion leave no unpublished box"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_to_string_intrinsics_match_pinned_fixed_decimal_format() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let row = format!("extern:{family}.toString");
+        for (input, expected) in [
+            (0.0, "0.000000"),
+            (-0.0, "-0.000000"),
+            (1.5, "1.500000"),
+            (-2.25, "-2.250000"),
+            (2.1, "2.100000"),
+            (1.0 / 3.0, "0.333333"),
+            (1.0e-7, "0.000000"),
+            (-1.0e-7, "-0.000000"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "NaN"),
+            // These exact binary fractions put the sixth decimal digit at
+            // a tie: decimal rendering rounds to even, unlike Float.round.
+            (1.0 / 128.0, "0.007812"),
+            (3.0 / 128.0, "0.023438"),
+            (-1.0 / 128.0, "-0.007812"),
+            (-3.0 / 128.0, "-0.023438"),
+        ] {
+            let value = run_float(&row, vec![float_operand(r(0), binary32, input)], true);
+            assert_eq!(value_kind(&value), ValueKind::String);
+            assert_eq!(
+                string_contents(&value),
+                expected,
+                "{family}.toString({input})"
+            );
+        }
+        let smallest = if binary32 {
+            f64::from(f32::from_bits(1))
+        } else {
+            f64::from_bits(1)
+        };
+        for (input, expected) in [(smallest, "0.000000"), (-smallest, "-0.000000")] {
+            let value = run_float(&row, vec![float_operand(r(0), binary32, input)], true);
+            assert_eq!(string_contents(&value), expected);
+        }
+        let payload = if binary32 {
+            0xff80_1234_u32.to_ne_bytes().to_vec()
+        } else {
+            0xfff0_0000_0000_1234_u64.to_ne_bytes().to_vec()
+        };
+        let value = run_float(&row, vec![boxed_scalar(r(0), payload)], true);
+        assert_eq!(
+            string_contents(&value),
+            "NaN",
+            "signed signaling NaN payload is hidden"
+        );
+    }
+    for (binary32, input, expected) in [
+        (false, 1.0e20, "100000000000000000000.000000"),
+        (true, 1.0e20, "100000002004087734272.000000"),
+        (
+            true,
+            f64::from(f32::MAX),
+            "340282346638528859811704183484516925440.000000",
+        ),
+    ] {
+        let row = if binary32 {
+            "extern:Float32.toString"
+        } else {
+            "extern:Float.toString"
+        };
+        let value = run_float(row, vec![float_operand(r(0), binary32, input)], true);
+        assert_eq!(string_contents(&value), expected);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "numeric String results own and release their ABI allocation"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn float_to_string_results_compose_with_owned_strings_and_reclaim_stopped_results() {
+    let _guard = lock();
+    shadow::enable();
+    for (family, binary32) in [("Float", false), ("Float32", true)] {
+        let row = format!("extern:{family}.toString");
+        let program = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            4,
+            vec![
+                float_operand(r(0), binary32, -0.0),
+                intrinsic(r(1), &row, vec![r(0)]),
+                Instruction::String {
+                    dst: r(2),
+                    value: " units".to_string(),
+                },
+                intrinsic(r(3), "extern:String.append", vec![r(1), r(2)]),
+                Instruction::Return { src: r(3) },
+            ],
+        )]);
+        let bytes = encode_canonical(&program, CodecLimits::default()).unwrap();
+        let decoded = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        let value = returned(execute(&decoded, ExecutionLimits::default(), None));
+        assert_eq!(string_contents(&value.value), "-0.000000 units");
+        drop(value);
+
+        let single = float_program(&row, vec![float_operand(r(0), binary32, 1.5)], true);
+        let exhausted = execute(
+            &single,
+            ExecutionLimits {
+                max_steps: 2,
+                ..ExecutionLimits::default()
+            },
+            None,
+        );
+        assert!(matches!(
+            exhausted,
+            Outcome::Inconclusive(ref inconclusive)
+                if matches!(inconclusive.cause,
+                    InconclusiveCause::ResourceExhausted { ref usage }
+                        if usage.reason == ResourceReason::ExecutionSteps)
+        ));
+        let wrong = float_program(
+            &row,
+            vec![Instruction::Nat {
+                dst: r(0),
+                value: 1,
+            }],
+            true,
+        );
+        assert!(matches!(
+            execute(&wrong, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument: 0, .. },
+                ..
+            })
+        ));
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "owned String composition and stopped formatting release every object"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+// Array updates deliberately retain an alias to the input across each owned
+// extern call. The result tuple makes a shared-input mutation observable.
+fn array_updates_program(row: &str, first: Instruction, second: Instruction) -> ValidatedProgram {
+    let mut code = vec![
+        Instruction::String {
+            dst: r(0),
+            value: "alpha".into(),
+        },
+        Instruction::String {
+            dst: r(1),
+            value: "beta".into(),
+        },
+        Instruction::String {
+            dst: r(2),
+            value: "gamma".into(),
+        },
+        Instruction::Array {
+            dst: r(3),
+            items: vec![r(0), r(1), r(2)],
+        },
+        Instruction::Copy {
+            dst: r(4),
+            src: r(3),
+        },
+        first,
+        second,
+    ];
+    let arguments = match row {
+        "extern:Array.pop" => vec![r(3)],
+        "extern:Array.set" | "extern:Array.uset" => vec![r(3), r(5), r(2)],
+        _ => vec![r(3), r(5), r(6)],
+    };
+    code.push(intrinsic(r(7), row, arguments));
+    code.push(Instruction::Ctor {
+        dst: r(8),
+        tag: 0,
+        fields: vec![r(4), r(7)],
+        scalar_bytes: Vec::new(),
+    });
+    code.push(Instruction::Return { src: r(8) });
+    validated(vec![function(0, 0, 9, code)])
+}
+
+fn array_update_strings(array: &Obj) -> Vec<String> {
+    let (size, _) = array.array_view();
+    (0..size)
+        .map(|index| {
+            let child = array.array_child(index);
+            let (size, _, _, bytes) = child.try_string_view().expect("string array cell");
+            String::from_utf8(bytes[..size - 1].to_vec()).expect("UTF-8 cell")
+        })
+        .collect()
+}
+
+#[test]
+fn array_updates_preserve_shared_inputs_and_owned_heap_results() {
+    let _guard = lock();
+    for (row, expected) in [
+        ("extern:Array.pop", vec!["alpha", "beta"]),
+        ("extern:Array.set", vec!["gamma", "beta", "gamma"]),
+        ("extern:Array.uset", vec!["gamma", "beta", "gamma"]),
+        ("extern:Array.swap", vec!["gamma", "beta", "alpha"]),
+        (
+            "extern:Array.swapIfInBounds",
+            vec!["gamma", "beta", "alpha"],
+        ),
+    ] {
+        let first = if row == "extern:Array.uset" {
+            boxed_scalar(r(5), 0u64.to_ne_bytes().to_vec())
+        } else {
+            Instruction::Nat {
+                dst: r(5),
+                value: 0,
+            }
+        };
+        let program = array_updates_program(
+            row,
+            first,
+            Instruction::Nat {
+                dst: r(6),
+                value: 2,
+            },
+        );
+        let completed = returned(execute(&program, ExecutionLimits::default(), None));
+        let original = completed.value.ctor_child(0);
+        let updated = completed.value.ctor_child(1);
+        assert_eq!(
+            array_update_strings(&original),
+            ["alpha", "beta", "gamma"],
+            "{row}"
+        );
+        assert_eq!(array_update_strings(&updated), expected, "{row}");
+        let survivor = updated.array_child(0);
+        drop(completed);
+        drop(original);
+        drop(updated);
+        assert!(
+            survivor.try_string_view().is_some(),
+            "{row}: dangling returned cell"
+        );
+        assert_eq!(survivor.header().rc, 1, "{row}: leaked heap reference");
+    }
+}
+
+#[test]
+fn array_updates_refuse_erased_bad_bounds_without_truncating_nats() {
+    let _guard = lock();
+    for row in ["extern:Array.set", "extern:Array.swap", "extern:Array.uset"] {
+        for huge in [false, true] {
+            let first = if row == "extern:Array.uset" {
+                boxed_scalar(
+                    r(5),
+                    (if huge { u64::MAX } else { 3u64 }).to_ne_bytes().to_vec(),
+                )
+            } else if huge {
+                Instruction::NatBig {
+                    dst: r(5),
+                    limbs_le: vec![0, 1],
+                }
+            } else {
+                Instruction::Nat {
+                    dst: r(5),
+                    value: 3,
+                }
+            };
+            let program = array_updates_program(
+                row,
+                first,
+                Instruction::Nat {
+                    dst: r(6),
+                    value: 0,
+                },
+            );
+            match execute(&program, ExecutionLimits::default(), None) {
+                Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::ArrayIndexOutOfBounds { size: 3, .. },
+                    ..
+                }) => {}
+                other => panic!("{row} must refuse invalid bounds: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn array_updates_total_swap_and_empty_pop_preserve_values() {
+    let _guard = lock();
+    for (first, second) in [(0, 0), (3, 0), (0, 3)] {
+        let program = array_updates_program(
+            "extern:Array.swapIfInBounds",
+            Instruction::Nat {
+                dst: r(5),
+                value: first,
+            },
+            Instruction::Nat {
+                dst: r(6),
+                value: second,
+            },
+        );
+        let completed = returned(execute(&program, ExecutionLimits::default(), None));
+        assert_eq!(
+            array_update_strings(&completed.value.ctor_child(1)),
+            ["alpha", "beta", "gamma"]
+        );
+    }
+    let program = array_updates_program(
+        "extern:Array.swapIfInBounds",
+        Instruction::NatBig {
+            dst: r(5),
+            limbs_le: vec![0, 1],
+        },
+        Instruction::Nat {
+            dst: r(6),
+            value: 0,
+        },
+    );
+    let completed = returned(execute(&program, ExecutionLimits::default(), None));
+    assert_eq!(
+        array_update_strings(&completed.value.ctor_child(1)),
+        ["alpha", "beta", "gamma"]
+    );
+    let empty = validated(vec![function(
+        0,
+        0,
+        2,
+        vec![
+            Instruction::Array {
+                dst: r(0),
+                items: Vec::new(),
+            },
+            intrinsic(r(1), "extern:Array.pop", vec![r(0)]),
+            Instruction::Return { src: r(1) },
+        ],
+    )]);
+    assert_eq!(
+        returned(execute(&empty, ExecutionLimits::default(), None))
+            .value
+            .array_view()
+            .0,
+        0
+    );
+}
+
+#[test]
+fn array_updates_swap_covers_every_index_pair() {
+    let _guard = lock();
+    for first in 0..3 {
+        for second in 0..3 {
+            let program = array_updates_program(
+                "extern:Array.swap",
+                Instruction::Nat {
+                    dst: r(5),
+                    value: first,
+                },
+                Instruction::Nat {
+                    dst: r(6),
+                    value: second,
+                },
+            );
+            let first_run = returned(execute(&program, ExecutionLimits::default(), None));
+            let mut expected = vec!["alpha", "beta", "gamma"];
+            expected.swap(first as usize, second as usize);
+            let actual = array_update_strings(&first_run.value.ctor_child(1));
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn array_construction_roundtrip_retains_order_aliases_and_payload_lifetimes() {
+    let _guard = lock();
+    let program = validated(vec![function(
+        0,
+        0,
+        9,
+        vec![
+            Instruction::String {
+                dst: r(0),
+                value: "first".into(),
+            },
+            Instruction::String {
+                dst: r(1),
+                value: "second".into(),
+            },
+            Instruction::Array {
+                dst: r(2),
+                items: vec![r(0), r(1), r(0)],
+            },
+            Instruction::Copy {
+                dst: r(3),
+                src: r(2),
+            },
+            intrinsic(r(4), "extern:Array.toList", vec![r(2)]),
+            Instruction::Copy {
+                dst: r(5),
+                src: r(4),
+            },
+            intrinsic(r(6), "extern:Array.mk", vec![r(4)]),
+            Instruction::Ctor {
+                dst: r(7),
+                tag: 0,
+                fields: vec![r(3), r(5), r(6)],
+                scalar_bytes: Vec::new(),
+            },
+            Instruction::Return { src: r(7) },
+        ],
+    )]);
+    let completed = returned(execute(&program, ExecutionLimits::default(), None));
+    let original = completed.value.ctor_child(0);
+    let list = completed.value.ctor_child(1);
+    let rebuilt = completed.value.ctor_child(2);
+    assert_eq!(
+        array_update_strings(&original),
+        ["first", "second", "first"]
+    );
+    assert_eq!(array_update_strings(&rebuilt), ["first", "second", "first"]);
+    let mut cursor = list.clone_ref();
+    let mut count = 0;
+    while cursor.header().tag == 1 {
+        assert_eq!(cursor.header().tag, 1);
+        assert_eq!(cursor.header().other, 2);
+        let child = cursor.ctor_child(0);
+        assert_eq!(
+            child.identity_token(),
+            original.array_child(count).identity_token()
+        );
+        cursor = cursor.ctor_child(1);
+        count += 1;
+    }
+    assert!(!cursor.is_scalar());
+    assert_eq!(cursor.header().tag, 0);
+    assert_eq!(cursor.header().other, 0);
+    assert_eq!(count, 3);
+    let survivor = rebuilt.array_child(0);
+    drop(completed);
+    drop(original);
+    drop(list);
+    drop(rebuilt);
+    assert!(survivor.try_string_view().is_some());
+    assert_eq!(survivor.header().rc, 1);
+}
+
+#[test]
+fn array_construction_empty_roundtrip_uses_compiled_nil_for_both_input_shapes() {
+    let _guard = lock();
+    for nil in [
+        Instruction::Nat {
+            dst: r(0),
+            value: 0,
+        },
+        Instruction::Ctor {
+            dst: r(0),
+            tag: 0,
+            fields: Vec::new(),
+            scalar_bytes: Vec::new(),
+        },
+    ] {
+        let program = validated(vec![function_with_callable_result(
+            0,
+            Vec::new(),
+            CallableResultOwnership::Owned,
+            3,
+            vec![
+                nil,
+                intrinsic(r(1), "extern:Array.mk", vec![r(0)]),
+                intrinsic(r(2), "extern:Array.toList", vec![r(1)]),
+                Instruction::Return { src: r(2) },
+            ],
+        )]);
+        let completed = returned(execute(&program, ExecutionLimits::default(), None));
+        assert!(!completed.value.is_scalar());
+        assert_eq!(completed.value.header().tag, 0);
+        assert_eq!(completed.value.header().other, 0);
+    }
+}
+
+#[test]
+fn array_construction_rejects_malformed_lists_without_publishing_a_prefix() {
+    let _guard = lock();
+    for malformed in [
+        Instruction::Nat {
+            dst: r(1),
+            value: 1,
+        },
+        Instruction::Ctor {
+            dst: r(1),
+            tag: 0,
+            fields: vec![r(0), r(0)],
+            scalar_bytes: Vec::new(),
+        },
+        Instruction::Ctor {
+            dst: r(1),
+            tag: 1,
+            fields: vec![r(0)],
+            scalar_bytes: Vec::new(),
+        },
+        Instruction::Ctor {
+            dst: r(1),
+            tag: 1,
+            fields: vec![r(0), r(0), r(0)],
+            scalar_bytes: Vec::new(),
+        },
+        Instruction::String {
+            dst: r(1),
+            value: "not a list".into(),
+        },
+    ] {
+        let program = validated(vec![function(
+            0,
+            0,
+            4,
+            vec![
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 0,
+                },
+                malformed,
+                // A valid cons preceding a bad tail must not be accepted either.
+                Instruction::Ctor {
+                    dst: r(2),
+                    tag: 1,
+                    fields: vec![r(0), r(1)],
+                    scalar_bytes: Vec::new(),
+                },
+                intrinsic(r(3), "extern:Array.mk", vec![r(2)]),
+                Instruction::Return { src: r(3) },
+            ],
+        )]);
+        match execute(&program, ExecutionLimits::default(), None) {
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::InvalidCtorObject,
+                ..
+            }) => {}
+            other => panic!("malformed list must refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn array_construction_walks_long_lists_without_host_recursion() {
+    let _guard = lock();
+    let mut code = vec![
+        Instruction::String {
+            dst: r(0),
+            value: "payload".into(),
+        },
+        Instruction::Nat {
+            dst: r(1),
+            value: 0,
+        },
+    ];
+    for _ in 0..10_000 {
+        code.push(Instruction::Ctor {
+            dst: r(1),
+            tag: 1,
+            fields: vec![r(0), r(1)],
+            scalar_bytes: Vec::new(),
+        });
+    }
+    code.extend([
+        intrinsic(r(2), "extern:Array.mk", vec![r(1)]),
+        intrinsic(r(3), "extern:Array.toList", vec![r(2)]),
+        intrinsic(r(4), "extern:Array.mk", vec![r(3)]),
+        intrinsic(r(5), "extern:Array.size", vec![r(4)]),
+        Instruction::Return { src: r(5) },
+    ]);
+    let program = validated(vec![function_with_callable_result(
+        0,
+        Vec::new(),
+        CallableResultOwnership::OwnedOrScalar,
+        6,
+        code,
+    )]);
+    assert_eq!(
+        returned(execute(&program, ExecutionLimits::default(), None))
+            .value
+            .unbox(),
+        10_000
+    );
+}
+
+#[test]
+fn array_construction_empty_hints_validate_nats_without_unbounded_allocation() {
+    let _guard = lock();
+    for row in ["extern:Array.emptyWithCapacity", "extern:Array.mkEmpty"] {
+        for huge in [false, true] {
+            let hint = if huge {
+                Instruction::NatBig {
+                    dst: r(0),
+                    limbs_le: vec![0, 1],
+                }
+            } else {
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 16,
+                }
+            };
+            let program = validated(vec![function(
+                0,
+                0,
+                2,
+                vec![
+                    hint,
+                    intrinsic(r(1), row, vec![r(0)]),
+                    Instruction::Return { src: r(1) },
+                ],
+            )]);
+            assert_eq!(
+                returned(execute(&program, ExecutionLimits::default(), None))
+                    .value
+                    .array_view()
+                    .0,
+                0
+            );
+        }
+        let program = validated(vec![function(
+            0,
+            0,
+            2,
+            vec![
+                Instruction::String {
+                    dst: r(0),
+                    value: "bad hint".into(),
+                },
+                intrinsic(r(1), row, vec![r(0)]),
+                Instruction::Return { src: r(1) },
+            ],
+        )]);
+        match execute(&program, ExecutionLimits::default(), None) {
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { .. },
+                ..
+            }) => {}
+            other => panic!("{row}: bad hint was not refused: {other:?}"),
+        }
+    }
 }

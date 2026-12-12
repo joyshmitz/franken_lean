@@ -227,13 +227,27 @@ fn utf8_n_strlen_impl(s: &[u8]) -> usize {
 /// copy, so the caller owes nothing beyond the slice being readable.
 // UNSAFE-LEDGER: FLN-UL-0068
 #[allow(unsafe_code)]
-unsafe fn mk_string_lossy_recover(s: &[u8], mut pos: usize, mut i: usize) -> *mut LeanObject {
+unsafe fn mk_string_lossy_recover(s: &[u8], pos: usize, i: usize) -> *mut LeanObject {
     let mut out: Vec<u8> = s[..pos].to_vec();
+    let i = visit_lossy_recovery(s, pos, i, |part| out.extend_from_slice(part));
+    // SAFETY: constructor over an owned byte copy with the recomputed count.
+    unsafe { object::mk_string_unchecked(&out, i) }
+}
+
+/// The exact pin recovery walk shared by raw string construction and bounded
+/// file reads. In particular one replacement skips ALL subsequent continuation
+/// bytes; Rust's from_utf8_lossy does not have the same contract.
+fn visit_lossy_recovery(
+    s: &[u8],
+    mut pos: usize,
+    mut i: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> usize {
     let mut start = pos;
     while pos < s.len() {
         if !validate_utf8_one(s, &mut pos) {
-            out.extend_from_slice(&s[start..pos]);
-            out.extend_from_slice("\u{FFFD}".as_bytes());
+            emit(&s[start..pos]);
+            emit("\u{FFFD}".as_bytes());
             pos += 1;
             while pos < s.len() && s[pos] & 0xC0 == 0x80 {
                 pos += 1;
@@ -242,9 +256,58 @@ unsafe fn mk_string_lossy_recover(s: &[u8], mut pos: usize, mut i: usize) -> *mu
         }
         i += 1;
     }
-    out.extend_from_slice(&s[start..pos]);
-    // SAFETY: constructor over an owned byte copy with the recomputed count.
-    unsafe { object::mk_string_unchecked(&out, i) }
+    emit(&s[start..pos]);
+    i
+}
+
+pub(crate) enum BoundedStringError {
+    Limit { limit: usize, observed: usize },
+    Allocation { requested: usize },
+}
+
+/// Construct the exact pinned recovered String after measuring its UTF-8 size.
+/// Buffer growth is fallible and bounded before copying; the resulting native
+/// allocation uses the same reviewed String allocator as all membrane strings.
+pub(crate) fn bounded_string_from_bytes(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<*mut LeanObject, BoundedStringError> {
+    let mut pos = 0;
+    let mut characters = 0;
+    let valid = validate_utf8(bytes, &mut pos, &mut characters);
+    let mut needed = Some(pos);
+    if !valid {
+        visit_lossy_recovery(bytes, pos, characters, |part| {
+            needed = needed.and_then(|n| n.checked_add(part.len()));
+        });
+    }
+    let needed = needed.ok_or(BoundedStringError::Limit {
+        limit,
+        observed: usize::MAX,
+    })?;
+    if needed > limit {
+        return Err(BoundedStringError::Limit {
+            limit,
+            observed: needed,
+        });
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(needed)
+        .map_err(|_| BoundedStringError::Allocation { requested: needed })?;
+    output.extend_from_slice(&bytes[..pos]);
+    if !valid {
+        characters = visit_lossy_recovery(bytes, pos, characters, |part| {
+            output.extend_from_slice(part)
+        });
+    }
+    // SAFETY: both branches produce the same canonical bytes and exact
+    // character count as mk_string_from_bytes_impl; the copy stays borrowed.
+    // UNSAFE-LEDGER: FLN-UL-0638
+    #[allow(unsafe_code)]
+    unsafe {
+        Ok(object::mk_string_unchecked(&output, characters))
+    }
 }
 
 /// Shared body of `lean_mk_string_from_bytes` (`object.cpp:2005-2012`).
@@ -308,6 +371,33 @@ unsafe fn string_size_and_data(o: *mut LeanObject) -> (usize, *const u8) {
 
 // ---- membrane: the small heap ------------------------------------------------
 
+/// `lean_alloc_small_object_core` (`lean.h:515`, `mimalloc.cpp:39-52`):
+/// increments the heartbeat counter, allocates an aligned small-heap block of
+/// `sz` bytes (OOM panics like the pin), and initializes `m_cs_sz = sz`.
+// UNSAFE-LEDGER: FLN-UL-0688
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_alloc_small_object_core")]
+pub(crate) extern "C" fn export_lean_alloc_small_object_core(sz: c_uint) -> *mut LeanObject {
+    debug_assert!(
+        sz > 0
+            && (sz as usize).is_multiple_of(crate::contract::OBJECT_SIZE_DELTA)
+            && (sz as usize) <= crate::contract::MAX_SMALL_OBJECT_SIZE
+    );
+    membrane::charge_small_allocation();
+    // SAFETY: sz > 0 and aligned per lean.h:512-515; the freshly allocated
+    // block is exclusively owned and at least 8 bytes so writing `m_cs_sz` is
+    // in-bounds.
+    let p = unsafe { membrane::small_alloc_raw(sz as usize) };
+    if p.is_null() {
+        internal_panic_impl("out of memory");
+    }
+    let o = p.cast::<LeanObject>();
+    // SAFETY: `o` is a freshly allocated, 8-aligned small-heap object header.
+    unsafe { (&raw mut (*o).m_cs_sz).write(sz as u16) };
+    membrane::note_alloc(o, sz as usize, 0);
+    o
+}
+
 /// `lean_alloc_small` (`lean.h:400`, SMALL_ALLOCATOR surface): raw
 /// small-heap block of `sz` bytes; OOM panics like the pin's allocator.
 // UNSAFE-LEDGER: FLN-UL-0072
@@ -323,6 +413,7 @@ pub(crate) extern "C" fn export_lean_alloc_small(sz: c_uint, slot_idx: c_uint) -
     if p.is_null() {
         internal_panic_impl("out of memory");
     }
+    membrane::note_alloc(p.cast::<LeanObject>(), sz as usize, 0);
     p.cast::<c_void>()
 }
 
@@ -331,8 +422,13 @@ pub(crate) extern "C" fn export_lean_alloc_small(sz: c_uint, slot_idx: c_uint) -
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_free_small")]
 pub(crate) extern "C" fn export_lean_free_small(p: *mut c_void) {
-    // SAFETY: p was minted by the small heap per the ABI contract.
-    unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    if matches!(
+        crate::shadow::on_free(p as usize, 0, "export.free_small"),
+        crate::shadow::FreeVerdict::Release
+    ) {
+        // SAFETY: p was minted by the small heap per the ABI contract.
+        unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    }
 }
 
 /// `lean_small_mem_size` (`lean.h:402`): usable size of a small-heap block.
@@ -345,6 +441,23 @@ pub(crate) extern "C" fn export_lean_small_mem_size(p: *mut c_void) -> c_uint {
     sz as c_uint
 }
 
+/// `mi_malloc` (mimalloc.h; membrane support): the pin's v4.36.0
+/// `lean_alloc_small_object` inline calls this directly when
+/// `sz > MI_SMALL_SIZE_MAX` (`lean.h:530`). Null on exhaustion — the C inline
+/// performs the OOM panic and writes `m_cs_sz` itself; released via `mi_free`.
+// UNSAFE-LEDGER: FLN-UL-0689
+#[allow(unsafe_code)]
+#[unsafe(export_name = "mi_malloc")]
+pub(crate) extern "C" fn export_mi_malloc(size: usize) -> *mut c_void {
+    let alloc_sz = if size == 0 { 8 } else { size };
+    // SAFETY: alloc_sz > 0; prefix-backed allocation matches `export_mi_free`.
+    let p = unsafe { membrane::small_alloc_raw(alloc_sz) };
+    if !p.is_null() {
+        membrane::note_alloc(p.cast::<LeanObject>(), alloc_sz, 0);
+    }
+    p.cast::<c_void>()
+}
+
 /// `mi_malloc_small` (mimalloc.h:126; membrane support): the pin's
 /// `LEAN_MIMALLOC` inlines call this directly (`lean.h:436-441`). Null on
 /// exhaustion — the C inline performs the OOM panic itself.
@@ -352,13 +465,14 @@ pub(crate) extern "C" fn export_lean_small_mem_size(p: *mut c_void) -> c_uint {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "mi_malloc_small")]
 pub(crate) extern "C" fn export_mi_malloc_small(size: usize) -> *mut c_void {
-    if size == 0 {
-        // malloc(0) contract: a unique releasable pointer.
-        // SAFETY: 8-byte block stands in for the zero-size allocation.
-        return unsafe { membrane::small_alloc_raw(8) }.cast::<c_void>();
+    let alloc_sz = if size == 0 { 8 } else { size };
+    // SAFETY: alloc_sz > 0 (for size == 0, an 8-byte block stands in for a
+    // unique releasable pointer per malloc(0)).
+    let p = unsafe { membrane::small_alloc_raw(alloc_sz) };
+    if !p.is_null() {
+        membrane::note_alloc(p.cast::<LeanObject>(), alloc_sz, 0);
     }
-    // SAFETY: size > 0.
-    unsafe { membrane::small_alloc_raw(size) }.cast::<c_void>()
+    p.cast::<c_void>()
 }
 
 /// `mi_free` (mimalloc.h:115; membrane support): sizeless release,
@@ -370,8 +484,13 @@ pub(crate) extern "C" fn export_mi_free(p: *mut c_void) {
     if p.is_null() {
         return;
     }
-    // SAFETY: non-null p was minted by the small heap per the ABI contract.
-    unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    if matches!(
+        crate::shadow::on_free(p as usize, 0, "export.mi_free"),
+        crate::shadow::FreeVerdict::Release
+    ) {
+        // SAFETY: non-null p was minted by the small heap per the ABI contract.
+        unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    }
 }
 
 // ---- membrane: the big heap --------------------------------------------------
@@ -387,6 +506,7 @@ pub(crate) extern "C" fn export_lean_alloc_object(sz: usize) -> *mut LeanObject 
     if o.is_null() {
         internal_panic_impl("out of memory");
     }
+    membrane::note_alloc(o, sz, 0);
     o
 }
 
@@ -2072,7 +2192,10 @@ unsafe fn closure_call(fun: *mut c_void, a: &[*mut LeanObject]) -> *mut LeanObje
                 a[13], a[14], a[15],
             ),
             0 => unreachable!("curry at arity 0 (apply.cpp lean_unreachable)"),
-            _ => t::<*mut c_void, FnN>(fun)(a.as_ptr().cast_mut()),
+            _ => {
+                let _scoped_arity = crate::vm_trampoline::ScopedFnnArity::enter(a.len());
+                t::<*mut c_void, FnN>(fun)(a.as_ptr().cast_mut())
+            }
         }
     }
 }
@@ -4153,7 +4276,7 @@ pub(crate) extern "C" fn export_lean_mk_io_user_error(msg: *mut LeanObject) -> *
 /// the process stderr remains only for a malformed non-closure field. The
 /// pin asserts the result ok and drops it;
 /// both arms here settle everything they build.
-fn dbg_eprintln(msg: &[u8]) {
+pub(crate) fn dbg_eprintln(msg: &[u8]) {
     if !crate::stdio::panic_message_via_stream(msg) {
         use std::io::Write;
         let mut err = std::io::stderr().lock();
@@ -4743,8 +4866,8 @@ pub(crate) extern "C" fn export_lean_mk_array(
 
 // -------------------------------------- 83r batch 3: the float plane
 // Float boxing (lean.h:2899-2911), the scalar predicate/bit family
-// (object.cpp:1879-1960), frexp/scaleb over the same glibc calls the pin
-// makes, and the float-array mk/data walks the boxing unlocks. The quiet-NaN
+// (object.cpp:1879-1960), frexp/scaleb over the shared deterministic
+// numerics, and the float-array mk/data walks the boxing unlocks. The quiet-NaN
 // canonicalizations use the pin's OWN bit patterns (0x7ff8... / 0x7fc00000),
 // stated there to be model-exact rather than implementation-defined.
 
@@ -4876,20 +4999,12 @@ pub(crate) extern "C" fn export_lean_float32_to_bits(d: f32) -> u32 {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_float_frexp")]
 pub(crate) extern "C" fn export_lean_float_frexp(a: f64) -> *mut LeanObject {
-    let (m, e) = crate::stdio::libm_frexp(a);
+    let (m, e) = fln_libm::frexp(a);
     // SAFETY: fresh 2-field ctor, both slots initialized before escape.
     unsafe {
         let r = object::alloc_ctor(0, 2, 0);
         object::ctor_set(r, 0, box_float(m));
-        object::ctor_set(
-            r,
-            1,
-            if a.is_finite() {
-                int_to_int_small(e)
-            } else {
-                crate::tagged::boxi(0)
-            },
-        );
+        object::ctor_set(r, 1, int_to_int_small(e));
         r
     }
 }
@@ -4898,20 +5013,12 @@ pub(crate) extern "C" fn export_lean_float_frexp(a: f64) -> *mut LeanObject {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_float32_frexp")]
 pub(crate) extern "C" fn export_lean_float32_frexp(a: f32) -> *mut LeanObject {
-    let (m, e) = crate::stdio::libm_frexpf(a);
+    let (m, e) = fln_libm::f32::frexp(a);
     // SAFETY: fresh 2-field ctor, both slots initialized before escape.
     unsafe {
         let r = object::alloc_ctor(0, 2, 0);
         object::ctor_set(r, 0, box_float32(m));
-        object::ctor_set(
-            r,
-            1,
-            if a.is_finite() {
-                int_to_int_small(e)
-            } else {
-                crate::tagged::boxi(0)
-            },
-        );
+        object::ctor_set(r, 1, int_to_int_small(e));
         r
     }
 }
@@ -4925,7 +5032,7 @@ pub(crate) extern "C" fn export_lean_float32_frexp(a: f32) -> *mut LeanObject {
 pub(crate) extern "C" fn export_lean_float_scaleb(a: f64, b: *mut LeanObject) -> f64 {
     // SAFETY: b borrowed per the b_obj_arg contract.
     match unsafe { int_scalar_or_sign(b) } {
-        Ok(n) => crate::stdio::libm_scalbn(a, n),
+        Ok(n) => fln_libm::scalbn(a, n),
         Err(neg) => {
             if a == 0.0 || neg {
                 0.0
@@ -4942,7 +5049,7 @@ pub(crate) extern "C" fn export_lean_float_scaleb(a: f64, b: *mut LeanObject) ->
 pub(crate) extern "C" fn export_lean_float32_scaleb(a: f32, b: *mut LeanObject) -> f32 {
     // SAFETY: b borrowed per the b_obj_arg contract.
     match unsafe { int_scalar_or_sign(b) } {
-        Ok(n) => crate::stdio::libm_scalbnf(a, n),
+        Ok(n) => fln_libm::f32::scalbn(a, n),
         Err(neg) => {
             if a == 0.0 || neg {
                 0.0
@@ -5271,19 +5378,15 @@ pub(crate) extern "C" fn export_lean_int_big_emod(
     }
 }
 
-/// `lean_int_big_eq` (`object.cpp:1772-1783`): mixed scalar/mpz arms are
-/// unequal by the normalized representation invariant.
+/// `lean_int_big_eq` (`object.cpp:1772-1783`): compares by value across both
+/// scalar and mpz representations, matching `lean_int_big_le` and
+/// `lean_int_big_lt`.
 // UNSAFE-LEDGER: FLN-UL-0550
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_int_big_eq")]
 pub(crate) extern "C" fn export_lean_int_big_eq(a1: *mut LeanObject, a2: *mut LeanObject) -> bool {
     // SAFETY: borrowed live Int operands.
-    unsafe {
-        if is_scalar(a1) || is_scalar(a2) {
-            return false;
-        }
-        with_int_view(a1, |left| with_int_view(a2, |right| left.beq(right)))
-    }
+    unsafe { with_int_view(a1, |left| with_int_view(a2, |right| left.beq(right))) }
 }
 
 /// `lean_int_big_le` (`object.cpp:1785-1795`).
@@ -5524,6 +5627,18 @@ pub(crate) extern "C" fn export_lean_string_memcmp(
         );
         u8::from(b1[l..l + n] == b2[r..r + n])
     }
+}
+
+/// `lean_string_push_cold` (`lean.h:1477`, `object.cpp:2156-2165`): slow path
+/// of the v4.36.0 inlined `lean_string_push` (non-exclusive or growth arm).
+// UNSAFE-LEDGER: FLN-UL-0690
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_string_push_cold")]
+pub(crate) extern "C" fn export_lean_string_push_cold(
+    s: *mut LeanObject,
+    c: u32,
+) -> *mut LeanObject {
+    export_lean_string_push(s, c)
 }
 
 /// `lean_string_push` (`object.cpp:2066-2082`): the shared arm allocates at
@@ -6201,4 +6316,247 @@ pub(crate) extern "C" fn export_lean_io_allocprof(
     };
     dbg_eprintln(text.as_bytes());
     r
+}
+
+// ---------------------------------------------------------------------------
+// Single-source-of-truth ABI arithmetic dispatch (bead franken_lean-z8j.1.24).
+//
+// Matches `lean.h`'s inline scalar fast paths and delegates every non-scalar
+// or overflowing operand directly to the exported `export_lean_nat_*` and
+// `export_lean_int_big_*` functions above so VM and ABI share one canonical
+// implementation per operation.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn nat_add_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let sum = crate::tagged::unbox(a).wrapping_add(crate::tagged::unbox(b));
+        if sum <= crate::tagged::MAX_SMALL_NAT {
+            return crate::tagged::boxi(sum);
+        }
+    }
+    export_lean_nat_big_add(a, b)
+}
+
+pub(crate) fn nat_sub_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(
+            crate::tagged::unbox(a).saturating_sub(crate::tagged::unbox(b)),
+        );
+    }
+    export_lean_nat_big_sub(a, b)
+}
+
+pub(crate) fn nat_mul_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let ua = crate::tagged::unbox(a);
+        let ub = crate::tagged::unbox(b);
+        if let Some(prod) = ua.checked_mul(ub)
+            && prod <= crate::tagged::MAX_SMALL_NAT
+        {
+            return crate::tagged::boxi(prod);
+        }
+        return export_lean_nat_overflow_mul(ua, ub);
+    }
+    export_lean_nat_big_mul(a, b)
+}
+
+pub(crate) fn nat_div_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(
+            crate::tagged::unbox(a)
+                .checked_div(crate::tagged::unbox(b))
+                .unwrap_or(0),
+        );
+    }
+    export_lean_nat_big_div(a, b)
+}
+
+pub(crate) fn nat_mod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let ua = crate::tagged::unbox(a);
+        return crate::tagged::boxi(ua.checked_rem(crate::tagged::unbox(b)).unwrap_or(ua));
+    }
+    export_lean_nat_big_mod(a, b)
+}
+
+pub(crate) fn nat_eq_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return a == b;
+    }
+    export_lean_nat_big_eq(a, b)
+}
+
+pub(crate) fn nat_le_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::unbox(a) <= crate::tagged::unbox(b);
+    }
+    export_lean_nat_big_le(a, b)
+}
+
+pub(crate) fn nat_lt_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::unbox(a) < crate::tagged::unbox(b);
+    }
+    export_lean_nat_big_lt(a, b)
+}
+
+pub(crate) fn nat_land_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) & crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_land(a, b)
+}
+
+pub(crate) fn nat_lor_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) | crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_lor(a, b)
+}
+
+pub(crate) fn nat_xor_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) ^ crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_xor(a, b)
+}
+
+pub(crate) fn nat_shiftr_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let shift = crate::tagged::unbox(b);
+        return crate::tagged::boxi(if shift >= usize::BITS as usize {
+            0
+        } else {
+            crate::tagged::unbox(a) >> shift
+        });
+    }
+    export_lean_nat_big_shiftr(a, b)
+}
+
+pub(crate) fn int_add_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let sum = scalar_to_int(a) + scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&sum) {
+            return box_small_int(sum);
+        }
+    }
+    export_lean_int_big_add(a, b)
+}
+
+pub(crate) fn int_sub_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let diff = scalar_to_int(a) - scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&diff) {
+            return box_small_int(diff);
+        }
+    }
+    export_lean_int_big_sub(a, b)
+}
+
+pub(crate) fn int_mul_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let prod = scalar_to_int(a) * scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&prod) {
+            return box_small_int(prod);
+        }
+    }
+    export_lean_int_big_mul(a, b)
+}
+
+pub(crate) fn int_neg_abi(a: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) {
+        let neg = -scalar_to_int(a);
+        if (small_int_min()..=small_int_max()).contains(&neg) {
+            return box_small_int(neg);
+        }
+    }
+    export_lean_int_big_neg(a)
+}
+
+pub(crate) fn int_div_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(0);
+        }
+        let q = scalar_to_int(a) / rhs;
+        if (small_int_min()..=small_int_max()).contains(&q) {
+            return box_small_int(q);
+        }
+    }
+    export_lean_int_big_div(a, b)
+}
+
+pub(crate) fn int_mod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        return box_small_int(if rhs == 0 { lhs } else { lhs % rhs });
+    }
+    export_lean_int_big_mod(a, b)
+}
+
+pub(crate) fn int_ediv_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(0);
+        }
+        let mut q = lhs / rhs;
+        let r = lhs % rhs;
+        if r < 0 {
+            q = if rhs > 0 { q - 1 } else { q + 1 };
+        }
+        if (small_int_min()..=small_int_max()).contains(&q) {
+            return box_small_int(q);
+        }
+    }
+    export_lean_int_big_ediv(a, b)
+}
+
+pub(crate) fn int_emod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(lhs);
+        }
+        let mut r = lhs % rhs;
+        if r < 0 {
+            r += rhs.abs();
+        }
+        if (small_int_min()..=small_int_max()).contains(&r) {
+            return box_small_int(r);
+        }
+    }
+    export_lean_int_big_emod(a, b)
+}
+
+pub(crate) fn int_eq_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) == scalar_to_int(b);
+    }
+    export_lean_int_big_eq(a, b)
+}
+
+pub(crate) fn int_le_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) <= scalar_to_int(b);
+    }
+    export_lean_int_big_le(a, b)
+}
+
+pub(crate) fn int_lt_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) < scalar_to_int(b);
+    }
+    export_lean_int_big_lt(a, b)
+}
+
+pub(crate) fn int_nonneg_abi(a: *mut LeanObject) -> bool {
+    if is_scalar(a) {
+        return scalar_to_int(a) >= 0;
+    }
+    export_lean_int_big_nonneg(a)
 }

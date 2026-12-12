@@ -19,8 +19,10 @@ use fln_core::expr::{BinderInfo, Expr, ExprNode, Literal, MVarId, NatLit};
 use fln_core::level::{LMVarId, Level};
 use fln_core::name::Name;
 use fln_core::options::{DataValue, KVMap, SyntaxHandle};
-use fln_rt::convert::{Conversion, ConvertError, INJECT_DECL, PROJECT_DECL, inject_expr};
-use fln_rt::native_heap::NativeHeap;
+use fln_rt::convert::{
+    Conversion, ConvertError, ExprConstructor, INJECT_DECL, PROJECT_DECL, inject_expr, inject_level,
+};
+use fln_rt::native_heap::{HeapError, NativeHeap};
 use fln_unsafe_abi::handle::Obj;
 
 fn name_component_count(name: &Name) -> usize {
@@ -64,6 +66,262 @@ fn a_conversion_dropped_without_projecting_allocates_nothing() {
         0,
         "laziness: no inspection, no projection, no allocation"
     );
+}
+
+#[test]
+fn projection_into_a_closed_heap_returns_a_typed_error_and_remains_reusable() {
+    let input = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]);
+    let mut closed = NativeHeap::new();
+    closed.close();
+    let mut conversion = Conversion::new();
+    let error = conversion
+        .project_expr(&mut closed, &input)
+        .expect_err("a closed destination must refuse projection");
+    assert_eq!(
+        std::error::Error::source(&error).and_then(|source| source.downcast_ref::<HeapError>()),
+        Some(&HeapError::Closed)
+    );
+    assert!(closed.is_closed());
+    assert_eq!(closed.live(), 0);
+    let mut fresh = NativeHeap::new();
+    let recovered = conversion.project_expr(&mut fresh, &input).unwrap();
+    assert_eq!(fresh.get(recovered).unwrap(), &Expr::bvar(0).unwrap());
+    assert_eq!(fresh.live(), 1);
+}
+
+#[test]
+fn standalone_levels_round_trip_without_normalizing_and_share_the_scope_budget() {
+    let mut source = NativeHeap::new();
+    let level = Level::max(Level::zero(), Level::one()).unwrap();
+    let handle = source.alloc(level.clone());
+    let object = inject_level(&source, handle).unwrap();
+    let mut target = NativeHeap::new();
+    let mut conversion = Conversion::with_node_budget(6);
+    let first = conversion.project_level(&mut target, &object).unwrap();
+    let second = conversion.project_level(&mut target, &object).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(target.get(first).unwrap(), &level);
+    assert_ne!(target.get(first).unwrap(), &Level::one());
+    assert_eq!((conversion.projected(), conversion.dedup_hits()), (2, 1));
+    assert!(matches!(
+        conversion.project_level(&mut target, &Obj::mk_nat(0)),
+        Err(ConvertError::NodeBudgetExhausted {
+            family: "level",
+            visited: 7,
+            budget: 6,
+        })
+    ));
+    assert_eq!(target.live(), 1, "a resource stop publishes no new handle");
+
+    let mut closed = NativeHeap::new();
+    closed.close();
+    assert!(matches!(
+        Conversion::new().project_level(&mut closed, &object),
+        Err(ConvertError::NativeHeap(HeapError::Closed))
+    ));
+    assert!(matches!(
+        inject_level(&closed, first),
+        Err(ConvertError::NativeHeap(_))
+    ));
+}
+
+#[test]
+fn node_limits_stop_descent_before_unvisited_malformed_descendants() {
+    // A postorder-only budget reaches the unknown leaf before charging any
+    // ancestor. Charging first entry must instead stop at the ninth node.
+    let mut expression = Obj::mk_ctor(99, Vec::new(), &[]);
+    let mut level = Obj::mk_ctor(99, Vec::new(), &[]);
+    for _ in 0..400 {
+        expression = Obj::mk_ctor(
+            5,
+            vec![Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]), expression],
+            &[],
+        );
+        level = Obj::mk_ctor(1, vec![level], &[]);
+    }
+    let mut heap = NativeHeap::new();
+    assert!(matches!(
+        Conversion::with_node_budget(8).project_expr(&mut heap, &expression),
+        Err(ConvertError::NodeBudgetExhausted {
+            family: "expr",
+            visited: 9,
+            budget: 8,
+        })
+    ));
+    assert!(matches!(
+        Conversion::with_node_budget(8).project_level(&mut heap, &level),
+        Err(ConvertError::NodeBudgetExhausted {
+            family: "level",
+            visited: 9,
+            budget: 8,
+        })
+    ));
+    assert!(matches!(
+        Conversion::new().project_expr(&mut heap, &expression),
+        Err(ConvertError::UnsupportedConstructor {
+            family: "expr",
+            tag: 99
+        })
+    ));
+    assert!(matches!(
+        Conversion::new().project_level(&mut heap, &level),
+        Err(ConvertError::UnsupportedConstructor {
+            family: "level",
+            tag: 99
+        })
+    ));
+    assert_eq!(
+        heap.live(),
+        0,
+        "neither resource nor malformed stops publish handles"
+    );
+}
+
+#[test]
+fn first_entry_accounting_counts_shared_expr_nodes_once() {
+    let child = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]);
+    let root = Obj::mk_ctor(5, vec![child.clone_ref(), child.clone_ref()], &[]);
+    let mut heap = NativeHeap::new();
+    let mut conversion = Conversion::with_node_budget(2);
+    let handle = conversion.project_expr(&mut heap, &root).unwrap();
+    assert_eq!(
+        heap.get(handle).unwrap(),
+        &Expr::app(Expr::bvar(0).unwrap(), Expr::bvar(0).unwrap())
+    );
+    assert!(matches!(
+        conversion.project_expr(&mut heap, &child),
+        Err(ConvertError::NodeBudgetExhausted {
+            family: "expr",
+            visited: 3,
+            budget: 2
+        })
+    ));
+    assert_eq!(heap.live(), 1);
+}
+
+#[test]
+fn string_payload_budget_is_aggregate_and_publishes_no_partial_handle() {
+    let text = "λ\0🙂";
+    let literal = Obj::mk_ctor(1, vec![Obj::mk_string(text)], &[]);
+    let expression = Obj::mk_ctor(9, vec![literal.clone_ref()], &[]);
+    let level = Obj::mk_ctor(4, vec![mk_name(&[text])], &[]);
+    let mut heap = NativeHeap::new();
+    let mut too_small = Conversion::with_budgets(100, text.len() - 1);
+    assert!(matches!(
+        too_small.project_expr(&mut heap, &expression),
+        Err(ConvertError::ByteBudgetExhausted {
+            family: "string",
+            visited: 7,
+            budget: 6
+        })
+    ));
+    assert_eq!(heap.live(), 0);
+    assert!(matches!(
+        Conversion::with_budgets(100, text.len() - 1).project_level(&mut heap, &level),
+        Err(ConvertError::ByteBudgetExhausted {
+            family: "string",
+            visited: 7,
+            budget: 6
+        })
+    ));
+    assert_eq!(heap.live(), 0);
+
+    let mut shared = Conversion::with_budgets(100, text.len());
+    let first = shared.project_expr(&mut heap, &expression).unwrap();
+    assert!(matches!(
+        shared.project_level(&mut heap, &level),
+        Err(ConvertError::ByteBudgetExhausted {
+            family: "string",
+            visited: 14,
+            budget: 7
+        })
+    ));
+    assert_eq!(
+        heap.live(),
+        1,
+        "a later exhausted projection preserves earlier handles"
+    );
+    assert_eq!(
+        heap.get(first).unwrap(),
+        &Expr::lit(Literal::Str(text.to_owned()))
+    );
+    let repaired = Conversion::with_budgets(100, text.len())
+        .project_level(&mut heap, &level)
+        .unwrap();
+    assert_eq!(
+        heap.get(repaired).unwrap(),
+        &Level::param(Name::str(Name::anonymous(), text))
+    );
+}
+
+#[test]
+fn natural_literal_limb_copies_share_the_string_byte_allowance() {
+    let literal = Obj::mk_ctor(0, vec![Obj::mk_mpz(&[7, 1], false)], &[]);
+    let expression = Obj::mk_ctor(9, vec![literal.clone_ref()], &[]);
+    let mut heap = NativeHeap::new();
+    assert!(matches!(
+        Conversion::with_budgets(100, 15).project_expr(&mut heap, &expression),
+        Err(ConvertError::ByteBudgetExhausted {
+            family: "literal",
+            visited: 16,
+            budget: 15
+        })
+    ));
+    assert_eq!(heap.live(), 0);
+    let string = Obj::mk_ctor(1, vec![Obj::mk_string("x")], &[]);
+    let mut shared = Conversion::with_budgets(100, 16);
+    assert_eq!(
+        shared.project_literal(&string).unwrap(),
+        Literal::Str("x".to_owned())
+    );
+    assert!(matches!(
+        shared.project_literal(&literal),
+        Err(ConvertError::ByteBudgetExhausted {
+            family: "literal",
+            visited: 17,
+            budget: 16
+        })
+    ));
+    let handle = Conversion::with_budgets(100, 16)
+        .project_expr(&mut heap, &expression)
+        .unwrap();
+    assert_eq!(
+        heap.get(handle).unwrap(),
+        &Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![7, 1])))
+    );
+}
+
+#[test]
+fn injection_preserves_foreign_stale_and_closed_native_handle_causes() {
+    let mut heap = NativeHeap::new();
+    let handle = heap.alloc(Expr::bvar(0).unwrap());
+    let other = NativeHeap::new();
+    let foreign = inject_expr(&other, handle)
+        .err()
+        .expect("a foreign handle must refuse");
+    assert_eq!(
+        std::error::Error::source(&foreign).and_then(|source| source.downcast_ref::<HeapError>()),
+        Some(&HeapError::WrongHeap)
+    );
+    assert_eq!(heap.live(), 1);
+    heap.free(handle).unwrap();
+    let stale = inject_expr(&heap, handle)
+        .err()
+        .expect("a stale handle must refuse");
+    assert_eq!(
+        std::error::Error::source(&stale).and_then(|source| source.downcast_ref::<HeapError>()),
+        Some(&HeapError::StaleHandle)
+    );
+    let current = heap.alloc(Expr::bvar(1).unwrap());
+    heap.close();
+    let closed = inject_expr(&heap, current)
+        .err()
+        .expect("a closed heap must refuse");
+    assert_eq!(
+        std::error::Error::source(&closed).and_then(|source| source.downcast_ref::<HeapError>()),
+        Some(&HeapError::Closed)
+    );
+    assert_eq!(heap.live(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +515,105 @@ fn a_shared_subgraph_projects_once_across_separate_conversions() {
         "the dedup is the heap's interning, so it survives the conversion scope"
     );
     assert_eq!(heap.live(), 1);
+}
+
+#[test]
+fn colliding_expression_hashes_preserve_full_identity_across_the_membrane() {
+    let mut original = NativeHeap::new();
+    let mut projected = NativeHeap::new();
+    let name = |label| Name::from_components([label]);
+    let lambda = |label, info| {
+        Expr::lam(
+            name(label),
+            Expr::sort(Level::one()),
+            Expr::bvar(0).unwrap(),
+            info,
+        )
+    };
+    let families = [
+        vec![
+            lambda("x", BinderInfo::Default),
+            lambda("y", BinderInfo::Default),
+            lambda("x", BinderInfo::Implicit),
+            Expr::forall_e(
+                name("x"),
+                Expr::sort(Level::one()),
+                Expr::bvar(0).unwrap(),
+                BinderInfo::Default,
+            ),
+        ],
+        vec![
+            Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![7, 1]))),
+            Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![7, 2]))),
+        ],
+        vec![
+            Expr::let_e(
+                name("x"),
+                Expr::sort(Level::one()),
+                Expr::sort(Level::zero()),
+                Expr::bvar(0).unwrap(),
+                false,
+            ),
+            Expr::let_e(
+                name("y"),
+                Expr::sort(Level::one()),
+                Expr::sort(Level::zero()),
+                Expr::bvar(0).unwrap(),
+                false,
+            ),
+            Expr::let_e(
+                name("x"),
+                Expr::sort(Level::one()),
+                Expr::sort(Level::zero()),
+                Expr::bvar(0).unwrap(),
+                true,
+            ),
+        ],
+        vec![
+            Expr::mdata(
+                KVMap::from_entries(vec![(name("k"), DataValue::OfNat(1))]),
+                lambda("x", BinderInfo::Default),
+            ),
+            Expr::mdata(
+                KVMap::from_entries(vec![(name("k"), DataValue::OfNat(2))]),
+                lambda("x", BinderInfo::Default),
+            ),
+        ],
+    ];
+    for family in families {
+        let mut handles = Vec::new();
+        for expr in &family {
+            assert_eq!(
+                expr.hash(),
+                family[0].hash(),
+                "real, not mocked, hash collision"
+            );
+            let handle = original.alloc(expr.clone());
+            let object = inject_expr(&original, handle).unwrap();
+            let native = Conversion::new()
+                .project_expr(&mut projected, &object)
+                .unwrap();
+            assert_eq!(projected.get(native).unwrap(), expr);
+            assert!(
+                !handles.contains(&native),
+                "distinct colliding expressions fused"
+            );
+            handles.push(native);
+        }
+        // Revisit every value after all collisions, in reverse order and with
+        // newly allocated foreign graphs. Identity must not depend on the last
+        // colliding value that happened to cross the membrane.
+        let live = projected.live();
+        for (expr, expected) in family.iter().zip(&handles).rev() {
+            let handle = original.alloc(expr.clone());
+            let object = inject_expr(&original, handle).unwrap();
+            let actual = Conversion::new()
+                .project_expr(&mut projected, &object)
+                .unwrap();
+            assert_eq!(actual, *expected);
+        }
+        assert_eq!(projected.live(), live);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +855,203 @@ fn a_short_constructor_is_malformed_not_a_panic() {
             );
         }
         other => panic!("a 0-field app must be malformed, got {other:?}"),
+    }
+}
+
+fn with_extra_constructor_field(object: &Obj) -> Obj {
+    let header = object.header();
+    let mut fields: Vec<_> = (0..usize::from(header.other))
+        .map(|index| object.ctor_child(index))
+        .collect();
+    fields.push(Obj::mk_nat(0));
+    let mut scalars = Vec::new();
+    for offset in (usize::from(header.other) * 8..usize::from(header.cs_sz) - 8).step_by(8) {
+        scalars.extend_from_slice(&object.ctor_scalar_u64(offset).to_le_bytes());
+    }
+    Obj::mk_ctor(header.tag, fields, &scalars)
+}
+
+fn assert_surplus_fields_refused(input: &Obj, family: &str) {
+    let mut heap = NativeHeap::new();
+    let result = Conversion::new().project_expr(&mut heap, input);
+    assert!(
+        matches!(result, Err(ConvertError::MalformedCompat { family: actual, .. }) if actual == family),
+        "surplus {family} fields must be refused, got {result:?}"
+    );
+    assert_eq!(
+        heap.live(),
+        0,
+        "a malformed graph must publish no native term"
+    );
+}
+
+#[test]
+fn expression_constructors_with_extra_fields_are_malformed() {
+    let zero = Expr::bvar(0).unwrap();
+    let sort = Expr::sort(Level::zero());
+    for expression in [
+        zero.clone(),
+        Expr::fvar(fln_core::expr::FVarId(Name::from_components(["x"]))),
+        Expr::mvar(MVarId(Name::from_components(["m"]))),
+        sort.clone(),
+        Expr::const_(Name::from_components(["f"]), Vec::new()),
+        Expr::app(zero.clone(), zero.clone()),
+        Expr::lam(
+            Name::anonymous(),
+            sort.clone(),
+            zero.clone(),
+            BinderInfo::Default,
+        ),
+        Expr::forall_e(
+            Name::anonymous(),
+            sort.clone(),
+            zero.clone(),
+            BinderInfo::Default,
+        ),
+        Expr::let_e(Name::anonymous(), sort, zero.clone(), zero.clone(), false),
+        Expr::lit(Literal::Nat(NatLit::from_u64(7))),
+        Expr::mdata(KVMap::new(), zero.clone()),
+        Expr::proj(Name::from_components(["S"]), 0, zero),
+    ] {
+        let mut heap = NativeHeap::new();
+        let handle = heap.alloc(expression.clone());
+        let object = inject_expr(&heap, handle).unwrap();
+        let projected = Conversion::new().project_expr(&mut heap, &object).unwrap();
+        assert_eq!(heap.get(projected).unwrap(), &expression);
+        assert_surplus_fields_refused(&with_extra_constructor_field(&object), "expr");
+    }
+}
+
+#[test]
+fn name_constructors_with_extra_fields_are_malformed() {
+    for object in [
+        Obj::mk_ctor(0, Vec::new(), &[]),
+        fln_rt::convert::inject_name(&Name::from_components(["x"])),
+        fln_rt::convert::inject_name(&Name::num(Name::anonymous(), 7)),
+    ] {
+        Conversion::new().project_name(&object).unwrap();
+        let malformed = with_extra_constructor_field(&object);
+        let input = Obj::mk_ctor(4, vec![malformed, Obj::mk_nat(0)], &[]);
+        assert_surplus_fields_refused(&input, "name");
+    }
+}
+
+#[test]
+fn level_constructors_with_extra_fields_are_malformed() {
+    let parameter = Level::param(Name::from_components(["u"]));
+    for level in [
+        Level::zero(),
+        Level::zero().succ().unwrap(),
+        Level::max(parameter.clone(), Level::one()).unwrap(),
+        Level::imax(parameter, Level::one()).unwrap(),
+        Level::param(Name::from_components(["v"])),
+        Level::mvar(LMVarId(Name::from_components(["m"]))),
+    ] {
+        let expression = Expr::sort(level.clone());
+        let mut heap = NativeHeap::new();
+        let handle = heap.alloc(expression.clone());
+        let object = inject_expr(&heap, handle).unwrap();
+        let projected = Conversion::new().project_expr(&mut heap, &object).unwrap();
+        assert_eq!(heap.get(projected).unwrap(), &expression);
+        let encoded = if level.is_zero() {
+            Obj::mk_ctor(0, Vec::new(), &[])
+        } else {
+            object.ctor_child(0)
+        };
+        let input = Obj::mk_ctor(3, vec![with_extra_constructor_field(&encoded)], &[]);
+        assert_surplus_fields_refused(&input, "level");
+    }
+}
+
+#[test]
+fn literal_constructors_with_extra_fields_are_malformed() {
+    for literal in [Literal::Nat(NatLit::from_u64(7)), Literal::Str("λ".into())] {
+        let mut heap = NativeHeap::new();
+        let expression = Expr::lit(literal);
+        let handle = heap.alloc(expression.clone());
+        let object = inject_expr(&heap, handle).unwrap();
+        let projected = Conversion::new().project_expr(&mut heap, &object).unwrap();
+        assert_eq!(heap.get(projected).unwrap(), &expression);
+        let literal = with_extra_constructor_field(&object.ctor_child(0));
+        assert!(matches!(
+            Conversion::new().project_literal(&literal),
+            Err(ConvertError::MalformedCompat {
+                family: "literal",
+                ..
+            })
+        ));
+        assert_surplus_fields_refused(
+            &Obj::mk_ctor(object.header().tag, vec![literal], &[]),
+            "literal",
+        );
+    }
+}
+
+#[test]
+fn data_value_constructors_with_extra_fields_are_malformed() {
+    let key = Name::from_components(["key"]);
+    for value in [
+        DataValue::OfString("λ".into()),
+        DataValue::OfBool(true),
+        DataValue::OfName(Name::from_components(["value"])),
+        DataValue::OfNat(7),
+        DataValue::OfInt(-3),
+        DataValue::OfSyntax(SyntaxHandle(9)),
+    ] {
+        let expression = Expr::mdata(
+            KVMap::from_entries(vec![(key.clone(), value)]),
+            Expr::bvar(0).unwrap(),
+        );
+        let mut heap = NativeHeap::new();
+        let handle = heap.alloc(expression.clone());
+        let object = inject_expr(&heap, handle).unwrap();
+        let projected = Conversion::new().project_expr(&mut heap, &object).unwrap();
+        assert_eq!(heap.get(projected).unwrap(), &expression);
+        let entries = object.ctor_child(0);
+        let pair = entries.ctor_child(0);
+        let value = with_extra_constructor_field(&pair.ctor_child(1));
+        let pair = Obj::mk_ctor(0, vec![pair.ctor_child(0), value], &[]);
+        let entries = Obj::mk_ctor(1, vec![pair, entries.ctor_child(1)], &[]);
+        let input = Obj::mk_ctor(
+            object.header().tag,
+            vec![entries, object.ctor_child(1)],
+            &[],
+        );
+        assert_surplus_fields_refused(&input, "data-value");
+    }
+}
+
+#[test]
+fn list_constructors_with_extra_fields_are_malformed() {
+    let pair = Obj::mk_ctor(
+        0,
+        vec![
+            mk_name(&["key"]),
+            Obj::mk_ctor(3, vec![Obj::mk_nat(7)], &[]),
+        ],
+        &[],
+    );
+    for (family, head) in [("level-list", Obj::mk_nat(0)), ("kvmap", pair)] {
+        for list in [
+            Obj::mk_ctor(0, Vec::new(), &[]),
+            Obj::mk_ctor(1, vec![head.clone_ref(), Obj::mk_nat(0)], &[]),
+        ] {
+            let wrap = |list| {
+                if family == "level-list" {
+                    Obj::mk_ctor(4, vec![mk_name(&["f"]), list], &[])
+                } else {
+                    Obj::mk_ctor(
+                        10,
+                        vec![list, Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[])],
+                        &[],
+                    )
+                }
+            };
+            Conversion::new()
+                .project_expr(&mut NativeHeap::new(), &wrap(list.clone_ref()))
+                .unwrap();
+            assert_surplus_fields_refused(&wrap(with_extra_constructor_field(&list)), family);
+        }
     }
 }
 
@@ -963,6 +1517,73 @@ fn project_reuses_a_shared_expr_child() {
 }
 
 #[test]
+fn project_does_not_mistake_a_queued_sibling_for_an_expr_ancestor() {
+    for nested_on_right in [false, true] {
+        let shared = Expr::bvar(0).unwrap();
+        let nested = Expr::app(shared.clone(), Expr::bvar(1).unwrap());
+        let expected = if nested_on_right {
+            Expr::app(shared, nested)
+        } else {
+            Expr::app(nested, shared)
+        };
+        let mut heap = NativeHeap::new();
+        let original = heap.alloc(expected.clone());
+        let input = inject_expr(&heap, original).unwrap();
+        let (shared, nested) = if nested_on_right {
+            (input.ctor_child(0), input.ctor_child(1))
+        } else {
+            (input.ctor_child(1), input.ctor_child(0))
+        };
+        assert_eq!(
+            shared.identity_token(),
+            nested.ctor_child(0).identity_token()
+        );
+        let restored = Conversion::new()
+            .project_expr(&mut heap, &input)
+            .expect("a shared sibling reached through a descendant is not a cycle");
+        assert_eq!(heap.get(restored).unwrap(), &expected);
+    }
+}
+
+#[test]
+fn project_does_not_mistake_a_queued_sibling_for_a_level_ancestor() {
+    for imax in [false, true] {
+        for nested_on_right in [false, true] {
+            let shared = Level::zero().succ().unwrap();
+            let nested = shared.clone().succ().unwrap();
+            let (left, right) = if nested_on_right {
+                (shared, nested)
+            } else {
+                (nested, shared)
+            };
+            let level = if imax {
+                Level::imax(left, right).unwrap()
+            } else {
+                Level::max(left, right).unwrap()
+            };
+            let expected = Expr::sort(level);
+            let mut heap = NativeHeap::new();
+            let original = heap.alloc(expected.clone());
+            let input = inject_expr(&heap, original).unwrap();
+            let level = input.ctor_child(0);
+            let (shared, nested) = if nested_on_right {
+                (level.ctor_child(0), level.ctor_child(1))
+            } else {
+                (level.ctor_child(1), level.ctor_child(0))
+            };
+            assert_eq!(
+                shared.identity_token(),
+                nested.ctor_child(0).identity_token()
+            );
+            let restored = Conversion::new()
+                .project_expr(&mut heap, &input)
+                .expect("a shared sibling reached through a successor is not a cycle");
+            assert_eq!(heap.get(restored).unwrap(), &expected);
+        }
+    }
+}
+
+#[test]
 fn inject_walks_a_long_app_nest_without_a_stack_fault() {
     let mut expr = Expr::bvar(0).expect("packs");
     for _ in 0..400 {
@@ -980,6 +1601,262 @@ fn inject_walks_a_long_app_nest_without_a_stack_fault() {
 // ---------------------------------------------------------------------------
 // The declarations and the membrane tripwire
 // ---------------------------------------------------------------------------
+
+#[test]
+fn checked_expression_rebuild_preserves_identity_fields_and_recomputes_data() {
+    let name = Name::num(Name::from_components(["binder"]), 19);
+    let leaf = Expr::bvar(0).unwrap();
+    let other = Expr::bvar(3).unwrap();
+    let replacement = Expr::bvar(8).unwrap();
+    let metadata = KVMap::from_entries(vec![
+        (name.clone(), DataValue::OfString("first".into())),
+        (name.clone(), DataValue::OfNat(7)),
+    ]);
+    let cases = vec![
+        (
+            Expr::app(leaf.clone(), other.clone()),
+            Expr::app(replacement.clone(), other.clone()),
+            vec![0, 1],
+        ),
+        (
+            Expr::lam(
+                name.clone(),
+                leaf.clone(),
+                other.clone(),
+                BinderInfo::InstImplicit,
+            ),
+            Expr::lam(
+                name.clone(),
+                replacement.clone(),
+                other.clone(),
+                BinderInfo::InstImplicit,
+            ),
+            vec![1, 2],
+        ),
+        (
+            Expr::forall_e(
+                name.clone(),
+                leaf.clone(),
+                other.clone(),
+                BinderInfo::StrictImplicit,
+            ),
+            Expr::forall_e(
+                name.clone(),
+                replacement.clone(),
+                other.clone(),
+                BinderInfo::StrictImplicit,
+            ),
+            vec![1, 2],
+        ),
+        (
+            Expr::let_e(
+                name.clone(),
+                leaf.clone(),
+                other.clone(),
+                leaf.clone(),
+                true,
+            ),
+            Expr::let_e(
+                name.clone(),
+                replacement.clone(),
+                other.clone(),
+                leaf.clone(),
+                true,
+            ),
+            vec![1, 2, 3],
+        ),
+        (
+            Expr::mdata(metadata.clone(), leaf.clone()),
+            Expr::mdata(metadata, replacement.clone()),
+            vec![1],
+        ),
+        (
+            Expr::proj(name, 987, leaf),
+            Expr::proj(
+                Name::num(Name::from_components(["binder"]), 19),
+                987,
+                replacement.clone(),
+            ),
+            vec![2],
+        ),
+    ];
+    let mut heap = NativeHeap::new();
+    let replacement_handle = heap.alloc(replacement);
+    let replacement_object = inject_expr(&heap, replacement_handle).unwrap();
+    for (original, expected, slots) in cases {
+        let handle = heap.alloc(original);
+        let original_object = inject_expr(&heap, handle).unwrap();
+        let mut scope = Conversion::new();
+        let checked = scope.check_expr(&original_object).unwrap();
+        let mut children = checked.children().unwrap();
+        assert_eq!(children.len(), slots.len());
+        for (child, &slot) in children.iter().zip(&slots) {
+            assert_eq!(
+                child.object().identity_token(),
+                original_object
+                    .try_ctor_child(slot)
+                    .unwrap()
+                    .identity_token()
+            );
+        }
+        let unchanged = scope.rebuild_expr(&checked, &children).unwrap();
+        assert_eq!(
+            unchanged.object().identity_token(),
+            original_object.identity_token()
+        );
+        children[0] = scope.check_expr(&replacement_object).unwrap();
+        let changed = scope.rebuild_expr(&checked, &children).unwrap();
+        assert_ne!(
+            changed.object().identity_token(),
+            original_object.identity_token()
+        );
+        assert_eq!(changed.expression(), &expected);
+        assert_eq!(
+            changed
+                .object()
+                .try_ctor_child(slots[0])
+                .unwrap()
+                .identity_token(),
+            replacement_object.identity_token()
+        );
+        for slot in 0..usize::from(original_object.header().other) {
+            if slot != slots[0] {
+                assert_eq!(
+                    changed
+                        .object()
+                        .try_ctor_child(slot)
+                        .unwrap()
+                        .identity_token(),
+                    original_object
+                        .try_ctor_child(slot)
+                        .unwrap()
+                        .identity_token(),
+                    "all untouched fields retain the original carrier"
+                );
+            }
+        }
+        let mut verification = NativeHeap::new();
+        let projected = Conversion::new()
+            .project_expr(&mut verification, changed.object())
+            .unwrap();
+        assert_eq!(verification.get(projected).unwrap(), &expected);
+        assert!(matches!(
+            scope.rebuild_expr(&checked, &[]),
+            Err(ConvertError::MalformedCompat { family: "expr", .. })
+        ));
+    }
+}
+
+#[test]
+fn checked_expression_rebuild_and_callback_projections_share_aggregate_limits() {
+    let leaf = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]);
+    let original = Obj::mk_ctor(5, vec![leaf.clone_ref(), leaf.clone_ref()], &[]);
+    let replacement = Obj::mk_ctor(0, vec![Obj::mk_nat(1)], &[]);
+    let mut scope = Conversion::with_node_budget(3);
+    let checked = scope.check_expr(&original).unwrap();
+    let replacement = scope.check_expr(&replacement).unwrap();
+    assert!(matches!(
+        scope.rebuild_expr(&checked, &[replacement.clone(), replacement]),
+        Err(ConvertError::NodeBudgetExhausted {
+            visited: 4,
+            budget: 3,
+            ..
+        })
+    ));
+    let original_children = checked.children().unwrap();
+    assert_eq!(
+        scope
+            .rebuild_expr(&checked, &original_children)
+            .unwrap()
+            .object()
+            .identity_token(),
+        original.identity_token(),
+        "a no-op does not allocate or consume another reconstruction node"
+    );
+
+    let mut heap = NativeHeap::new();
+    let expr = Expr::mdata(
+        KVMap::from_entries(vec![(
+            Name::anonymous(),
+            DataValue::OfString("data".into()),
+        )]),
+        Expr::bvar(0).unwrap(),
+    );
+    let handle = heap.alloc(expr);
+    let object = inject_expr(&heap, handle).unwrap();
+    let mut scope = Conversion::with_budgets(100, 7);
+    let checked = scope.check_expr(&object).unwrap();
+    let replacement = scope
+        .check_expr(&Obj::mk_ctor(0, vec![Obj::mk_nat(1)], &[]))
+        .unwrap();
+    assert!(matches!(
+        scope.rebuild_expr(&checked, &[replacement]),
+        Err(ConvertError::ByteBudgetExhausted {
+            visited: 8,
+            budget: 7,
+            ..
+        })
+    ));
+    let forged = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &u64::MAX.to_le_bytes());
+    assert!(matches!(
+        Conversion::new().check_expr(&forged),
+        Err(ConvertError::MalformedCompat { family: "expr", .. })
+    ));
+}
+
+#[test]
+fn checked_constructor_computes_only_fresh_root_data_and_checks_every_descendant() {
+    let leaf = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]);
+    let forged = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &u64::MAX.to_le_bytes());
+    for constructor in [
+        ExprConstructor::Lam(BinderInfo::Implicit),
+        ExprConstructor::Forall(BinderInfo::StrictImplicit),
+    ] {
+        assert!(matches!(
+            Conversion::new().construct_expr(
+                constructor,
+                vec![Obj::mk_nat(0), forged.clone_ref(), leaf.clone_ref()]
+            ),
+            Err(ConvertError::MalformedCompat { family: "expr", .. })
+        ));
+    }
+    assert!(matches!(
+        Conversion::new().construct_expr(
+            ExprConstructor::Let(true),
+            vec![Obj::mk_nat(0), leaf.clone_ref(), leaf.clone_ref(), forged]
+        ),
+        Err(ConvertError::MalformedCompat { family: "expr", .. })
+    ));
+    let mut scope = Conversion::with_node_budget(3);
+    let constructed = scope
+        .construct_expr(
+            ExprConstructor::App,
+            vec![leaf.clone_ref(), leaf.clone_ref()],
+        )
+        .unwrap();
+    for slot in 0..2 {
+        assert_eq!(
+            constructed
+                .object()
+                .try_ctor_child(slot)
+                .unwrap()
+                .identity_token(),
+            leaf.identity_token()
+        );
+    }
+    assert!(matches!(
+        scope.construct_expr(ExprConstructor::BVar, vec![Obj::mk_nat(0)]),
+        Err(ConvertError::NodeBudgetExhausted {
+            visited: 4,
+            budget: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Conversion::new().construct_expr(ExprConstructor::App, vec![leaf]),
+        Err(ConvertError::MalformedCompat { family: "expr", .. })
+    ));
+}
 
 #[test]
 fn the_five_declarations_are_present_and_non_blank() {

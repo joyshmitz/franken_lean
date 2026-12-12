@@ -62,7 +62,7 @@ use std::process::{Command, Output, Stdio};
 const CORPUS: &str = include_str!("corpus/vellum_goldens.hex");
 const PROVENANCE: &str = include_str!("corpus/VELLUM_GOLDENS_PROVENANCE.md");
 const PRODUCER: &str = "fln-syntax@0.0.0";
-const PRODUCER_COMMIT: &str = "d5ecb96659c5830449c5f000d9d9a4b9cb320dc8";
+const PRODUCER_COMMIT: &str = "cdae0e617a389b89a4219a04b47ae78cb20b6634";
 const SUPERSEDED_PRODUCER_COMMIT: &str = "d64218a954f8447b3f29c4ca230ae5d158d56dc9";
 const LEXER_SCHEMA: &str = "fln.vellum.token-stream/1";
 const TREE_SCHEMA: &str = "fln.vellum.green-tree/1";
@@ -117,13 +117,41 @@ const REPOSITORY_EVIDENCE_SCOPE: &[&str] = &[
 /// green on the committed tree, said +5 before the commit was made. **Prefer a main-reachable sha
 /// when writing an immutable comment: a bead comment cannot be edited, so every abbreviated
 /// pre-rewrite sha in one is a permanent allowance row.**
-const REVIEWED_BACKUP_ONLY_ALLOWANCE_COUNT: usize = 177;
+///
+/// **187 -> 188 is that lesson again, from a rebase rather than a rewrite.** A pane cited its own
+/// checker-exhaustion commit in two bead comments (fln-r0yh, fln-checker-exhaustion-roots-1mr1)
+/// by the sha it had before `git rebase origin/main`; the commit landed on main under its rebased
+/// sha, and the local pre-rebase object remains. Cite a commit only after it is pushed.
+///
+/// **188 -> 203 is the same lesson at scale: fifteen local-only shas, cited before any of them
+/// was pushed.** On 2026-10-05 several panes (this one included) wrote bead comments citing
+/// their own commits by the sha they had in a linked worktree before a squash, rebase or
+/// cherry-pick, and one evidence receipt's `captured_utc` field carries the sha of an unpushed
+/// local squash instead of a timestamp. The committed tracker carried all of them, and this
+/// guard went red in every clone that holds those local objects (a fresh clone, which lacks
+/// them, stayed green). Fourteen sit in immutable bead comments and are declared here. The
+/// receipt field is mutable evidence and should be repaired by its owner; when it is, its row
+/// goes stale and must leave this list. Cite a commit only after it is pushed, by its main sha.
+///
+/// **203 -> 202: the receipt row left.** The 80ni stdlib receipt's producer read the local
+/// build sha (line 6 of its host capture) where the launch time (line 5) belongs. Re-run from
+/// the run's retained artifacts with that index corrected, the receipt differs in that one field
+/// alone, now `2026-10-05T10:53:54Z`, and nothing else in the tree cites the sha.
+///
+/// **202 -> 201: a row left because its commit joined main.** The z8j.1.14 checker draft
+/// cited in comment 3105 was a banked local commit; the history-preservation merge
+/// `merge(history): retain the original landed checker draft identities` (2026-10-05) made it
+/// an ancestor of main with a tree identical to its first parent's, so it is now main-reachable
+/// and its row was stale. Ancestry, not content, decides this law.
+const REVIEWED_BACKUP_ONLY_ALLOWANCE_COUNT: usize = 201;
 const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "0382d-7b",
     "041ad-4e0",
     "059eb-dcd",
     "05d9e-ad",
     "08c89-48f64-764f4-b719b-355a3-bb60f-cb19d-afae9",
+    "0a444-4c1",
+    "0ba0e-191",
     "0bfde-75b",
     "0c297-df4",
     "0d37e-f7e",
@@ -160,6 +188,7 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "2a7b1-66e",
     "2b0b1-b24",
     "2bb41-8c9",
+    "2bf3a-02a",
     "2cba4-c79",
     "2cba4-c79d0-897df-981b0-b0880-a788e-ccb77-c5247",
     "2ddde-9eb",
@@ -176,11 +205,14 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "3c766-88e",
     "3ceb3-711",
     "40558-4bb",
+    "4349a-c28",
+    "45fc1-f55",
     "46186-f6",
     "46186-f67",
     "4747c-803",
     "4ad44-02",
     "4c406-1a",
+    "4cd2c-7ca",
     "50d92-55b",
     "50f65-ba4",
     "52c3b-bb",
@@ -198,24 +230,34 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "61774-1b5",
     "65a20-263",
     "66e56-721",
+    "67e1e-6f7",
     "6960d-068",
+    "6aa24-bbd",
     "6b61d-76",
     "6c0e4-06",
     "6c0e4-064",
     "6d43a-9bc",
     "6d43a-9bcff-55404-a912b-3ea88-991ef-956b5-e6afd",
+    "72e60-ea3",
     "73e68-1cf",
     "74aed-94a",
     "768a3-6c4",
     "76d2e-1ed",
+    "77fa0-3f9",
     "7882e-312",
     "7a493-32a",
+    "7a50c-1ed",
+    "7a50c-1ed81-3ddba-6858d-16f70-95e69-ed382-82e22",
     "7b788-f7d",
+    "7c240-e9b",
     "7e07d-6d",
     "8177e-ccd",
     "828d9-488",
+    "8549b-010",
     "86035-037",
     "8773d-2d0",
+    "8859e-37d4d-8708f-e672c-9661d-c53d0-42d9f-b1d92",
+    "894fd-ffc",
     "8bca8-3aa",
     "8d31a-d5d",
     "8f129-69b",
@@ -225,6 +267,7 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "94f56-38d",
     "97c33-34",
     "99291-ba6",
+    "9b936-427",
     "a1a69-aabb4-c3038-17c2b-7053c-95e36-c4987-2cc8e",
     "a21ac-783",
     "a368e-a0b",
@@ -233,12 +276,14 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "a873e-73c",
     "a90fa-dad",
     "aa5d3-44",
+    "ab1e1-2e5",
     "ad2aa-8e1",
     "ad82f-b45",
     "ae906-30b",
     "ae906-30b9c-c825f-08c80-095dd-15602-2edb5-44475",
     "ae967-368",
     "af265-46a",
+    "b04ea-284",
     "b0611-5fc",
     "b364e-d1c",
     "b364e-d1c9e-2497a-d1392-32163-e979a-56703-a1974",
@@ -246,6 +291,7 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "b3863-547",
     "b6b80-e98",
     "b825e-aa",
+    "bae6d-014",
     "bb561-892",
     "bb665-b0b",
     "be14e-e9",
@@ -258,6 +304,7 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "c4b13-364",
     "c500d-385",
     "c500d-3850a-62465-6c81f-e9601-d2cc2-4ccba-18990",
+    "c52a7-96d",
     "c584e-470db-a1e49-a12ee-17a53-cec9d-87bbc-e14a5",
     "c821d-9c",
     "cc8d7-469",
@@ -274,6 +321,7 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "d98ed-115c3-f7ffb-ccc01-b1edd-a044e-70a8f-ba09b",
     "dc4e8-1e6",
     "dd447-7bf",
+    "de018-31d",
     "df2c9-75d",
     "e14fe-98",
     "e14fe-98b",
@@ -294,6 +342,8 @@ const LOCAL_BACKUP_ONLY_ALLOWANCE: &[&str] = &[
     "f4860-03f17-73a0d-950c0-e28f3-34ff2-e00a4-8b4a9",
     "f4c22-a2d",
     "f4db9-1f6b8-90785-2e03a-988ea-0d8ca-bf5cb-812c6",
+    "f63e7-ee1",
+    "f9bd0-f73",
     "fbe5d-be4",
     "fce6c-58c",
 ];

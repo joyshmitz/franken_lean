@@ -20,19 +20,23 @@
 schema fln-suite-lock/1
 
 # ---- the Rust toolchain (exact; no or-later) ------------------------------------------
-rust-nightly nightly-2026-07-13
-rust-release 1.99.0-nightly
-rust-commit 77cf889bc178ddb44d6a1c78e5a820b5abb31d8d
+rust-nightly nightly-2026-12-11
+rust-release 1.102.0-nightly
+rust-commit e25a27c333ec51e8c440bb867f8f2995dcca69c3
 target x86_64-unknown-linux-gnu
 
 # ---- the FrankenSuite (D1 closed universe), pinned at exact commits --------------------
-suite asupersync       commit=8522f9411c7652accf3996b215fca8df901c1489 path=/dp/asupersync
+# A linked suite repo is built from a DEDICATED checkout under franken_lean-suite/, detached
+# at its pinned commit (scripts/ci/checkout_asupersync.sh provisions it), never from the
+# live developer checkout: other agents commit there continuously, and structure-guard
+# requires the bound checkout's HEAD to equal the pin.
+suite asupersync       commit=48af8f9ca3b7da32841d5606b4847377984ebae4 path=/data/projects/franken_lean-suite/asupersync
 suite frankensqlite    commit=bc189a5429bc153cd2160a8ff002544f63bfcda6 path=/dp/frankensqlite
 suite franken_networkx commit=9d710b1c33e99412c94de7fa4de2f7ce4954110f path=/dp/franken_networkx
 suite frankensearch    commit=4302c377169c97d52296efa77fc37e66429aad44 path=/dp/frankensearch
 suite frankentui       commit=af2df3e6bdd06abafe03a0ef1e4960114918b26b path=/dp/frankentui
 suite franken_markdown commit=236454e26f17fdd1b9e23902cc11633146bba95d path=/dp/franken_markdown
-suite fastmcp_rust     commit=0e00cae2678987d3518fec2a6388bc0285fb5b92 path=/dp/fastmcp_rust
+suite fastmcp_rust     commit=52839d30887b41623c78ca7a28545c8c7a55f28a path=/data/projects/franken_lean-suite/fastmcp_rust
 suite atp              commit=1df65ca1f483418ccdf9c6c977184a83df4df531 path=/dp/atp
 # optional tier — feature-gated, never on the critical path (plan §2):
 suite frankentorch     commit=e4c6bdd5ec629ae70b40da9314da345ade012ca7 path=/dp/frankentorch
@@ -41,6 +45,10 @@ suite frankentorch     commit=e4c6bdd5ec629ae70b40da9314da345ade012ca7 path=/dp/
 
 # ---- allowed suite packages, mapped to their pinned repos ------------------------------
 crate asupersync       repo=asupersync
+crate asupersync-macros repo=asupersync path=asupersync-macros
+crate franken-decision repo=asupersync
+crate franken-evidence repo=asupersync
+crate franken-kernel   repo=asupersync
 crate fsqlite          repo=frankensqlite
 crate franken_networkx repo=franken_networkx
 crate frankensearch    repo=frankensearch
@@ -48,10 +56,15 @@ crate frankentui       repo=frankentui
 crate franken_markdown repo=franken_markdown
 crate fmd-font         repo=franken_markdown
 crate fmd-math         repo=franken_markdown
-crate fastmcp_rust     repo=fastmcp_rust
+crate fastmcp-core      repo=fastmcp_rust path=crates/fastmcp-core
+crate fastmcp-protocol  repo=fastmcp_rust path=crates/fastmcp-protocol
+crate fastmcp-transport repo=fastmcp_rust path=crates/fastmcp-transport
+crate fastmcp-server    repo=fastmcp_rust path=crates/fastmcp-server
+crate fastmcp-client    repo=fastmcp_rust path=crates/fastmcp-client
+crate fastmcp-console   repo=fastmcp_rust path=crates/fastmcp-console
 crate atp              repo=atp
 crate frankentorch     repo=frankentorch
 
 # ---- the Reference (Oracle-Only, D8) and the Corpus ------------------------------------
-reference leanprover/lean4 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35 tree=15bccb750e9d73cd2a40f488bec389504a87896c
-corpus leanprover-community/mathlib4 tag=v4.32.0 commit=81a5d257c8e410db227a6665ed08f64fea08e997
+reference leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9 tree=0110413ada2cdec045b398b219cf2916dbcb8831
+corpus leanprover-community/mathlib4 tag=v4.36.0 commit=fc4f59e577feb1a4956671bc04ac18aaaf8cd842

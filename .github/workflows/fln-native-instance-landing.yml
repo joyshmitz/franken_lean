@@ -1,0 +1,108 @@
+name: Native source integration
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/native_instance_increment.json', '.github/workflows/fln-native-instance-landing.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: fln-native-instance-landing
+  cancel-in-progress: false
+jobs:
+  instances:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Apply checksum-bound implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/instance-landing
+          cp scripts/native_instance_increment.json target/instance-landing/increment.json
+          git rev-parse HEAD > target/instance-landing/input-commit.txt
+          python3 -I - <<'PY'
+          import json,base64,gzip,hashlib,pathlib,subprocess
+          plan=json.loads(pathlib.Path('scripts/native_instance_increment.json').read_text())
+          patch=plan['patch_text'].encode() if 'patch_text' in plan else gzip.decompress(base64.b64decode(plan['patch'],validate=True))
+          assert hashlib.sha256(patch).hexdigest()==plan['sha256'], 'increment checksum mismatch'
+          message=plan['message']
+          if plan['sha256']=='5ec8fbb85293b86aa353d42fe92af5661930ba4f454d6a0b35ff82e1c5c9836a':
+              amendment=pathlib.Path('scripts/native_unifier_shared_forest.patch').read_bytes()
+              assert hashlib.sha256(amendment).hexdigest()=='013f66a6748a5aabd20b0b03564d93c80cf09a5a488a9771b8e200027106cfa8'
+              patch += amendment
+              message += ' and bounded shared-context unification'
+          paths=[]
+          for line in patch.decode().splitlines():
+              if line.startswith('+++ b/'):
+                  path=line[6:]
+                  assert path.startswith(('crates/fln-elab/','crates/fln-parse/','crates/fln-checker/','crates/fln/','crates/fln-cli/','examples/','docs/')) and '..' not in path.split('/')
+                  paths.append(path)
+              assert line != '+++ /dev/null'
+          assert paths
+          subprocess.run(['git','apply','--check','-'],input=patch,check=True)
+          subprocess.run(['git','apply','-'],input=patch,check=True)
+          if plan['sha256']=='5f12a449bd66805cb791dc9ac23d8c15b441d825f5533fc976081038f56cef61':
+              amendment=pathlib.Path('scripts/record_field_unknown_constant.patch').read_bytes()
+              assert hashlib.sha256(amendment).hexdigest()=='a75bce8c71379ca09187cf68139cb991996eb080a319ff4bcbe8e8efe35559f3'
+              subprocess.run(['git','apply','--check','-'],input=amendment,check=True)
+              subprocess.run(['git','apply','-'],input=amendment,check=True)
+          pathlib.Path('target/instance-landing/paths.json').write_text(json.dumps(list(dict.fromkeys(paths))))
+          pathlib.Path('target/instance-landing/message.txt').write_text(message)
+          pathlib.Path('target/instance-landing/change.patch').write_bytes(patch)
+          PY
+      - name: Verify actual source engine and installed CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
+          rustc -Vv | tee target/instance-landing/compiler.txt
+          python3 -I - <<'PY'
+          import json,pathlib,subprocess
+          for path in json.loads(pathlib.Path('target/instance-landing/paths.json').read_text()):
+              if path.endswith('.rs'):
+                  subprocess.run(['rustfmt','--edition','2024','--config','skip_children=true',path],check=True)
+          PY
+          cargo test --locked -p fln-elab -p fln-parse --no-fail-fast 2>&1 | tee target/instance-landing/frontend.log
+          cargo test --locked -p fln-checker --test admit --no-fail-fast 2>&1 | tee target/instance-landing/checker.log
+          cargo test --locked -p fln --lib --test record_generation --no-fail-fast 2>&1 | tee target/instance-landing/engine.log
+          for file in crates/fln/tests/source_*.rs crates/fln/tests/algebraic_generation.rs; do
+            if test -f "$file"; then
+              target="${file##*/}"
+              target="${target%.rs}"
+              cargo test --locked -p fln --test "$target" --no-fail-fast 2>&1 | tee "target/instance-landing/$target.log"
+            fi
+          done
+          cargo test --locked -p fln-cli --no-fail-fast 2>&1 | tee target/instance-landing/cli.log
+          cargo clippy --locked -p fln-elab -p fln-parse -p fln-checker -p fln -p fln-cli --all-targets -- -D warnings 2>&1 | tee target/instance-landing/clippy.log
+          cargo check --locked --workspace --all-targets 2>&1 | tee target/instance-landing/workspace.log
+          for example in native_instances native_records native_record_values native_algebraic native_record_updates native_record_defaults native_record_inheritance native_hypothesis_simplification; do
+            if test -f "examples/$example.lean"; then
+              cargo run --locked -p fln-cli --bin fln -- check-source --json "examples/$example.lean" > "target/instance-landing/$example.json"
+            fi
+          done
+          git diff --check
+      - name: Publish only verified source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json,pathlib,subprocess
+          paths=json.loads(pathlib.Path('target/instance-landing/paths.json').read_text())
+          message=pathlib.Path('target/instance-landing/message.txt').read_text()
+          subprocess.run(['git','config','user.name','FrankenLean implementation'],check=True)
+          subprocess.run(['git','config','user.email','noreply@github.com'],check=True)
+          subprocess.run(['git','add','--',*paths],check=True)
+          pathlib.Path('target/instance-landing/verified.patch').write_bytes(subprocess.check_output(['git','diff','--cached','--binary']))
+          subprocess.run(['git','commit','-m',message],check=True)
+          subprocess.run(['git','push','origin','HEAD:main'],check=True)
+          pathlib.Path('target/instance-landing/published-commit.txt').write_bytes(subprocess.check_output(['git','rev-parse','HEAD']))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-instances-${{ github.sha }}
+          path: target/instance-landing
+          retention-days: 7

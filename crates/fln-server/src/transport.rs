@@ -9,7 +9,11 @@
 //! plan calls for asupersync regions at the elaboration layer, not the wire
 //! layer. A long-lived server wraps this in a read loop and dispatches.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+
+/// Initial allocation cap when reading an LSP message body so a truncated
+/// `Content-Length` header cannot force a multi-megabyte upfront allocation.
+const INITIAL_BODY_PREALLOC_BYTES: usize = 64 * 1024;
 
 /// Resource ceilings for one framed LSP message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +62,11 @@ fn read_header_line(
     let mut line = Vec::new();
     loop {
         let (consumed, terminated) = {
-            let available = input.fill_buf()?;
+            let available = match input.fill_buf() {
+                Ok(available) => available,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if available.is_empty() {
                 if line.is_empty() {
                     return Ok(None);
@@ -304,8 +312,17 @@ pub fn read_message_with_limits(
             limits.max_message_bytes
         )));
     }
-    let mut body = vec![0u8; length];
-    input.read_exact(&mut body)?;
+    let mut body = Vec::with_capacity(length.min(INITIAL_BODY_PREALLOC_BYTES));
+    Read::take(&mut *input, length as u64).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated LSP body: expected {length} bytes, got {}",
+                body.len()
+            ),
+        ));
+    }
     Ok(Some(body))
 }
 
@@ -316,7 +333,7 @@ pub fn read_message(input: &mut dyn BufRead) -> io::Result<Option<Vec<u8>>> {
 
 /// Write one Content-Length-framed LSP message with caller-selected ceilings.
 ///
-/// Oversized messages are refused before any framing bytes are written.
+/// Any exceeded body or header ceiling is refused before framing bytes are written.
 pub fn write_message_with_limits(
     output: &mut dyn Write,
     body: &[u8],
@@ -329,7 +346,17 @@ pub fn write_message_with_limits(
             limits.max_message_bytes
         )));
     }
-    write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    if header.len() > limits.max_header_bytes {
+        return Err(invalid_data(format!(
+            "LSP header block exceeds {} bytes",
+            limits.max_header_bytes
+        )));
+    }
+    if limits.max_header_fields == 0 {
+        return Err(invalid_data("LSP header block exceeds 0 fields"));
+    }
+    output.write_all(header.as_bytes())?;
     output.write_all(body)?;
     output.flush()
 }
@@ -476,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn truncated_large_content_length_returns_eof_without_full_preallocation() {
+        // Claims 64 MiB (default ceiling) and 512 MiB (custom ceiling) on a 1-byte stream.
+        let raw = b"Content-Length: 67108864\r\n\r\n{";
+        assert_eq!(read(raw).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        let huge_limits = TransportLimits::new(512 * 1024 * 1024, 16 * 1024, 64);
+        let huge_raw = b"Content-Length: 536870912\r\n\r\n{";
+        let err = read_message_with_limits(&mut BufReader::new(huge_raw.as_slice()), huge_limits)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn custom_limits_are_enforced_before_body_allocation_or_output() {
         let limits = TransportLimits::new(2, 64, 2);
         let mut input = BufReader::new(b"Content-Length: 3\r\n\r\nabc".as_slice());
@@ -512,6 +552,50 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("transport ceiling"));
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn writer_obeys_header_byte_limits_before_writing() {
+        for body in [b"".as_slice(), b"{}".as_slice()] {
+            let header_bytes = format!("Content-Length: {}\r\n\r\n", body.len()).len();
+            let mut output = Vec::new();
+            let error = write_message_with_limits(
+                &mut output,
+                body,
+                TransportLimits::new(body.len(), header_bytes - 1, 1),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(output.is_empty());
+
+            let limits = TransportLimits::new(body.len(), header_bytes, 1);
+            write_message_with_limits(&mut output, body, limits).unwrap();
+            assert_eq!(
+                read_message_with_limits(&mut BufReader::new(output.as_slice()), limits)
+                    .unwrap()
+                    .as_deref(),
+                Some(body)
+            );
+        }
+    }
+
+    #[test]
+    fn writer_obeys_header_field_limits_before_writing() {
+        let body = b"{}";
+        let mut output = Vec::new();
+        let limits = TransportLimits::new(body.len(), 64, 0);
+        let error = write_message_with_limits(&mut output, body, limits).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
+
+        let limits = TransportLimits::new(body.len(), 64, 1);
+        write_message_with_limits(&mut output, body, limits).unwrap();
+        assert_eq!(
+            read_message_with_limits(&mut BufReader::new(output.as_slice()), limits)
+                .unwrap()
+                .as_deref(),
+            Some(body.as_slice())
+        );
     }
 
     #[test]

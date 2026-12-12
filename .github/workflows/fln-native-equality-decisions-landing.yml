@@ -1,0 +1,87 @@
+# Integration is complete; this workflow only validates committed source.
+name: Native equality decision tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fln-native-equality-decisions-landing.yml'
+      - 'crates/fln-elab/**'
+      - 'crates/fln-parse/src/records.rs'
+      - 'crates/fln/src/**'
+      - 'crates/fln/tests/source*decis*.rs'
+      - 'crates/fln/tests/source_deriving_ord.rs'
+      - 'crates/fln/tests/source_auto_bound_implicits.rs'
+      - 'crates/fln/tests/source_record_defaults.rs'
+      - 'crates/fln/tests/source_module_artifacts/structures.rs'
+      - 'crates/fln-cli/src/**'
+      - 'crates/fln-cli/tests/source_equality_decisions.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-equality-decision-tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the repository-pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+      - name: Install and verify the pinned Reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/integration-elan-bin"
+          archive="$RUNNER_TEMP/integration-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          test -n "$pin_tag"
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Check datatype headers and derived ordering through both checkers
+        run: cargo test --locked -p fln --test source_deriving_ord --test source_auto_bound_implicits
+      - name: Check inherited structure defaults and transactional refusals
+        run: cargo test --locked -p fln --test source_record_defaults
+      - name: Check structure defaults through physical module export and import
+        run: |
+          cargo test --locked -p fln --test source_module_artifacts classes::structures::
+      - name: Check native and polymorphic equality decisions through both engines
+        run: |
+          cargo test --locked -p fln --test source_equality_decisions --test source_generic_decisions --test source_decisions --test source_decision_tactics
+          cargo test --locked -p fln-cli --test source_equality_decisions
+          cargo test --locked -p fln-elab --no-fail-fast
+      - name: Check formatting, linting and workspace compatibility
+        run: |
+          rustfmt --check --edition 2024 --config skip_children=true crates/fln-elab/src/source/deriving.rs crates/fln-elab/src/source/deriving/ord.rs crates/fln-elab/src/source/record.rs crates/fln-elab/src/source/record/flat.rs crates/fln-elab/src/source/record_terms/imported.rs crates/fln/src/source_records.rs crates/fln/tests/source_deriving_ord.rs crates/fln/tests/source_auto_bound_implicits.rs crates/fln/tests/source_record_defaults.rs crates/fln-elab/src/seed/decidable_eq.rs crates/fln-elab/src/seed/decidable_generic.rs crates/fln/tests/source_equality_decisions.rs crates/fln/tests/source_generic_decisions.rs crates/fln-cli/tests/source_equality_decisions.rs
+          cargo clippy --locked -p fln-elab -p fln -p fln-cli --all-targets -- -D warnings
+          cargo check --locked --workspace --all-targets

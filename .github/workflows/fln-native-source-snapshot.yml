@@ -1,0 +1,67 @@
+name: Native source integration snapshot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fln-native-source-snapshot.yml']
+permissions:
+  contents: read
+jobs:
+  proposition-simp:
+    if: >-
+      github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'feat(source): land checked proposition')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Apply the digest-checked native proposition implementation
+        shell: python
+        run: |
+          import base64, gzip, hashlib, json, os, pathlib, subprocess
+          evidence = pathlib.Path(os.environ['RUNNER_TEMP']) / 'proposition-simp'
+          evidence.mkdir()
+          encoded = '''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'''
+          patch = gzip.decompress(base64.b64decode(encoded, validate=True))
+          assert hashlib.sha256(patch).hexdigest() == '5840382858c23a9e4e5401fcb49fc2db00f99e45c2a8fbe367fb6278f30920a9'
+          (evidence / 'patch.diff').write_bytes(patch)
+          (evidence / 'base.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))
+          subprocess.run(['git', 'apply', '--check', str(evidence / 'patch.diff')], check=True)
+          subprocess.run(['git', 'apply', str(evidence / 'patch.diff')], check=True)
+          expected = {'crates/fln-cli/tests/source_logical_rewriting.rs': '20e8fc4accd94709a42b65357ac5de7f642d4681', 'crates/fln-elab/src/source/scope/simp.rs': 'a98f6e3bcbe9bc523801b192aeec209b5dcb563e', 'crates/fln-elab/src/source/tactics/rewrite/matching.rs': '932a287e9e7c4801dd62a1c133ce4880262be457', 'crates/fln-elab/src/source/tactics/rewrite/simplify.rs': 'e1ec412dc690435002f1818793fff78dc7127624', 'crates/fln/tests/source_default_simp.rs': '7628c32a1300fced09894ef659e15dc8230353b9', 'crates/fln/tests/source_logical_rewriting.rs': '31a6524e3a979e87319184efd102ce0e3ce1abc5', 'docs/NATIVE_SOURCE_PROOFS.md': 'cc9591fc97c6c28fcac0eb3004cd116aa9c2727d', 'examples/native_logical_rewriting.lean': '86223b323316a201e2ff61251f89e7853a72d28b'}
+          for path, sha in expected.items():
+              assert subprocess.check_output(['git', 'hash-object', path], text=True).strip() == sha, path
+          (evidence / 'files.json').write_text(json.dumps(expected, indent=2))
+      - name: Exercise checked proofs, refusals, installed command, and lints
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/proposition-simp/validation.log") 2>&1
+          rustup show active-toolchain
+          cargo test --locked -p fln --test source_logical_rewriting --test source_default_simp --test source_automation --test source_rewrite_locations
+          cargo test --locked -p fln-cli --test source_logical_rewriting
+          cargo clippy --locked -p fln-elab --all-targets -- -D warnings
+          git diff --check
+      - name: Commit the tested functionality directly to main
+        shell: python
+        run: |
+          import json, os, pathlib, subprocess
+          evidence = pathlib.Path(os.environ['RUNNER_TEMP']) / 'proposition-simp'
+          expected = json.loads((evidence / 'files.json').read_text())
+          for path, sha in expected.items():
+              assert subprocess.check_output(['git', 'hash-object', path], text=True).strip() == sha, path
+          subprocess.run(['git', 'add', '--', *expected], check=True)
+          assert sorted(subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).splitlines()) == sorted(expected)
+          subprocess.run(['git', '-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com', 'commit', '-m', 'feat(simp): rewrite proved and refuted propositions with checked evidence\n\nCompile selected positive facts to True and negations to False through Iff.intro, False.rec, explicit propext and ordinary equality transport. Preserve quantified parameter inference, selected conditional premises, both admission vetoes and typed resource stops. Support forward registered theorem facts and close True with checked True.intro.\n\nAdd engine, installed-command, negative and immutable-registry regressions and expand the runnable logical rewriting example. This is bounded native proof automation, not full Lean simp or release-gate parity.'], check=True)
+          (evidence / 'commit.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))
+          subprocess.run(['git', 'push', 'origin', 'HEAD:main'], check=True)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: proposition-simp-${{ github.sha }}
+          path: ${{ runner.temp }}/proposition-simp
+          retention-days: 7
+          if-no-files-found: warn

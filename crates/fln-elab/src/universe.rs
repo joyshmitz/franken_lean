@@ -4,6 +4,11 @@
 //! reachable graph for cycles, preserves typed resource stops, and traverses
 //! levels and complete expression DAGs without recursive host-stack growth.
 
+pub mod parameters;
+
+#[cfg(test)]
+mod simplification_tests;
+
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::{LMVarId, Level, LevelTooDeep, LevelView};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +23,206 @@ pub enum UniverseInstantiationError {
     CyclicAssignment { uvar: LMVarId },
     VisitLimit { limit: usize },
     LevelTooDeep(LevelTooDeep),
+}
+
+/// `(base, k)` with `level = succ^k base` and `base` not a successor.
+/// Inspecting an assigned, otherwise skipped successor chain spends the same
+/// request budget as instantiating it would; there is no unmetered peel loop.
+fn level_offset<'a>(
+    level: &'a Level,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<(&'a Level, u32), UniverseInstantiationError> {
+    let mut base = level;
+    let mut offset = 0u32;
+    loop {
+        visit(remaining, limit)?;
+        match base.view() {
+            LevelView::Succ(inner) => {
+                base = inner;
+                offset = offset.saturating_add(1);
+            }
+            _ => return Ok((base, offset)),
+        }
+    }
+}
+
+/// Cheap identity through the public borrowed view. A clone of a compound
+/// level returns the very same child references; leaves expose their stored
+/// name/id by reference. No structural walk or allocation is needed here.
+fn shared_level_root(left: &Level, right: &Level) -> bool {
+    if std::ptr::eq(left, right) {
+        return true;
+    }
+    match (left.view(), right.view()) {
+        (LevelView::Zero, LevelView::Zero) => true,
+        (LevelView::Succ(a), LevelView::Succ(b)) => std::ptr::eq(a, b),
+        (LevelView::Max(a1, a2), LevelView::Max(b1, b2))
+        | (LevelView::IMax(a1, a2), LevelView::IMax(b1, b2)) => {
+            std::ptr::eq(a1, b1) && std::ptr::eq(a2, b2)
+        }
+        (LevelView::Param(a), LevelView::Param(b)) => std::ptr::eq(a, b),
+        (LevelView::MVar(a), LevelView::MVar(b)) => std::ptr::eq(a, b),
+        _ => false,
+    }
+}
+
+/// Structural equality for smart-constructor decisions, not definitional
+/// equality or normalization. Core's `Level::eq` is DAG-aware and stack-safe,
+/// but it has no caller budget. Invoking it on skipped, mvar-free assignments
+/// here would let their entire graphs be compared outside the request limit.
+///
+/// Only allocation PAIRS are memoized, never hashes or one side alone. The
+/// immutable roots pin both graphs throughout this call. Child-reference
+/// identity preserves constant-time comparison of cloned compound levels
+/// without exposing the core's private `Arc` representation.
+fn equal_levels(
+    left: &Level,
+    right: &Level,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<bool, UniverseInstantiationError> {
+    // The overwhelmingly common unchanged/obviously different cases must
+    // not allocate a worklist or memo table just to charge a single pair.
+    if left.data() != right.data() {
+        visit(remaining, limit)?;
+        return Ok(false);
+    }
+    if shared_level_root(left, right) {
+        visit(remaining, limit)?;
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    let mut pending = vec![(left, right)];
+    while let Some((left, right)) = pending.pop() {
+        let pair = (std::ptr::from_ref(left), std::ptr::from_ref(right));
+        if visited.contains(&pair) {
+            continue;
+        }
+        visit(remaining, limit)?;
+        visited.insert(pair);
+        if left.data() != right.data() {
+            return Ok(false);
+        }
+        if std::ptr::eq(left, right) {
+            continue;
+        }
+        match (left.view(), right.view()) {
+            (LevelView::Zero, LevelView::Zero) => {}
+            (LevelView::Succ(a), LevelView::Succ(b)) => {
+                if !std::ptr::eq(a, b) {
+                    pending.push((a, b));
+                }
+            }
+            (LevelView::Max(a1, a2), LevelView::Max(b1, b2))
+            | (LevelView::IMax(a1, a2), LevelView::IMax(b1, b2)) => {
+                if !std::ptr::eq(a2, b2) {
+                    pending.push((a2, b2));
+                }
+                if !std::ptr::eq(a1, b1) {
+                    pending.push((a1, b1));
+                }
+            }
+            (LevelView::Param(a), LevelView::Param(b)) if a == b => {}
+            (LevelView::MVar(a), LevelView::MVar(b)) if a == b => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn is_zero_level(level: &Level) -> bool {
+    matches!(level.view(), LevelView::Zero)
+}
+
+/// The pin's `is_not_zero` (kernel/level.cpp), under the caller's work budget.
+///
+/// A mvar-free branch was deliberately not expanded by instantiation. Looking
+/// inside it here must not bypass that operation's resource limit or turn its
+/// shared DAG into a recursive, exponentially large tree walk. The borrowed
+/// root pins every address until this call returns; no memo key escapes it.
+fn is_never_zero(
+    level: &Level,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<bool, UniverseInstantiationError> {
+    let mut visited = HashSet::new();
+    let mut pending = vec![level];
+    while let Some(current) = pending.pop() {
+        let key = std::ptr::from_ref(current);
+        if visited.contains(&key) {
+            continue;
+        }
+        visit(remaining, limit)?;
+        visited.insert(key);
+        match current.view() {
+            LevelView::Succ(_) => return Ok(true),
+            LevelView::Max(left, right) => {
+                // Match the pin's left-to-right short circuit.
+                pending.push(right);
+                pending.push(left);
+            }
+            LevelView::IMax(_, right) => pending.push(right),
+            LevelView::Zero | LevelView::Param(_) | LevelView::MVar(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// The pin's `mk_max` (kernel/level.cpp:81): cheap simplifications only.
+fn pin_mk_max(
+    l1: Level,
+    l2: Level,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<Level, UniverseInstantiationError> {
+    let (base1, k1) = level_offset(&l1, remaining, limit)?;
+    let (base2, k2) = level_offset(&l2, remaining, limit)?;
+    if is_zero_level(base1) && is_zero_level(base2) {
+        return Ok(if k1 >= k2 { l1 } else { l2 });
+    }
+    if equal_levels(&l1, &l2, remaining, limit)? || is_zero_level(&l2) {
+        return Ok(l1);
+    }
+    if is_zero_level(&l1) {
+        return Ok(l2);
+    }
+    if let LevelView::Max(left, right) = l2.view()
+        && (equal_levels(left, &l1, remaining, limit)?
+            || equal_levels(right, &l1, remaining, limit)?)
+    {
+        return Ok(l2);
+    }
+    if let LevelView::Max(left, right) = l1.view()
+        && (equal_levels(left, &l2, remaining, limit)?
+            || equal_levels(right, &l2, remaining, limit)?)
+    {
+        return Ok(l1);
+    }
+    if equal_levels(base1, base2, remaining, limit)? {
+        return Ok(if k1 > k2 { l1 } else { l2 });
+    }
+    Ok(Level::max(l1, l2)?)
+}
+
+/// The pin's `mk_imax` (kernel/level.cpp:112).
+fn pin_mk_imax(
+    l1: Level,
+    l2: Level,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<Level, UniverseInstantiationError> {
+    if is_never_zero(&l2, remaining, limit)? {
+        return pin_mk_max(l1, l2, remaining, limit);
+    }
+    let one = matches!(l1.view(), LevelView::Succ(inner) if is_zero_level(inner));
+    if is_zero_level(&l2) || is_zero_level(&l1) || one {
+        return Ok(l2);
+    }
+    if equal_levels(&l1, &l2, remaining, limit)? {
+        return Ok(l1);
+    }
+    Ok(Level::imax(l1, l2)?)
 }
 
 impl std::fmt::Display for UniverseInstantiationError {
@@ -51,15 +256,116 @@ fn visit(remaining: &mut usize, limit: usize) -> Result<(), UniverseInstantiatio
     Ok(())
 }
 
+#[derive(Debug)]
+struct UniverseUndo {
+    id: LMVarId,
+    prev: Option<Level>,
+}
+
+/// Operational undo log for speculative in-place unifier trials. Cloned stores
+/// start outside any trial, and semantic equality ignores the trail.
+#[derive(Debug, Default)]
+struct UniverseUndoTrail {
+    active: usize,
+    entries: Vec<UniverseUndo>,
+}
+
+impl Clone for UniverseUndoTrail {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for UniverseUndoTrail {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for UniverseUndoTrail {}
+
 /// Tracks universe metavariable assignments and instantiation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UniverseStore {
     assignments: HashMap<LMVarId, Level>,
+    /// Temporary scopes may assign only universe holes allocated inside them.
+    /// Unlike the assignment map, this includes fresh, still-unassigned holes.
+    assignment_scope: Option<HashSet<LMVarId>>,
+    /// Operational O(delta) undo log active only during speculative unifier trials.
+    undo: UniverseUndoTrail,
 }
 
 impl UniverseStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn begin_trial(&mut self) -> usize {
+        self.undo.active += 1;
+        self.undo.entries.len()
+    }
+
+    pub(crate) fn commit_trial(&mut self, mark: usize) {
+        debug_assert!(self.undo.active > 0);
+        debug_assert!(mark <= self.undo.entries.len());
+        self.undo.active -= 1;
+        if self.undo.active == 0 {
+            self.undo.entries.clear();
+        }
+    }
+
+    pub(crate) fn rollback_trial(&mut self, mark: usize) -> usize {
+        debug_assert!(self.undo.active > 0);
+        debug_assert!(mark <= self.undo.entries.len());
+        let mut undone = 0usize;
+        while self.undo.entries.len() > mark {
+            let entry = self.undo.entries.pop().expect("trail above mark");
+            match entry.prev {
+                Some(level) => {
+                    self.assignments.insert(entry.id, level);
+                }
+                None => {
+                    self.assignments.remove(&entry.id);
+                }
+            }
+            undone += 1;
+        }
+        self.undo.active -= 1;
+        if self.undo.active == 0 {
+            self.undo.entries.clear();
+        }
+        undone
+    }
+
+    pub(crate) fn restrict_assignments_to_new(&mut self) {
+        debug_assert_eq!(self.undo.active, 0);
+        self.assignment_scope = Some(HashSet::new());
+    }
+
+    pub(crate) fn register_fresh(&mut self, id: LMVarId) {
+        debug_assert_eq!(self.undo.active, 0);
+        if let Some(fresh) = &mut self.assignment_scope {
+            fresh.insert(id);
+        }
+    }
+
+    pub(crate) fn assignment_permitted(&self, id: &LMVarId) -> bool {
+        self.assignment_scope
+            .as_ref()
+            .is_none_or(|fresh| fresh.contains(id))
+    }
+
+    /// Executing elaboration respects its temporary scope. The raw assignment
+    /// operation remains available for constructing untrusted input stores.
+    pub(crate) fn assign_scoped(
+        &mut self,
+        id: LMVarId,
+        level: Level,
+    ) -> Result<Option<Level>, LMVarId> {
+        if !self.assignment_permitted(&id) {
+            return Err(id);
+        }
+        Ok(self.assign(id, level))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -82,11 +388,25 @@ impl UniverseStore {
     /// candidate store, not an admission gate: instantiation validates the
     /// reachable assignment graph and reports cycles explicitly.
     pub fn assign(&mut self, uvar: LMVarId, level: Level) -> Option<Level> {
-        self.assignments.insert(uvar, level)
+        let prev = self.assignments.insert(uvar.clone(), level);
+        if self.undo.active > 0 {
+            self.undo.entries.push(UniverseUndo {
+                id: uvar,
+                prev: prev.clone(),
+            });
+        }
+        prev
     }
 
     pub fn remove(&mut self, uvar: &LMVarId) -> Option<Level> {
-        self.assignments.remove(uvar)
+        let prev = self.assignments.remove(uvar);
+        if self.undo.active > 0 && prev.is_some() {
+            self.undo.entries.push(UniverseUndo {
+                id: uvar.clone(),
+                prev: prev.clone(),
+            });
+        }
+        prev
     }
 
     pub fn assignments(&self) -> &HashMap<LMVarId, Level> {
@@ -97,8 +417,14 @@ impl UniverseStore {
         self.instantiate_with_limit(level, DEFAULT_UNIVERSE_VISIT_LIMIT)
     }
 
-    /// Expand the reachable graph under an explicit node budget. Cycles and
-    /// exhaustion are different errors; neither changes any stored assignment.
+    /// Expand the reachable graph under an explicit work budget. It covers
+    /// instantiation visits and smart-constructor inspections: successor peeling,
+    /// nonzero queries, and structural comparison pairs. These can inspect
+    /// mvar-free branches that instantiation itself skips. Each helper charges
+    /// its own work, including repeated inspections across helper calls.
+    ///
+    /// Cycles and exhaustion are different errors; neither changes any stored
+    /// assignment. Cheap returns for an empty store or mvar-free root remain free.
     pub fn instantiate_with_limit(
         &self,
         level: &Level,
@@ -167,8 +493,20 @@ impl UniverseStore {
                     }
                 }
                 LevelView::Succ(inner) => child(inner).succ()?,
-                LevelView::Max(left, right) => Level::max(child(left), child(right))?,
-                LevelView::IMax(left, right) => Level::imax(child(left), child(right))?,
+                // The pin's `instantiate_mvars` rebuilds a changed `max`/`imax`
+                // with `update_max` (kernel/level.cpp:293), which simplifies.
+                LevelView::Max(left, right) | LevelView::IMax(left, right) => {
+                    let (new_left, new_right) = (child(left), child(right));
+                    if equal_levels(&new_left, left, remaining, limit)?
+                        && equal_levels(&new_right, right, remaining, limit)?
+                    {
+                        current.clone()
+                    } else if matches!(current.view(), LevelView::Max(..)) {
+                        pin_mk_max(new_left, new_right, remaining, limit)?
+                    } else {
+                        pin_mk_imax(new_left, new_right, remaining, limit)?
+                    }
+                }
                 LevelView::Zero | LevelView::Param(_) => current.clone(),
             };
             done.insert(key, result);
@@ -186,7 +524,8 @@ impl UniverseStore {
         self.instantiate_expr_with_limit(expr, DEFAULT_UNIVERSE_VISIT_LIMIT)
     }
 
-    /// The budget covers both expression nodes and reachable level nodes.
+    /// The shared budget covers expression and level visits, including the
+    /// level smart-constructor work described by [`Self::instantiate_with_limit`].
     /// Memo keys are request-local allocation identities, never semantic or
     /// serialized identities. The borrowed input and store pin all key owners.
     #[allow(clippy::too_many_lines)]
@@ -485,5 +824,33 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn trial_rollback_and_commit_restore_exact_universe_store_state() {
+        let u = uvar("u");
+        let v = uvar("v");
+        let mut store = UniverseStore::new();
+        store.assign(u.clone(), Level::zero());
+        let baseline = store.clone();
+
+        let outer = store.begin_trial();
+        store.assign(u.clone(), Level::one());
+        let inner = store.begin_trial();
+        store.assign(v.clone(), Level::one());
+        let undone_inner = store.rollback_trial(inner);
+        assert_eq!(undone_inner, 1);
+        assert!(!store.is_assigned(&v));
+        assert_eq!(store.get_assignment(&u), Some(&Level::one()));
+
+        let undone_outer = store.rollback_trial(outer);
+        assert_eq!(undone_outer, 1);
+        assert_eq!(store, baseline);
+
+        let mark = store.begin_trial();
+        store.assign(v.clone(), Level::one());
+        store.commit_trial(mark);
+        assert_eq!(store.get_assignment(&u), Some(&Level::zero()));
+        assert_eq!(store.get_assignment(&v), Some(&Level::one()));
     }
 }

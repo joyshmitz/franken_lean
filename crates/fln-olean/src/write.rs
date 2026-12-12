@@ -28,6 +28,8 @@ use fln_rt::obj::Obj;
 use crate::format;
 use crate::region::ModuleImport;
 
+pub mod source;
+
 type WResult<T> = Result<T, WriteError>;
 
 /// Fresh writer formats implemented by this module.
@@ -43,6 +45,8 @@ const OLEAN_WRITER_VERSIONS: &[u8] = &[2, 3];
 pub enum WriteResource {
     Objects,
     Bytes,
+    /// Typed IR traversal work when executable meta bodies are embedded.
+    IrNodes,
 }
 
 /// A bounded, typed refusal from fresh region construction.
@@ -312,6 +316,9 @@ struct Encoder {
     levels: HashMap<Level, Obj>,
     strings: HashMap<String, Obj>,
     exprs: HashMap<*const ExprNode, Obj>,
+    // Generated compiler carriers have no caller-owned Expr graph. Keep their
+    // roots alive until encoding ends: `exprs` preserves allocation identity.
+    compiler_types: HashMap<&'static str, Expr>,
     expr_presentations: u64,
 }
 
@@ -348,6 +355,7 @@ impl Encoder {
             levels: HashMap::new(),
             strings: HashMap::new(),
             exprs: HashMap::new(),
+            compiler_types: HashMap::new(),
             expr_presentations: 0,
         })
     }
@@ -383,8 +391,8 @@ impl Encoder {
 
     fn ctor(&mut self, tag: u8, children: Vec<Obj>, scalars: &[u8]) -> WResult<Obj> {
         if tag > fln_rt::abi::TAG_MAX_CTOR_TAG
-            || children.len() >= fln_rt::abi::MAX_CTOR_FIELDS
-            || scalars.len() >= fln_rt::abi::MAX_CTOR_SCALARS_SIZE
+            || children.len() > fln_rt::abi::MAX_CTOR_NUM_OBJS
+            || scalars.len() > fln_rt::abi::MAX_CTOR_SCALARS_SIZE
         {
             return Err(WriteError::Contract {
                 what: "constructor exceeds the generated ABI shape",
@@ -799,6 +807,14 @@ impl Encoder {
     }
 
     fn module_root(&mut self, input: ModuleWriteInput<'_>) -> WResult<Obj> {
+        self.module_root_with_entries(input, None)
+    }
+
+    fn module_root_with_entries(
+        &mut self,
+        input: ModuleWriteInput<'_>,
+        entries: Option<Obj>,
+    ) -> WResult<Obj> {
         require_object_fields(
             format::IMPORT_FIELDS,
             &["module"],
@@ -834,7 +850,10 @@ impl Encoder {
             extra_const_names.push(self.name(name)?);
         }
         let extra_const_names = self.array(extra_const_names)?;
-        let entries = self.array(Vec::new())?;
+        let entries = match entries {
+            Some(entries) => entries,
+            None => self.array(Vec::new())?,
+        };
 
         require_object_fields(
             format::MODULE_DATA_FIELDS,
@@ -1139,9 +1158,24 @@ pub fn encode_module(
     header: OleanWriteHeader<'_>,
     budget: WriteBudget,
 ) -> WResult<EncodedModule> {
+    encode_module_metadata(input, None, header, budget)
+}
+
+fn encode_module_metadata(
+    input: ModuleWriteInput<'_>,
+    metadata: Option<&source::SourceMetadata>,
+    header: OleanWriteHeader<'_>,
+    budget: WriteBudget,
+) -> WResult<EncodedModule> {
     let header_bytes = build_header(header)?;
     let mut encoder = Encoder::new(budget, header.version)?;
-    let root_object = encoder.module_root(input)?;
+    let root_object = match metadata {
+        Some(metadata) => {
+            let entries = encoder.source_entries(metadata)?;
+            encoder.module_root_with_entries(input, Some(entries))?
+        }
+        None => encoder.module_root(input)?,
+    };
     let finished = finish_region(
         encoder,
         root_object,

@@ -9,7 +9,36 @@ default-run = "fln"
 # fln-mode-provenance: sound
 
 [dependencies]
+# The SUITE.lock-pinned asupersync checkout (scripts/ci/checkout_asupersync.sh), never the
+# live developer checkout. `full-runtime` carries `asupersync::lab`, which the lab-runtime
+# determinism test (tests/asupersync_lab_determinism.rs) drives. Commit 48af8f9ca gated the
+# reduced-profile dead_code helpers upstream and resolved nightly-2026-12-11 warnings, so
+# `process` and `service-protocols` are no longer required.
+asupersync = { path = "../../../franken_lean-suite/asupersync", default-features = false, features = ["slim-runtime-profile", "full-runtime"] }
+# Envoy's MCP framework (`fln serve-mcp`), from the SUITE.lock-pinned fastmcp_rust checkout. It
+# serves stdio only, so both crates' TLS default (rustls, ring) is off, as is the server's terminal
+# console; of the server's defaults only the 2024-11-05 adapter that current MCP hosts open with is
+# kept.
+fastmcp-core = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-core" }
+fastmcp-protocol = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-protocol" }
+fastmcp-server = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-server", default-features = false, features = ["legacy-2024-11-05"] }
+fastmcp-transport = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-transport", default-features = false }
 fln = { path = "../fln" }
+fln-bignum = { path = "../fln-bignum" }
 fln-core = { path = "../fln-core" }
+fln-doc = { path = "../fln-doc" }
 fln-hash = { path = "../fln-hash" }
+fln-hound = { path = "../fln-hound" }
+fln-lake = { path = "../fln-lake" }
+fln-ledger = { path = "../fln-ledger" }
+fln-mcp = { path = "../fln-mcp" }
+fln-parse = { path = "../fln-parse" }
 fln-server = { path = "../fln-server" }
+fln-syntax = { path = "../fln-syntax" }
+fln-trace = { path = "../fln-trace" }
+fln-tui = { path = "../fln-tui" }
+
+[dev-dependencies]
+fln-elab = { path = "../fln-elab" }
+fln-olean = { path = "../fln-olean" }
+fln-rt = { path = "../fln-rt" }

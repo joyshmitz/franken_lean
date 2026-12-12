@@ -61,8 +61,8 @@
 //! * **Universe judgments.** [`fln_core::level::Level::is_equiv`],
 //!   `normalize`, `normalize_fixpoint`, `is_zero`. These are not helpers; they
 //!   *are* judgments of the type theory, and `fln-kernel` returns their result
-//!   directly as its verdict — `tc.rs:3670` answers KR-303 sort definitional
-//!   equality with `lt.is_equiv(ls)`, and `tc.rs:3610`/`4218`/`5771` decide
+//!   directly as its verdict — `tc.rs:5393` answers KR-303 sort definitional
+//!   equality with `lt.is_equiv(ls)`, and `tc.rs:5318`/`6019`/`7756` decide
 //!   "is this a Prop?" (the KR-974 theorem check) with
 //!   `level.is_equiv(&Level::zero())`. A checker that calls `is_equiv` does not
 //!   check universe equivalence at all. `imax`/`max` fixpoint normalization is
@@ -72,9 +72,9 @@
 //!   `loose_bvar_range`, `has_fvar`, `has_expr_mvar`, `has_level_mvar`,
 //!   `has_level_param`, `approx_depth`. These are precomputed answers that the
 //!   kernel *skips work* on: `instantiate` returns early when
-//!   `loose_bvar_range() <= k` (`tc.rs:1893`), and the iterative
-//!   `abstract_fvar_set` and `replace_fvar` paths return early when
-//!   `!has_fvar()` (`tc.rs:5304`/`5499`). An under-reporting flag makes
+//!   `loose_bvar_range() <= k` (`tc.rs:3142`), and the iterative
+//!   `abstract_fvar_set` and `lower_loose_bvars` paths return early when
+//!   `!has_fvar()` (`tc.rs:7253`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7460`). An under-reporting flag makes
 //!   substitution silently skip a subterm that needed rewriting. Shared, both
 //!   engines skip the same subterm and agree for the same wrong reason.
 //! * **Hashing that feeds a decision.** [`fln_core::lean_hash`] and the
@@ -89,8 +89,8 @@
 //! `gii` requires this crate to bring "its OWN decoder over Grimoire canonical
 //! wire objects". The graph enforces that by prohibiting `fln-olean` — but
 //! `fln-hash` is *permitted*, and `fln-hash::canon` carries
-//! `impl Canonical for Expr` (`canon.rs:1160`) whose trait supplies
-//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:658-679`). A
+//! `impl Canonical for Expr` (`canon.rs:1400`) whose trait supplies
+//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:889-918`). A
 //! checker can therefore read canonical bytes, call `Expr::from_canonical_bytes`,
 //! and share the decode path with the rest of the workspace **while satisfying
 //! every prohibition structure-guard currently enforces**. The "own decoder"
@@ -146,7 +146,7 @@
 //! ### Deliberately on the SCHEMA side, with the reason
 //!
 //! `Expr`'s `PartialEq` compares the data word first and then walks the
-//! structure on a heap worklist (`expr.rs:511`). The data word is a fast
+//! structure on a heap worklist (`expr.rs:565`). The data word is a fast
 //! **reject** only, so a hash collision costs a structural walk and cannot
 //! manufacture a false "equal". Sharing it is therefore safe in the direction
 //! that matters. It still inherits the flag correctness above, which is why
@@ -156,7 +156,7 @@
 //!
 //! This section previously said two prohibitions were missing. **One of them has
 //! landed**, and the paragraph outlived it — which is the defect this crate's own
-//! matrix row was corrected for once already (`witness.rs:542`, where
+//! matrix row was corrected for once already (`witness.rs:585`, where
 //! `B3-INDEPENDENT-CHECKER` asserted a "6-line charter stub" at 149 lines, green
 //! throughout). So the state is measured here rather than remembered, at
 //! `53a5e3ec`:
@@ -188,7 +188,7 @@
 //!
 //! * **ENFORCED at item granularity.** `FLN-STRUCT-037` refuses `fln-checker`
 //!   *reaching* a SEMANTIC item across this boundary
-//!   (`tools/structure-guard/src/checks.rs:1116`). It is planted three ways:
+//!   (`tools/structure-guard/src/checks.rs:1126`). It is planted three ways:
 //!   `seeded.rs:1322` proves the baseline clean, `seeded.rs:1332`
 //!   `every_semantic_item_is_refused_inside_fln_checker` plants one violation per
 //!   inventory item and asserts each fires **alone** so an over-broad matcher
@@ -234,6 +234,94 @@
 //!
 //! Nobody should read the existence of this section as evidence that the whole
 //! boundary holds; read the two bullets above for which half does.
+//!
+//! ## The `.olean` input path (bead `franken_lean-z8j.1.14`)
+//!
+//! Everything above guards *this crate*. The decoder sharing that bead measured
+//! happened outside it: `fln` re-encoded the `fln-core` terms `fln-olean` had
+//! decoded and handed them here, so every `.olean` declaration both seats judged
+//! had passed through one decoder, and a misread binder, level, literal or index
+//! reached both identically. The crate boundary was intact and the checker was
+//! still not independent of the decode.
+//!
+//! * **The checker reads the artifact itself.** [`olean`] goes from a chain's bytes
+//!   to this crate's own terms, written from the pinned Reference (`compact.cpp`'s
+//!   framing, `lean.h`'s object layout, and `Declaration.lean`, `Expr.lean`,
+//!   `Level.lean` and `KVMap.lean` for the structures). [`reading`] identifies one
+//!   declaration's reading modulo term sharing, since two decoders legitimately
+//!   share subterms differently. The checker seat (`fln`'s
+//!   `review_with_independent_checker`) compares each declaration it is asked to
+//!   judge with its own reading and **disagrees** on any difference; an artifact
+//!   it cannot read leaves it with no answer, never an agreement.
+//! * **WALKED, by the linker.** `fln-conformance`'s `checker_reader_closure` test
+//!   reads every function the linker keeps reachable from `fln::independent_reading`,
+//!   the whole input path, and refuses anything outside this crate, `fln_hash`'s
+//!   hashing and that one facade function. Planting the old shared decode inside
+//!   it is refused, naming 162 `fln-core`, `fln-olean`, `fln-rt` and `fln-env`
+//!   functions. Text cannot establish "transitively calls"; a call graph can.
+//! * **KEPT IN FORCE by structure-guard.** `FLN-STRUCT-042` fails if that test is
+//!   missing, carries any attribute beside `#[test]` (so no `#[ignore]`), is compiled
+//!   out by a file-level `cfg`, stops naming its probe and the read path, or if the
+//!   probe stops rooting at `fln::independent_reading`. The measurement stays in
+//!   the test; the rule makes sure it runs.
+//! * **What is still shared, stated so nobody infers more.** The seat still
+//!   *judges* the primary's projection, not its own entry: the two are checked
+//!   equal first, so the judged term is the one it read up to a collision of a
+//!   256-bit digest. Constants the checker's environment projects for a
+//!   declaration's dependencies come from the primary's values too; each was
+//!   compared when its own module was admitted by a council, and a closure loaded
+//!   into an engine without one was never compared. Source declarations have no
+//!   artifact and still cross in the wire format.
+//!
+//! ### Independence policy: what the separate decode buys, and what it does not
+//!
+//! **It guarantees** that no code fault in the primary's decode reaches this
+//! crate's reading. `fln-olean`, `fln-core`'s term construction, `fln-hash`'s
+//! canonical readers, `fln-rt` and `fln-env` are all off the read path, and a
+//! declaration the two decoders read differently is a disagreement, not a pass.
+//! Measured: the decoder differential is identical on a 441-module sample (47,033
+//! declarations), and a planted binder swap in `fln-olean` makes the seat disagree.
+//!
+//! **It does not guarantee independent knowledge of the format.** Both decoders
+//! were written against the same pinned sources: `compact.cpp`'s framing,
+//! `lean.h`'s object layout, and the field orders in `Declaration.lean`,
+//! `Expr.lean` and `Level.lean`. This one was written with `OLEAN_CONTRACT.md` and
+//! `fln-olean`'s source at hand. The separation is of code, not of understanding.
+//! Suppose both hold the same wrong belief about the format: a misordered field, a
+//! misread constructor tag, a wrong scalar width. Then the same wrong term is
+//! decoded twice, and the differential and the council both agree with it. Only a
+//! reader that does not share that knowledge catches it: the Reference loading the
+//! same `.olean`, or a §8.7 foreign witness such as lean4checker.
+//!
+//! **Nor does it make the checker's judgment independent of K1's (§8.3b, §8.3c),
+//! and that independence is thinner than the charter's first line suggests.**
+//! What differs, and holds:
+//! * the reduction code is this crate's own (flat arenas, explicit frames);
+//! * public weak-head reduction unfolds safe definitions eagerly.
+//!
+//! Conversion has converged. It unfolds one definition at a time in descending
+//! definitional height, the order K1 takes from the pin. Checker fixes have been
+//! made to match the pin's lazy-delta details that K1 also follows (`87c08a69`,
+//! `d37e0d83`). Two took K1 as a model beside the pin: `c1047c3f`'s "Upstream
+//! Lean 4 / K1" same-head shortcut, and the structure-eta fix `fln-51y8` comment
+//! 2869 planned with K1's `tc.rs` as its reference. A misreading of the
+//! specification that both engines took from one source is the R6 common mode, and
+//! only the external witnesses cover it. The rules below keep this from thinning
+//! further. Each can be checked in review from the diff and the commit message:
+//!
+//! 1. A checker fix cites the pinned Reference (a source line at the pin) or a KR
+//!    row of `KERNEL_CONTRACT.md` as its authority, never `fln-kernel`'s source. A
+//!    commit or bead comment that justifies checker behaviour by K1's code is a
+//!    finding against this policy.
+//! 2. Public weak-head reduction stays eager. A change that makes `whnf.rs` defer
+//!    delta the way K1's conversion does needs its own bead arguing why §8.3b's
+//!    difference has to go.
+//! 3. A performance fix here uses this crate's own means (its arenas and memos). It
+//!    does not port a K1 cache, shortcut or ordering. Where the pin itself requires
+//!    an ordering, as lazy delta does, the fix cites the pin, per rule 1.
+//! 4. Nothing on the `.olean` read path decodes through another crate's reader.
+//!    `checker_reader_closure` measures this, and `FLN-STRUCT-042` keeps that
+//!    measurement in force.
 //!
 //! ## Semantic registry — every name above, bound to the rule that refuses it
 //!
@@ -294,16 +382,16 @@
 //! line stops containing its construct, and if the prose cites a location this registry does
 //! not cover. **Fix the registry, not the test** — the registry is the source.
 //!
-//! **`@@ <item>` closes the tolerance that containment cannot see, and five rows carry it.**
+//! **`@@ <item>` closes the tolerance that containment cannot see, and four rows carry it.**
 //! Containment asks only whether line N holds construct C. Where C **recurs** in its file that
 //! is satisfied by *any* occurrence, so a shift can move a citation onto a different site and
 //! stay green — the tolerance is the distance between occurrences, and it is the reason
 //! `0f2ae0ba` shifted four of AGENTS.md's citations by 45 lines while only two reddened. A row
 //! whose construct recurs must therefore name the item the line sits inside, and that name is
-//! checked. `ExprNode::Sort { level }` occurs **7** times in `tc.rs` and `!e.has_fvar()` **2**,
-//! which is why exactly those five rows are sited and the other ten are not: where a construct
-//! occurs once, any shift already breaks containment, so a site check there could never fail
-//! and would be decoration reading as coverage.
+//! checked. `ExprNode::Sort { level }` occurs **9** times in `tc.rs` and
+//! `e.loose_bvar_range() <= k` **2**, which is why those four rows are sited and the other
+//! eleven are not: where a construct occurs once, any shift already breaks containment, so a
+//! site check there could never fail and would be decoration reading as coverage.
 //!
 //! **Measured before it was built, at `84f35ea6`, over all 15 rows:** every one was still on
 //! its original occurrence and inside its original item, so the tolerance was real and had
@@ -314,18 +402,18 @@
 //! that the prose reading the site is sound.
 //!
 //! ```text
-//! cite crates/fln-kernel/src/tc.rs:3670 :: lt.is_equiv(ls)
-//! cite crates/fln-kernel/src/tc.rs:3610 :: ExprNode::Sort { level } @@ fn major_to_cnstr_when_structure
-//! cite crates/fln-kernel/src/tc.rs:4218 :: ExprNode::Sort { level } @@ fn is_prop
-//! cite crates/fln-kernel/src/tc.rs:5771 :: ExprNode::Sort { level } @@ fn finish_infer_proj
-//! cite crates/fln-kernel/src/tc.rs:1893 :: e.loose_bvar_range() <= k
-//! cite crates/fln-kernel/src/tc.rs:5304 :: !e.has_fvar() || active == 0
-//! cite crates/fln-kernel/src/tc.rs:5499 :: if !e.has_fvar() {
-//! cite crates/fln-hash/src/canon.rs:1160 :: impl Canonical for Expr
-//! cite crates/fln-hash/src/canon.rs:658 :: pub trait Canonical: Sized
-//! cite crates/fln-core/src/expr.rs:511 :: impl PartialEq for Expr
-//! cite crates/fln-conformance/src/witness.rs:542 :: id: "B3-INDEPENDENT-CHECKER"
-//! cite tools/structure-guard/src/checks.rs:1116 :: code: "FLN-STRUCT-037"
+//! cite crates/fln-kernel/src/tc.rs:5393 :: lt.is_equiv(ls)
+//! cite crates/fln-kernel/src/tc.rs:5318 :: ExprNode::Sort { level } @@ fn major_to_cnstr_when_structure
+//! cite crates/fln-kernel/src/tc.rs:6019 :: ExprNode::Sort { level } @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:7756 :: ExprNode::Sort { level } @@ fn finish_infer_proj
+//! cite crates/fln-kernel/src/tc.rs:3142 :: e.loose_bvar_range() <= k @@ fn instantiate
+//! cite crates/fln-kernel/src/tc.rs:7253 :: !e.has_fvar() || active == 0
+//! cite crates/fln-kernel/src/tc.rs:7460 :: if s1 >= e.loose_bvar_range() {
+//! cite crates/fln-hash/src/canon.rs:1400 :: impl Canonical for Expr
+//! cite crates/fln-hash/src/canon.rs:889 :: pub trait Canonical: Sized
+//! cite crates/fln-core/src/expr.rs:565 :: impl PartialEq for Expr
+//! cite crates/fln-conformance/src/witness.rs:585 :: id: "B3-INDEPENDENT-CHECKER"
+//! cite tools/structure-guard/src/checks.rs:1126 :: code: "FLN-STRUCT-037"
 //! cite tools/structure-guard/tests/seeded.rs:1322 :: fn the_checker_boundary_baseline_is_clean
 //! cite tools/structure-guard/tests/seeded.rs:1332 :: fn every_semantic_item_is_refused_inside_fln_checker
 //! cite tools/structure-guard/tests/seeded.rs:1367 :: fn naming_a_semantic_item_in_prose_is_not_a_violation
@@ -357,6 +445,11 @@
 //! line number, not by shifting the old numbers — a shift assumes they moved together, which is
 //! the assumption that produced the plausible-looking `witness.rs:479 (historical)` this
 //! registry exists to prevent.
+//!
+//! **A third rot, from `7318031d`:** all seven `tc.rs` rows moved (+15 for the
+//! `loose_bvar_range` row, +33 for the rest) and `ExprNode::Sort { level }` grew from 7
+//! occurrences to 9. Re-derived row by row, by construct and by enclosing item, never by
+//! applying the shift.
 #![forbid(unsafe_code)]
 
 pub mod admit;
@@ -366,7 +459,9 @@ pub mod infer;
 pub mod instantiate;
 pub mod nat_reduce;
 pub mod numeric;
+pub mod olean;
 pub mod policy;
+pub mod reading;
 pub mod string_reduce;
 pub mod term;
 pub mod universe;

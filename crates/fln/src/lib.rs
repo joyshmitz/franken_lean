@@ -25,31 +25,43 @@
 //! long-lived server transport remains a separate, unfinished product surface.
 
 #![forbid(unsafe_code)]
+// Bounded runtime Format projection uses fallible boxes for untrusted output.
+// (The import frontier's allocation-failure hook moved to `fln-admission`.)
+#![feature(allocator_ext)]
+
+pub mod axioms;
+pub mod capsule;
+pub mod imported_ir;
+pub mod imported_macros;
+pub mod imported_parsers;
+mod olean_imports;
+pub mod parallel_elab;
+pub mod pretty;
+pub mod source_check;
+mod source_evaluation;
+mod source_execution;
+pub mod source_format;
+mod source_intrinsics;
+pub mod source_main;
+#[cfg(test)]
+mod source_nat_add_binding_tests;
+mod source_records;
+pub use source_records::SourceDeclarationAdmission;
+mod linters;
+#[cfg(test)]
+mod source_seed_names;
+mod unused_variables;
+pub use fln_rt::obj::{CapturedStdout, StdoutCapture, StdoutCaptureError, flush_native_stdout};
+pub use source_check::{SourceCheckError, SourceCheckLimits, SourceFileCheck};
 
 pub use fln_checker::admit::{
     AdmissionBudget as CheckerAdmissionBudget, AdmissionGround as CheckerAdmissionGround,
 };
-use fln_checker::admit::{
-    BlockVerdict as CheckerBlockVerdict, InductiveVerdict as CheckerInductiveVerdict,
-    QuotientVerdict as CheckerQuotientVerdict, Verdict as CheckerVerdict,
-};
+use fln_checker::environment::ConstantEnvironment as CheckerConstantEnvironment;
+#[cfg(test)]
+use fln_checker::environment::ConstantKind as CheckerConstantKind;
 pub use fln_checker::environment::EnvironmentBudget as CheckerEnvironmentBudget;
-use fln_checker::environment::{
-    ConstantDeclaration as CheckerConstantDeclaration, ConstantEntry as CheckerConstantEntry,
-    ConstantEnvironment as CheckerConstantEnvironment, ConstantKind as CheckerConstantKind,
-    ConstantSafety as CheckerConstantSafety,
-    ConstructorDeclaration as CheckerConstructorDeclaration,
-    DefinitionBody as CheckerDefinitionBody, DefinitionSafety as CheckerDefinitionSafety,
-    EnvironmentOutcome as CheckerEnvironmentOutcome,
-    InductiveDeclaration as CheckerInductiveDeclaration, QuotientKind as CheckerQuotientKind,
-    RecursorDeclaration as CheckerRecursorDeclaration, RecursorRule as CheckerRecursorRule,
-    ReducibilityHint as CheckerReducibilityHint,
-};
 pub use fln_checker::wire::DecodeBudget as CheckerDecodeBudget;
-use fln_checker::wire::{
-    DecodeOutcome as CheckerDecodeOutcome, WireExpr as CheckerExpr, WireName as CheckerName,
-    decode_expr as checker_decode_expr, decode_name as checker_decode_name,
-};
 pub use fln_comp::fir::LoweringError;
 use fln_comp::fir::ValueType;
 use fln_comp::flbc::CallableResultOwnership;
@@ -57,6 +69,9 @@ pub use fln_comp::flbc::{CodecError, CodecLimits, ValidatedProgram};
 use fln_comp::ingress::{
     FunctionBinding, IngressResource, IntrinsicBinding, LambdaBinding, LambdaRecursion,
 };
+pub mod ir;
+mod runtime;
+mod runtime_imports;
 pub use fln_comp::ingress::{IngressError, IngressLimits, ScalarConstructorBinding};
 pub use fln_core::diag::{
     DiagnosticChannel, DiagnosticColorPolicy, DiagnosticEpoch, DiagnosticFormat,
@@ -71,7 +86,7 @@ pub use fln_core::mode::{
     ReproducibilityProfile, TargetId,
 };
 pub use fln_core::name::{LeafView, Name};
-pub use fln_core::options::KVMap;
+pub use fln_core::options::{DataValue, KVMap};
 pub use fln_core::outcome::{Inconclusive, InternalFault, Outcome};
 pub use fln_elab::{
     DefinitionFrontendError, NatDefinitionFrontendError, seed::SeedEnvironmentError,
@@ -81,9 +96,12 @@ pub use fln_env::constants::{
     InductiveVal, OpaqueVal, QuotKind, QuotVal, RecursorRule, RecursorVal, ReducibilityHints,
     TheoremVal,
 };
-use fln_env::environment::DeclarationCommitted;
 pub use fln_env::environment::{DeclarationBudget, Environment};
-pub use fln_env::modules::CancellationProbe;
+pub use fln_env::module_apply::{
+    AppliedExtensionRangeWitness, AppliedModulePayload, ExtensionPayload, ModuleApplyCheckpoint,
+    ModuleApplyPrepareError, ModuleApplyState, ModuleApplyStateError, ModuleApplyTransactionId,
+};
+pub use fln_env::modules::{CancellationProbe, ModuleEpoch, ModuleGraph, ModuleId};
 pub use fln_env::pmap::CollisionBudget;
 pub use fln_hash::canon::CanonError as FlbcProductSidecarCodecError;
 use fln_hash::canon::{CanonWriter, Canonical};
@@ -93,11 +111,7 @@ pub use fln_hash::product::{
 };
 pub use fln_hash::root::LogicalRoot;
 pub use fln_kernel::Declaration;
-use fln_kernel::capability::{Published, admit};
-use fln_kernel::council::{
-    Council, CouncilOutcome, Seat, SeatBounds, SeatOrigin, SeatVerdict, convene,
-};
-pub use fln_kernel::verdict::{Budget, RejectClass};
+pub use fln_kernel::verdict::{Budget, EngineId, RejectClass};
 pub use fln_olean::artifact::{
     ArtifactByteHash, ArtifactError, ArtifactIdentityPlane, ArtifactLimits, ArtifactMemberInput,
     ArtifactMemberRecord, ArtifactPointer, ArtifactPublication, ArtifactResource,
@@ -107,8 +121,9 @@ pub use fln_olean::artifact::{
     SCHEMA_ARTIFACT_SET_MANIFEST, StagedArtifactSet, artifact_byte_hash, artifact_semantic_hash,
     publish_file_atomic, publish_file_atomic_new,
 };
+#[cfg(test)]
+use fln_olean::decl::DeclDecoder;
 pub use fln_olean::decl::DeclError as OleanDeclarationError;
-use fln_olean::decl::{DeclDecoder, verify_private_superset};
 pub use fln_olean::format::{
     ILEAN_VERSION, OLEAN_ACCEPTED_VERSIONS, PIN_COMMIT as OLEAN_PIN_COMMIT,
     PIN_TAG as OLEAN_PIN_TAG, REGION_ALIGN as OLEAN_REGION_ALIGN,
@@ -117,6 +132,7 @@ pub use fln_olean::ilean::{
     Ilean, IleanBudget, IleanDeclInfo, IleanError, IleanImport, IleanLocation, IleanRefIdent,
     IleanRefInfo, decode_ilean, encode_ilean,
 };
+pub use fln_olean::ir::{IrDecl, IrDecodeError, IrDecodeLimits, IrModule};
 pub use fln_olean::rebuild::RebuildReport as OleanRebuildReport;
 use fln_olean::region::OleanView;
 pub use fln_olean::region::{
@@ -142,13 +158,83 @@ pub use fln_verdict::{
     BvDecideInternalFault, BvDecideLimits, BvDecideRefusal, BvDecideRequest, BvDecideTelemetry,
     BvExpr, BvShiftOp, BvUnaryOp, UnsupportedBvOp,
 };
-use fln_vm::interpreter::CommandExecutionContext;
+use fln_vm::interpreter::{CommandExecutionContext, ExecutionCacheContext, InlineCaches};
 pub use fln_vm::interpreter::{
     ExecutionLimits as VmExecutionLimits, ValueKind as VmValueKind, VmExit, nat_decimal,
     value_kind as vm_value_kind,
 };
+pub use source_evaluation::{
+    EvaluationPresentation, EvaluationResultPresentation, IoEvaluationOutcome,
+    IoEvaluationProjectionError,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+// The `.olean` import-admission council lives in `fln-admission` (bead
+// `fln-import-reuse-composes-4ngt`), a crate that cannot reach the elaborator,
+// compiler, VM or runtime. Every name it had here is still `fln::<name>`; the
+// result records that carry a successor engine carry an `Engine` here.
+use fln_admission::{
+    Admitted, ArtifactReadings, ConstantReferenceCollectionError, ReadingCheck,
+    collect_constant_references, display_names, merge_frontier_entry, plan_olean_declarations,
+};
+pub use fln_admission::{
+    CHECKER_POLICY_SCHEMA, CheckedOleanModule, CheckerAgreement, CheckerContentDigest,
+    CheckerExecutionLimits, CheckerHighRiskForm, CheckerPolicySummary, CheckerPolicyV1,
+    CheckerRiskProfile, CheckerSelectionDecision, CheckerSelectionReason,
+    DEFAULT_HIGH_RISK_K1_STEPS, DeclarationPolicyOutcome, DecodedOlean, EngineAdmissionError,
+    EngineAdmissionLimits, FrontierEstimateDirection, FrontierMemorySample, FrontierMemorySource,
+    FrontierRunHooks, HostAllocationFailure, HostProcessMemorySource, IndependentReading,
+    OleanCheckError, OleanCheckLimits, OleanCheckedDeclaration, OleanCompanionPart,
+    OleanDecodeError, OleanDecodeLimits, OleanDecodeMemoryRetry, OleanFrontierEvent,
+    OleanFrontierJobs, OleanFrontierMemoryAttribution, OleanFrontierMemoryRetry, OleanFrontierRow,
+    OleanModuleInput, OleanModulePart, OleanModuleVerdict, PerDeclarationModuleCheck,
+    PerDeclarationModuleOutcome, ProvisionalCounts, ProvisionalDeclarationUnit,
+    ProvisionalDeclarationVerdict, ProvisionalEnvironment, ProvisionalFrontierRow,
+    ProvisionalModuleVerdict, ProvisionalRootSummary, VerificationPolicy,
+    check_decoded_olean_per_declaration, classify_blocked_eligibility, classify_declaration_risks,
+    compute_root_dominators, declaration_content_digest, decode_olean_artifact,
+    decode_olean_module_artifacts, decode_olean_module_input, install_host_allocation_failure_hook,
+    olean_module_imports,
+};
+// Council internals that `fln`'s own unit tests still drive through an `Engine`.
+#[cfg(test)]
+use fln_admission::{
+    ArtifactReadingsError, CheckerReading, FrontierAccepted, FrontierDone, FrontierEngines,
+    FrontierJob, FrontierRetained, ReadingObjection, checked_olean_declaration, checker_name_text,
+    decode_checker_name, decode_olean_module_input_with, decode_olean_module_inputs_using,
+    frontier_base_of, frontier_error_verdict, frontier_guarded, olean_host_memory_refusal,
+};
+
+/// Authoritative result of checking every decoded declaration in one
+/// standalone `.olean` ([`fln_admission::CheckedOlean`]).
+pub type CheckedOlean = fln_admission::CheckedOlean<Engine>;
+/// Atomic result of checking a closed set of named `.olean` modules
+/// ([`fln_admission::CheckedOleanSet`]).
+pub type CheckedOleanSet = fln_admission::CheckedOleanSet<Engine>;
+/// Per-module result of checking a closed `.olean` set
+/// ([`fln_admission::OleanFrontier`]).
+pub type OleanFrontier<E = Engine> = fln_admission::OleanFrontier<E>;
+/// Provisional Phase-1 + Phase-2 result of checking a closed `.olean` set past
+/// inconclusive imports ([`fln_admission::ProvisionalFrontier`]).
+pub type ProvisionalFrontier<E = Engine> = fln_admission::ProvisionalFrontier<E>;
+/// The authoritative outputs of one completed admission-only transition
+/// ([`fln_admission::DeclarationAdmission`]).
+pub type DeclarationAdmission = fln_admission::DeclarationAdmission<Engine>;
+/// One admission without its root transition ([`fln_admission::UnrootedAdmission`]).
+type UnrootedAdmission = fln_admission::UnrootedAdmission<Engine>;
+
+/// The checker's reading of `parts` (`[X.olean]`, or the module-system chain
+/// `[X.olean, X.olean.server, X.olean.private]`), from their bytes alone:
+/// [`fln_admission::independent_reading`], the reading the import council consults.
+///
+/// This stays a function of `fln`, not a re-export, because it is the root the linker
+/// measures: `fln-conformance`'s `checker-reader-probe` references nothing else, and its
+/// test refuses any `fln-core`, `fln-olean`, `fln-env`, `fln-rt` or `fln-kernel` function
+/// the linker keeps reachable from here.
+pub fn independent_reading(parts: &[&[u8]], limits: OleanDecodeLimits) -> IndependentReading {
+    fln_admission::independent_reading(parts, limits)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryProjection {
@@ -243,6 +329,7 @@ pub enum ClosedVmValueError {
     StringMissingTrailingNul,
     StringSizeExceedsBuffer { size: usize, buffer: usize },
     StringPayloadIsNotUtf8,
+    InvalidFloatRepresentation { source_type: &'static str },
 }
 
 impl fmt::Display for ClosedVmValueError {
@@ -264,11 +351,92 @@ impl fmt::Display for ClosedVmValueError {
             Self::StringPayloadIsNotUtf8 => {
                 formatter.write_str("returned String payload was not UTF-8")
             }
+            Self::InvalidFloatRepresentation { source_type } => write!(
+                formatter,
+                "returned {source_type} did not use its boxed scalar representation"
+            ),
         }
     }
 }
 
 impl std::error::Error for ClosedVmValueError {}
+
+/// The exact bits of a typed source floating-point result. Keeping the bits
+/// preserves signed zero and allows stable equality even for NaN results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedFloatValue {
+    Float(u64),
+    Float32(u32),
+}
+
+impl fmt::Display for ClosedFloatValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match *self {
+            Self::Float(bits) => f64::from_bits(bits),
+            Self::Float32(bits) => f64::from(f32::from_bits(bits)),
+        };
+        if value.is_nan() {
+            formatter.write_str("NaN")
+        } else {
+            write!(formatter, "{value:.6}")
+        }
+    }
+}
+
+/// Project a floating-point result using its checked source runtime type.
+///
+/// Float boxes share their physical layout with other scalar boxes; the
+/// untyped [`closed_vm_value`] therefore deliberately does not guess their
+/// type. Pass the `runtime_type` carried by a source execution here. Unknown
+/// types return `Ok(None)` and malformed boxes return a typed error.
+pub fn closed_float_value(
+    runtime_type: &Expr,
+    exit: &VmExit,
+) -> Result<Option<ClosedFloatValue>, ClosedVmValueError> {
+    let ExprNode::Const { name, levels } = runtime_type.node() else {
+        return Ok(None);
+    };
+    if !levels.is_empty() {
+        return Ok(None);
+    }
+    let width = if name == &Name::from_components(["Float"]) {
+        FloatWidth::Binary64
+    } else if name == &Name::from_components(["Float32"]) {
+        FloatWidth::Binary32
+    } else {
+        return Ok(None);
+    };
+    width.project(exit).map(Some)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FloatWidth {
+    Binary32,
+    Binary64,
+}
+
+impl FloatWidth {
+    fn project(self, exit: &VmExit) -> Result<ClosedFloatValue, ClosedVmValueError> {
+        let VmExit::Returned(returned) = exit else {
+            return Err(ClosedVmValueError::NonReturningExit);
+        };
+        let value = &returned.value;
+        let error = ClosedVmValueError::InvalidFloatRepresentation {
+            source_type: match self {
+                Self::Binary32 => "Float32",
+                Self::Binary64 => "Float",
+            },
+        };
+        if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
+            return Err(error);
+        }
+        match self {
+            Self::Binary32 => value.try_ctor_scalar_u32(0).map(ClosedFloatValue::Float32),
+            Self::Binary64 => value.try_ctor_scalar_u64(0).map(ClosedFloatValue::Float),
+        }
+        .ok_or(error)
+    }
+}
 
 /// Copy one returned scalar, nonnegative mpz, or String out of Marrow's runtime
 /// representation.
@@ -281,19 +449,24 @@ pub fn closed_vm_value(exit: &VmExit) -> Result<Option<ClosedVmValue>, ClosedVmV
     let VmExit::Returned(returned) = exit else {
         return Err(ClosedVmValueError::NonReturningExit);
     };
-    if returned.value.is_scalar() {
-        return Ok(Some(ClosedVmValue::Scalar(returned.value.unbox())));
+    closed_obj_value(&returned.value)
+}
+
+/// [`closed_vm_value`] for one runtime object, returned or nested in one.
+fn closed_obj_value(value: &fln_rt::obj::Obj) -> Result<Option<ClosedVmValue>, ClosedVmValueError> {
+    if value.is_scalar() {
+        return Ok(Some(ClosedVmValue::Scalar(value.unbox())));
     }
-    if vm_value_kind(&returned.value) == VmValueKind::Mpz {
-        return Ok(nat_decimal(&returned.value).map(ClosedVmValue::NonnegativeMpz));
+    if vm_value_kind(value) == VmValueKind::Mpz {
+        return Ok(nat_decimal(value).map(ClosedVmValue::NonnegativeMpz));
     }
-    if vm_value_kind(&returned.value) != VmValueKind::String {
+    if vm_value_kind(value) != VmValueKind::String {
         return Ok(None);
     }
 
     // `string_view` asserts. This door is embedder-facing: a hostile
     // header must be a typed `ClosedVmValueError`, never a process death.
-    let Some((size, _, _, bytes)) = returned.value.try_string_view() else {
+    let Some((size, _, _, bytes)) = value.try_string_view() else {
         return Err(ClosedVmValueError::InconsistentStringHeader);
     };
     let Some(content_size) = size.checked_sub(1) else {
@@ -311,6 +484,178 @@ pub fn closed_vm_value(exit: &VmExit) -> Result<Option<ClosedVmValue>, ClosedVmV
     let content = std::str::from_utf8(&bytes[..content_size])
         .map_err(|_| ClosedVmValueError::StringPayloadIsNotUtf8)?;
     Ok(Some(ClosedVmValue::String(content.to_owned())))
+}
+
+/// How a closed result is read, decided by its source type: `Nat`, `String`, `Bool`, or a
+/// `List` of one of these, nested to any depth. A list cannot be read without its type, since
+/// `List.nil` and the `Nat` zero are the same boxed scalar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedValueShape {
+    Nat,
+    String,
+    Bool,
+    List(Box<ClosedValueShape>),
+}
+
+/// A closed result read under a [`ClosedValueShape`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedShapedValue {
+    /// Exact decimal digits.
+    Nat(String),
+    String(String),
+    Bool(bool),
+    List(Vec<ClosedShapedValue>),
+}
+
+/// Why a returned value could not be read under its shape. Distinct from
+/// [`ClosedVmValueError`], whose String rules the leaves still apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedShapedValueError {
+    Value(ClosedVmValueError),
+    /// The value is not the shape's runtime representation: for example a `List` cell that is
+    /// neither the boxed `List.nil` nor a two-field `List.cons` constructor, or a `Bool` scalar
+    /// other than 0 or 1.
+    Representation {
+        expected: &'static str,
+    },
+    /// More cells and leaves than the caller allows.
+    TooLarge {
+        limit: usize,
+    },
+}
+
+impl fmt::Display for ClosedShapedValueError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Value(error) => error.fmt(formatter),
+            Self::Representation { expected } => {
+                write!(formatter, "returned value is not a runtime {expected}")
+            }
+            Self::TooLarge { limit } => {
+                write!(
+                    formatter,
+                    "returned value has more than {limit} cells and leaves"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClosedShapedValueError {}
+
+/// Read a returned value under `shape`, visiting at most `max_nodes` list cells and leaves.
+/// Iterative: neither a long list nor a deeply nested one recurses on the host stack.
+/// `List.nil` is the boxed scalar 0 (the Marrow ABI's form) or a fieldless constructor object
+/// with tag 0 (the form Golem's compiled code builds, measured 2026-10-06), and `List.cons h t`
+/// a constructor object with tag 1 and exactly the two object fields `h` and `t`; anything else
+/// is a typed refusal.
+pub fn closed_vm_shaped_value(
+    exit: &VmExit,
+    shape: &ClosedValueShape,
+    max_nodes: usize,
+) -> Result<ClosedShapedValue, ClosedShapedValueError> {
+    enum Task<'a> {
+        Read(fln_rt::obj::Obj, &'a ClosedValueShape),
+        Collect(usize),
+    }
+    let VmExit::Returned(returned) = exit else {
+        return Err(ClosedShapedValueError::Value(
+            ClosedVmValueError::NonReturningExit,
+        ));
+    };
+    let mut budget = max_nodes;
+    let mut spend = || {
+        budget = budget
+            .checked_sub(1)
+            .ok_or(ClosedShapedValueError::TooLarge { limit: max_nodes })?;
+        Ok::<(), ClosedShapedValueError>(())
+    };
+    let mut tasks = vec![Task::Read(returned.value.clone_ref(), shape)];
+    let mut values: Vec<ClosedShapedValue> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Read(value, ClosedValueShape::List(element)) => {
+                let mut heads = Vec::new();
+                let mut cell = value;
+                loop {
+                    spend()?;
+                    if cell.is_scalar() {
+                        if cell.unbox() != 0 {
+                            return Err(ClosedShapedValueError::Representation {
+                                expected: "List",
+                            });
+                        }
+                        break;
+                    }
+                    // Golem's compiled code also builds `List.nil` as a fieldless tag-0 object.
+                    if vm_value_kind(&cell) == VmValueKind::Ctor(0) && cell.header().other == 0 {
+                        break;
+                    }
+                    let cons = vm_value_kind(&cell) == VmValueKind::Ctor(1)
+                        && cell.try_ctor_child(2).is_none();
+                    let (Some(head), Some(tail), true) =
+                        (cell.try_ctor_child(0), cell.try_ctor_child(1), cons)
+                    else {
+                        return Err(ClosedShapedValueError::Representation { expected: "List" });
+                    };
+                    heads.push(head);
+                    cell = tail;
+                }
+                tasks.push(Task::Collect(heads.len()));
+                for head in heads.into_iter().rev() {
+                    tasks.push(Task::Read(head, element));
+                }
+            }
+            Task::Read(value, leaf) => {
+                spend()?;
+                let read = closed_obj_value(&value).map_err(ClosedShapedValueError::Value)?;
+                values.push(match (leaf, read) {
+                    (ClosedValueShape::Nat, Some(ClosedVmValue::Scalar(n))) => {
+                        ClosedShapedValue::Nat(n.to_string())
+                    }
+                    (ClosedValueShape::Nat, Some(ClosedVmValue::NonnegativeMpz(digits))) => {
+                        ClosedShapedValue::Nat(digits)
+                    }
+                    (ClosedValueShape::String, Some(ClosedVmValue::String(text))) => {
+                        ClosedShapedValue::String(text)
+                    }
+                    (ClosedValueShape::Bool, Some(ClosedVmValue::Scalar(0))) => {
+                        ClosedShapedValue::Bool(false)
+                    }
+                    (ClosedValueShape::Bool, Some(ClosedVmValue::Scalar(1))) => {
+                        ClosedShapedValue::Bool(true)
+                    }
+                    (ClosedValueShape::Nat, _) => {
+                        return Err(ClosedShapedValueError::Representation { expected: "Nat" });
+                    }
+                    (ClosedValueShape::String, _) => {
+                        return Err(ClosedShapedValueError::Representation { expected: "String" });
+                    }
+                    (ClosedValueShape::Bool, _) => {
+                        return Err(ClosedShapedValueError::Representation { expected: "Bool" });
+                    }
+                    // List shapes are read by the arm above; this one only completes the match.
+                    (ClosedValueShape::List(_), _) => {
+                        return Err(ClosedShapedValueError::Representation { expected: "List" });
+                    }
+                });
+            }
+            Task::Collect(count) => {
+                let start = values
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(ClosedShapedValueError::Representation { expected: "List" })?;
+                let items = values.split_off(start);
+                values.push(ClosedShapedValue::List(items));
+            }
+        }
+    }
+    match (values.pop(), values.is_empty()) {
+        (Some(value), true) => Ok(value),
+        _ => Err(ClosedShapedValueError::Representation {
+            expected: "closed value",
+        }),
+    }
 }
 
 /// Validates and executes one canonical FLBC artifact through Golem.
@@ -344,6 +689,7 @@ pub fn decode_flbc_product_sidecar(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRunSidecarBuildError {
     EmptyExecutionBatch,
+    SourceProgramInputs { reason: &'static str },
     UnsupportedTarget { target: String },
     Closure(ProductSidecarBuildRefusal),
 }
@@ -353,6 +699,9 @@ impl std::fmt::Display for SourceRunSidecarBuildError {
         match self {
             Self::EmptyExecutionBatch => {
                 f.write_str("cannot bind a sidecar to an empty execution batch")
+            }
+            Self::SourceProgramInputs { reason } => {
+                write!(f, "cannot bind the source program inputs: {reason}")
             }
             Self::UnsupportedTarget { target } => {
                 write!(
@@ -388,165 +737,49 @@ impl std::fmt::Display for SourceRunSidecarVerificationError {
     }
 }
 
-/// Independent resource ceilings for pinned-format `.olean` inspection.
-///
-/// The byte ceiling is checked before any parsing or whole-file auditing.
-/// Each object budget applies to its named pass rather than being silently
-/// shared across passes.
-#[derive(Debug, Clone, Copy)]
-pub struct OleanDecodeLimits {
-    pub max_bytes: usize,
-    pub graph: OleanWalkBudget,
-    pub module: OleanWalkBudget,
-    pub declarations: OleanWalkBudget,
-}
-
-impl OleanDecodeLimits {
-    /// Construct limits with an explicit whole-artifact ceiling and the
-    /// codec's conservative default object budgets.
-    pub fn new(max_bytes: usize) -> Self {
-        let objects = OleanWalkBudget::default();
-        Self {
-            max_bytes,
-            graph: objects,
-            module: objects,
-            declarations: objects,
-        }
-    }
-}
-
-/// A fully decoded, by-value view of one pinned-format `.olean` artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedOlean {
-    pub header: OleanHeader,
-    pub walk: OleanWalkReport,
-    pub module: OleanModuleData,
-    pub constants: Vec<ConstantInfo>,
-    /// Whether the authoritative module-system server and private parts were
-    /// loaded in addition to the exported public part.
-    pub companion_parts_loaded: bool,
-}
-
-/// One non-public compacted region in a module-system `.olean` chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OleanCompanionPart {
-    Server,
-    Private,
-}
-
-impl fmt::Display for OleanCompanionPart {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Server => ".olean.server",
-            Self::Private => ".olean.private",
-        })
-    }
-}
-
-/// Typed refusal from the public `.olean` read path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OleanDecodeError {
-    ArtifactTooLarge {
-        bytes: usize,
-        limit: usize,
-    },
-    UnexpectedCompanionParts,
-    CompanionHeaderMismatch {
-        part: OleanCompanionPart,
-    },
-    CompanionRegion {
-        part: OleanCompanionPart,
-        error: OleanRegionError,
-    },
-    CompanionDeclaration {
-        part: OleanCompanionPart,
-        error: OleanDeclarationError,
-    },
-    Region(OleanRegionError),
-    Declaration(OleanDeclarationError),
-}
-
-impl fmt::Display for OleanDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ArtifactTooLarge { bytes, limit } => {
-                write!(f, ".olean artifact has {bytes} bytes; limit is {limit}")
-            }
-            Self::UnexpectedCompanionParts => write!(
-                f,
-                "standalone .olean artifact must not have module-system companion parts"
-            ),
-            Self::CompanionHeaderMismatch { part } => write!(
-                f,
-                "{part} identity fields do not match the exported .olean part"
-            ),
-            Self::CompanionRegion { part, error } => {
-                write!(f, "{part} region: {error}")
-            }
-            Self::CompanionDeclaration { part, error } => {
-                write!(f, "{part} declaration: {error}")
-            }
-            Self::Region(error) => write!(f, ".olean region: {error}"),
-            Self::Declaration(error) => write!(f, ".olean declaration: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for OleanDecodeError {}
-
-impl OleanDecodeError {
-    /// Whether this refusal is solely an explicit byte/object budget rather
-    /// than malformed input or a companion-chain identity failure.
-    pub const fn is_resource_exhaustion(&self) -> bool {
-        matches!(
-            self,
-            Self::ArtifactTooLarge { .. }
-                | Self::Region(
-                    OleanRegionError::BudgetExhausted { .. }
-                        | OleanRegionError::PayloadBudgetExhausted { .. }
-                )
-                | Self::Declaration(OleanDeclarationError::Budget { .. })
-                | Self::Declaration(OleanDeclarationError::Region(
-                    OleanRegionError::BudgetExhausted { .. }
-                        | OleanRegionError::PayloadBudgetExhausted { .. }
-                ))
-                | Self::CompanionRegion {
-                    error: OleanRegionError::BudgetExhausted { .. }
-                        | OleanRegionError::PayloadBudgetExhausted { .. },
-                    ..
-                }
-                | Self::CompanionDeclaration {
-                    error: OleanDeclarationError::Budget { .. },
-                    ..
-                }
-                | Self::CompanionDeclaration {
-                    error: OleanDeclarationError::Region(
-                        OleanRegionError::BudgetExhausted { .. }
-                            | OleanRegionError::PayloadBudgetExhausted { .. }
-                    ),
-                    ..
-                }
-        )
-    }
-}
-
-impl From<OleanRegionError> for OleanDecodeError {
-    fn from(error: OleanRegionError) -> Self {
-        Self::Region(error)
-    }
-}
-
-impl From<OleanDeclarationError> for OleanDecodeError {
-    fn from(error: OleanDeclarationError) -> Self {
-        Self::Declaration(error)
-    }
-}
-
 /// Typed refusal from the public pinned `.olean` rebuild path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OleanRebuildError {
+    /// The artifact, or a module chain's parts together, exceed the byte bound.
     ArtifactTooLarge { bytes: usize, limit: usize },
+    /// A standalone artifact refused by the region rebuild.
     Region(OleanRegionError),
+    /// One part of a module chain refused by the region rebuild, in the
+    /// address space of the parts loaded before it.
+    PartRegion {
+        part: OleanModulePart,
+        error: OleanRegionError,
+    },
+    /// `part` was supplied without `missing`, a part the Reference loads
+    /// before it. A companion stores pointers into its predecessors, so it
+    /// cannot be rebuilt without them.
+    MissingPredecessor {
+        part: OleanModulePart,
+        missing: OleanModulePart,
+    },
+    /// `part`'s fixed header is not the pinned toolchain's: its `flags`,
+    /// `githash` or `lean_version` differ (bead `fln-fur.1`). A standalone
+    /// artifact is named [`OleanModulePart::Exported`]. The rebuild re-derives
+    /// these fields from their parsed values, so without this a forged header
+    /// rebuilds byte-identically and is reported as verified.
+    HeaderNotPinned {
+        part: OleanModulePart,
+        mismatch: fln_olean::pin::HeaderPinMismatch,
+    },
+}
+
+/// Refuse a part the pinned toolchain did not write before re-deriving it, in
+/// the order every pinned decode door uses: the envelope first, so a malformed
+/// file is still refused as itself, then the header. `region` maps an envelope
+/// refusal to the caller's error shape.
+fn require_pinned_rebuild_header(
+    bytes: &[u8],
+    part: OleanModulePart,
+    region: impl FnOnce(OleanRegionError) -> OleanRebuildError,
+) -> Result<(), OleanRebuildError> {
+    OleanView::parse(bytes).map_err(region)?;
+    fln_olean::pin::check_pinned_header(bytes)
+        .map_err(|mismatch| OleanRebuildError::HeaderNotPinned { part, mismatch })
 }
 
 impl fmt::Display for OleanRebuildError {
@@ -556,11 +789,40 @@ impl fmt::Display for OleanRebuildError {
                 write!(f, ".olean artifact has {bytes} bytes; limit is {limit}")
             }
             Self::Region(error) => write!(f, ".olean rebuild: {error}"),
+            Self::PartRegion { part, error } => write!(f, "{part} rebuild: {error}"),
+            Self::MissingPredecessor { part, missing } => write!(
+                f,
+                "{part} cannot be rebuilt without its predecessor {missing}, the part \
+                 it was compacted after"
+            ),
+            Self::HeaderNotPinned { part, mismatch } => {
+                write!(f, "incompatible {part} header: {mismatch}")
+            }
         }
     }
 }
 
 impl std::error::Error for OleanRebuildError {}
+
+impl OleanRebuildError {
+    /// Whether this refusal is solely an explicit byte/object budget rather
+    /// than malformed or incomplete input.
+    pub const fn is_resource_exhaustion(&self) -> bool {
+        matches!(
+            self,
+            Self::ArtifactTooLarge { .. }
+                | Self::Region(
+                    OleanRegionError::BudgetExhausted { .. }
+                        | OleanRegionError::PayloadBudgetExhausted { .. }
+                )
+                | Self::PartRegion {
+                    error: OleanRegionError::BudgetExhausted { .. }
+                        | OleanRegionError::PayloadBudgetExhausted { .. },
+                    ..
+                }
+        )
+    }
+}
 
 impl From<OleanRegionError> for OleanRebuildError {
     fn from(error: OleanRegionError) -> Self {
@@ -575,6 +837,13 @@ impl From<OleanRegionError> for OleanRebuildError {
 /// copies only declared content classes. Callers compare the returned bytes to
 /// the input and inspect the accounting report. It is not fresh `.olean`
 /// emission and does not resolve imports or kernel-check declarations.
+///
+/// The artifact must be a standalone region. A module-system companion
+/// (`.olean.server`, `.olean.private`) points into the parts written before
+/// it and is refused here; rebuild it with [`rebuild_olean_module_artifacts`].
+///
+/// A header the pinned toolchain did not write is refused as
+/// [`OleanRebuildError::HeaderNotPinned`] before anything is rebuilt.
 pub fn rebuild_olean_artifact(
     artifact: &[u8],
     max_bytes: usize,
@@ -585,1103 +854,175 @@ pub fn rebuild_olean_artifact(
             limit: max_bytes,
         });
     }
+    require_pinned_rebuild_header(
+        artifact,
+        OleanModulePart::Exported,
+        OleanRebuildError::Region,
+    )?;
     fln_olean::rebuild::rebuild(artifact).map_err(OleanRebuildError::from)
 }
 
-/// Audit and decode one `.olean` produced by the pinned Reference epoch.
+/// The physical parts of one module image handed to
+/// [`rebuild_olean_module_artifacts`]. The exported `.olean` is required; a
+/// companion is supplied only when the caller has it.
+#[derive(Debug, Clone, Copy)]
+pub struct OleanModuleParts<'a> {
+    pub exported: &'a [u8],
+    pub server: Option<&'a [u8]>,
+    pub private: Option<&'a [u8]>,
+}
+
+/// One re-derived physical part of a module image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OleanPartRebuild {
+    pub part: OleanModulePart,
+    pub bytes: Vec<u8>,
+    pub report: OleanRebuildReport,
+}
+
+/// Re-derive every supplied part of one module image, in load order.
 ///
-/// This is the existing Grimoire reader behind the embeddable facade: it
-/// validates the entire compacted region through the shared runtime audit,
-/// walks the reachable object graph, decodes `ModuleData`, and cross-checks
-/// every decoded declaration's stored computed fields. The returned values
-/// own their data and do not borrow the artifact.
+/// This is [`rebuild_olean_artifact`]'s door for module-system chains. Each
+/// part is rebuilt in the address space the Reference loads it in: the
+/// exported part alone, `.olean.server` against the exported part, and
+/// `.olean.private` against both. Bytes a part owns are re-derived exactly as
+/// for a standalone image; a pointer into an earlier part is re-derived from
+/// its validated address there, and the object it names is left to the part
+/// that owns it. The result has one entry per supplied part, in load order, and
+/// the caller compares each entry's bytes with that part's input.
 ///
-/// This function does not resolve imports, admit or kernel-check declarations,
-/// advance an [`Engine`], or write/re-emit `.olean` bytes.
-pub fn decode_olean_artifact(
-    artifact: &[u8],
-    limits: OleanDecodeLimits,
-) -> Result<DecodedOlean, OleanDecodeError> {
-    if artifact.len() > limits.max_bytes {
-        return Err(OleanDecodeError::ArtifactTooLarge {
-            bytes: artifact.len(),
-            limit: limits.max_bytes,
+/// Supplied parts must be a load-order prefix, the shape the Reference's
+/// `readModuleDataParts` accepts: a private part without the server part is
+/// [`OleanRebuildError::MissingPredecessor`]. `max_bytes` bounds the supplied
+/// parts together and is checked before any parsing. A region refusal names
+/// the part it came from, and the first refusal in load order stops the
+/// rebuild. Like [`rebuild_olean_artifact`], this is not fresh emission, does
+/// not resolve imports or kernel-check declarations, and does not establish
+/// that the parts came from one build. Every part's header is held to the pin
+/// before that part is rebuilt, and a refusal names the part
+/// ([`OleanRebuildError::HeaderNotPinned`]).
+pub fn rebuild_olean_module_artifacts(
+    parts: OleanModuleParts<'_>,
+    max_bytes: usize,
+) -> Result<Vec<OleanPartRebuild>, OleanRebuildError> {
+    if parts.private.is_some() && parts.server.is_none() {
+        return Err(OleanRebuildError::MissingPredecessor {
+            part: OleanModulePart::Private,
+            missing: OleanModulePart::Server,
         });
     }
-
-    let view = OleanView::parse(artifact)?;
-    view.shared_audit()?;
-    let walk = view.walk(limits.graph)?;
-    let module = view.module_data(limits.module)?;
-    let constants = DeclDecoder::new(&view, limits.declarations).decode_module_constants()?;
-
-    Ok(DecodedOlean {
-        header: view.header.clone(),
-        walk,
-        module,
-        constants,
-        companion_parts_loaded: false,
-    })
-}
-
-/// Audit and decode one complete module-system `.olean` artifact chain.
-///
-/// The exported part supplies the import graph and public module metadata.
-/// The private part supplies the authoritative constant array used by Lean's
-/// `import all` path, including definition bodies and private equation-compiler
-/// auxiliaries. The server and private regions are parsed in their original
-/// compacted address spaces, walked through their dependency-aware object
-/// graphs, and declaration-decoded before any result is returned. The shared
-/// runtime's full-surface auditor is single-region, so it audits the exported
-/// part only; extending that auditor across dependency regions remains a
-/// separate integrity obligation. This function does not resolve imports or
-/// admit any declaration into an [`Engine`].
-pub fn decode_olean_module_artifacts(
-    artifact: &[u8],
-    server_artifact: &[u8],
-    private_artifact: &[u8],
-    limits: OleanDecodeLimits,
-) -> Result<DecodedOlean, OleanDecodeError> {
-    let bytes = artifact
-        .len()
-        .checked_add(server_artifact.len())
-        .and_then(|total| total.checked_add(private_artifact.len()))
-        .ok_or(OleanDecodeError::ArtifactTooLarge {
-            bytes: usize::MAX,
-            limit: limits.max_bytes,
-        })?;
-    if bytes > limits.max_bytes {
-        return Err(OleanDecodeError::ArtifactTooLarge {
-            bytes,
-            limit: limits.max_bytes,
-        });
-    }
-
-    let public_view = OleanView::parse(artifact)?;
-    public_view.shared_audit()?;
-    public_view.walk(limits.graph)?;
-    let module = public_view.module_data(limits.module)?;
-    if !module.is_module {
-        return Err(OleanDecodeError::UnexpectedCompanionParts);
-    }
-    let exported_constants =
-        DeclDecoder::new(&public_view, limits.declarations).decode_module_constants()?;
-
-    let same_identity = |header: &OleanHeader| {
-        header.version == public_view.header.version
-            && header.flags == public_view.header.flags
-            && header.lean_version == public_view.header.lean_version
-            && header.githash == public_view.header.githash
-    };
-
-    let server_part = OleanCompanionPart::Server;
-    let server_view =
-        OleanView::parse_with_dependencies(server_artifact, &[artifact]).map_err(|error| {
-            OleanDecodeError::CompanionRegion {
-                part: server_part,
-                error,
-            }
-        })?;
-    if !same_identity(&server_view.header) {
-        return Err(OleanDecodeError::CompanionHeaderMismatch { part: server_part });
-    }
-    server_view
-        .walk(limits.graph)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
-            part: server_part,
-            error,
-        })?;
-    server_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
-            part: server_part,
-            error,
-        })?;
-    DeclDecoder::new(&server_view, limits.declarations)
-        .decode_module_constants()
-        .map_err(|error| OleanDecodeError::CompanionDeclaration {
-            part: server_part,
-            error,
-        })?;
-
-    let private_part = OleanCompanionPart::Private;
-    let private_view =
-        OleanView::parse_with_dependencies(private_artifact, &[artifact, server_artifact])
-            .map_err(|error| OleanDecodeError::CompanionRegion {
-                part: private_part,
-                error,
-            })?;
-    if !same_identity(&private_view.header) {
-        return Err(OleanDecodeError::CompanionHeaderMismatch { part: private_part });
-    }
-    let walk =
-        private_view
-            .walk(limits.graph)
-            .map_err(|error| OleanDecodeError::CompanionRegion {
-                part: private_part,
-                error,
-            })?;
-    private_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
-            part: private_part,
-            error,
-        })?;
-    let constants = DeclDecoder::new(&private_view, limits.declarations)
-        .decode_module_constants()
-        .map_err(|error| OleanDecodeError::CompanionDeclaration {
-            part: private_part,
-            error,
-        })?;
-
-    // Returning the private array INSTEAD of the exported one is sound only
-    // because it is a superset. That is a property of the Reference's emitter,
-    // not something the format enforces, and an unguarded assumption here would
-    // silently hand the kernel fewer declarations than the module declares —
-    // franken_lean-timy's failure mode reached by a different cause. The
-    // exported array was decoded above to validate it and was previously
-    // discarded; this makes that work load-bearing instead of adding a pass.
-    verify_private_superset(&exported_constants, &constants).map_err(|error| {
-        OleanDecodeError::CompanionDeclaration {
-            part: private_part,
-            error,
-        }
-    })?;
-
-    Ok(DecodedOlean {
-        header: public_view.header.clone(),
-        walk,
-        module,
-        constants,
-        companion_parts_loaded: true,
-    })
-}
-
-/// Independent ceilings for decoding and checking standalone `.olean` input.
-///
-/// `max_declarations` bounds the planning tables before they are allocated;
-/// `max_dependency_presentations` bounds the iterative walk used to recover a
-/// deterministic declaration order. The kernel and independent checker retain
-/// their own, separate limits in [`EngineAdmissionLimits`].
-#[derive(Debug, Clone, Copy)]
-pub struct OleanCheckLimits {
-    pub decode: OleanDecodeLimits,
-    pub admission: EngineAdmissionLimits,
-    pub max_modules: usize,
-    pub max_total_bytes: usize,
-    pub max_declarations: usize,
-    pub max_dependency_presentations: usize,
-}
-
-impl OleanCheckLimits {
-    /// Construct conservative product limits around explicit artifact and
-    /// kernel-stack ceilings.
-    pub fn new(max_bytes: usize, kernel: Budget) -> Self {
-        Self {
-            decode: OleanDecodeLimits::new(max_bytes),
-            admission: EngineAdmissionLimits::new(kernel),
-            max_modules: 100_000,
-            max_total_bytes: max_bytes,
-            max_declarations: 1_000_000,
-            max_dependency_presentations: 100_000_000,
-        }
-    }
-}
-
-/// One declaration whose K1 verdict and independent-checker veto both
-/// completed while checking an `.olean`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OleanCheckedDeclaration {
-    pub name: Name,
-    pub checker: CheckerAgreement,
-}
-
-/// Authoritative result of checking every decoded declaration in one
-/// standalone `.olean`.
-///
-/// The returned engine is the only successor. Every error or non-answer
-/// exposes no partially advanced snapshot, so checking is atomic from the
-/// caller's point of view.
-#[derive(Debug)]
-pub struct CheckedOlean {
-    pub engine: Engine,
-    pub decoded: DecodedOlean,
-    pub base_logical_root: LogicalRoot,
-    pub result_logical_root: LogicalRoot,
-    pub declarations: Vec<OleanCheckedDeclaration>,
-}
-
-/// Borrowed bytes and their authoritative module name in a closed import set.
-#[derive(Debug, Clone, Copy)]
-pub struct OleanModuleInput<'a> {
-    pub name: &'a Name,
-    pub artifact: &'a [u8],
-    pub server_artifact: Option<&'a [u8]>,
-    pub private_artifact: Option<&'a [u8]>,
-}
-
-/// One checked module inside a closed `.olean` import set.
-#[derive(Debug)]
-pub struct CheckedOleanModule {
-    pub name: Name,
-    pub decoded: DecodedOlean,
-    pub base_logical_root: LogicalRoot,
-    pub result_logical_root: LogicalRoot,
-    pub declarations: Vec<OleanCheckedDeclaration>,
-}
-
-/// Atomic result of checking a closed set of named `.olean` modules.
-#[derive(Debug)]
-pub struct CheckedOleanSet {
-    pub engine: Engine,
-    pub base_logical_root: LogicalRoot,
-    pub result_logical_root: LogicalRoot,
-    pub modules: Vec<CheckedOleanModule>,
-}
-
-/// Typed non-success from the `.olean` declaration-checking doors.
-///
-/// This production slice handles closed import sets and reconstructs complete
-/// non-safe mutual definition envelopes, the fixed quotient initializer, and
-/// safe bounded nonrecursive `Type` inductive units as authority transitions. Other
-/// inductive shapes remain explicit checker non-answers rather than silently
-/// entering trusted context. Safe definitions, theorems, and opaques retain
-/// their multi-name metadata and check individually inside the atomic artifact
-/// batch when their actual dependency graph is acyclic. Environment extensions
-/// are decoded and counted by [`DecodedOlean`] but are not interpreted by this
-/// declaration-only operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OleanCheckError {
-    Decode(OleanDecodeError),
-    EmptyModuleSet,
-    ModuleLimit {
-        observed: usize,
-        limit: usize,
-    },
-    TotalBytesLimit {
-        observed: usize,
-        limit: usize,
-    },
-    MissingCompanionParts {
-        module: Option<Name>,
-        missing_server: bool,
-        missing_private: bool,
-    },
-    ImportsRequireResolver {
-        imports: Vec<Name>,
-    },
-    DuplicateModule {
-        module: Name,
-    },
-    ModuleDecode {
-        module: Name,
-        error: OleanDecodeError,
-    },
-    MissingModuleImports {
-        module: Name,
-        imports: Vec<Name>,
-    },
-    ModuleImportCycle {
-        modules: Vec<Name>,
-    },
-    InternalInvariant {
-        detail: &'static str,
-    },
-    DeclarationLimit {
-        observed: usize,
-        limit: usize,
-    },
-    DependencyPresentationLimit {
-        observed: usize,
-        limit: usize,
-    },
-    AllocationFailure {
-        resource: &'static str,
-        requested: usize,
-    },
-    DuplicateDeclaration {
-        name: Name,
-    },
-    /// Two modules of one closed set decode to DIFFERENT declarations sharing
-    /// a name.
-    ///
-    /// Re-generated equation and congruence lemmas legitimately repeat a name
-    /// across modules, so a name collision alone is not a fault. A collision
-    /// whose two sides disagree is: the set has no single coherent meaning for
-    /// that name, and admitting it in dependency order would let whichever
-    /// module sorted first silently win while the other was rejected as
-    /// already-declared — a kernel-shaped complaint about what is really a
-    /// property of the input set.
-    ConflictingModuleDeclaration {
-        name: Name,
-        first_module: Name,
-        second_module: Name,
-    },
-    UnsupportedDeclaration {
-        name: Name,
-        kind: &'static str,
-    },
-    MutualEnvelopeUnsupported {
-        name: Name,
-        members: Vec<Name>,
-    },
-    InductiveEnvelopeUnsupported {
-        name: Name,
-        members: Vec<Name>,
-    },
-    QuotientEnvelopeUnsupported {
-        names: Vec<Name>,
-    },
-    MissingConstants {
-        declaration: Name,
-        names: Vec<Name>,
-    },
-    DependencyCycle {
-        declarations: Vec<Name>,
-    },
-    Admission(EngineAdmissionError),
-}
-
-impl fmt::Display for OleanCheckError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Decode(error) => error.fmt(formatter),
-            Self::EmptyModuleSet => write!(formatter, ".olean module set must not be empty"),
-            Self::ModuleLimit { observed, limit } => write!(
-                formatter,
-                ".olean set contains {observed} modules; planning limit is {limit}"
-            ),
-            Self::TotalBytesLimit { observed, limit } => write!(
-                formatter,
-                ".olean set contains {observed} bytes; aggregate limit is {limit}"
-            ),
-            Self::MissingCompanionParts {
-                module,
-                missing_server,
-                missing_private,
-            } => {
-                let subject = module.as_ref().map_or_else(
-                    || "module-system .olean artifact".to_owned(),
-                    |name| format!("module `{}`", name.to_display_string()),
-                );
-                let missing = match (*missing_server, *missing_private) {
-                    (true, true) => ".olean.server and .olean.private",
-                    (true, false) => ".olean.server",
-                    (false, true) => ".olean.private",
-                    (false, false) => "no companion parts",
-                };
-                write!(formatter, "{subject} is missing {missing}")
-            }
-            Self::ImportsRequireResolver { imports } => write!(
-                formatter,
-                "standalone declaration checking cannot resolve imports: {}",
-                display_names(imports)
-            ),
-            Self::DuplicateModule { module } => write!(
-                formatter,
-                ".olean set repeats module `{}`",
-                module.to_display_string()
-            ),
-            Self::ModuleDecode { module, error } => write!(
-                formatter,
-                "module `{}` failed to decode: {error}",
-                module.to_display_string()
-            ),
-            Self::MissingModuleImports { module, imports } => write!(
-                formatter,
-                "module `{}` imports modules absent from the closed set: {}",
-                module.to_display_string(),
-                display_names(imports)
-            ),
-            Self::ModuleImportCycle { modules } => write!(
-                formatter,
-                "module import graph contains a cycle: {}",
-                display_names(modules)
-            ),
-            Self::InternalInvariant { detail } => {
-                write!(
-                    formatter,
-                    "internal .olean checking invariant failed: {detail}"
-                )
-            }
-            Self::DeclarationLimit { observed, limit } => write!(
-                formatter,
-                ".olean contains {observed} declarations; planning limit is {limit}"
-            ),
-            Self::DependencyPresentationLimit { observed, limit } => write!(
-                formatter,
-                ".olean dependency walk reached {observed} expression presentations; limit is {limit}"
-            ),
-            Self::AllocationFailure {
-                resource,
-                requested,
-            } => write!(
-                formatter,
-                "could not reserve {requested} entries for {resource}"
-            ),
-            Self::DuplicateDeclaration { name } => write!(
-                formatter,
-                ".olean repeats declaration `{}`",
-                name.to_display_string()
-            ),
-            Self::ConflictingModuleDeclaration {
-                name,
-                first_module,
-                second_module,
-            } => write!(
-                formatter,
-                "modules `{}` and `{}` decode to different declarations both named `{}`",
-                first_module.to_display_string(),
-                second_module.to_display_string(),
-                name.to_display_string()
-            ),
-            Self::UnsupportedDeclaration { name, kind } => write!(
-                formatter,
-                "cannot check {kind} `{}` through the independent-checker facade yet",
-                name.to_display_string()
-            ),
-            Self::MutualEnvelopeUnsupported { name, members } => write!(
-                formatter,
-                "cannot reconstruct the mutual declaration envelope for `{}` with members {}",
-                name.to_display_string(),
-                display_names(members)
-            ),
-            Self::InductiveEnvelopeUnsupported { name, members } => write!(
-                formatter,
-                "cannot reconstruct the inductive declaration envelope for `{}` from {}",
-                name.to_display_string(),
-                display_names(members)
-            ),
-            Self::QuotientEnvelopeUnsupported { names } => write!(
-                formatter,
-                "cannot reconstruct the four-row quotient initialization envelope from {}",
-                display_names(names)
-            ),
-            Self::MissingConstants { declaration, names } => write!(
-                formatter,
-                "declaration `{}` references constants absent from the base environment and artifact: {}",
-                declaration.to_display_string(),
-                display_names(names)
-            ),
-            Self::DependencyCycle { declarations } => write!(
-                formatter,
-                "cannot reconstruct declaration units for dependency cycle: {}",
-                display_names(declarations)
-            ),
-            Self::Admission(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for OleanCheckError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Decode(error) => Some(error),
-            Self::ModuleDecode { error, .. } => Some(error),
-            Self::Admission(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<OleanDecodeError> for OleanCheckError {
-    fn from(error: OleanDecodeError) -> Self {
-        Self::Decode(error)
-    }
-}
-
-fn display_names(names: &[Name]) -> String {
-    names
-        .iter()
-        .map(Name::to_display_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn checked_olean_declaration(info: &ConstantInfo) -> Result<Declaration, OleanCheckError> {
-    let name = info.name().clone();
-    match info {
-        ConstantInfo::Axiom(value) => Ok(Declaration::Axiom(value.clone())),
-        ConstantInfo::Defn(value) => Ok(Declaration::Defn(value.clone())),
-        ConstantInfo::Thm(value) => Ok(Declaration::Thm(value.clone())),
-        ConstantInfo::Opaque(value) => Ok(Declaration::Opaque(value.clone())),
-        ConstantInfo::Quot(_)
-        | ConstantInfo::Induct(_)
-        | ConstantInfo::Ctor(_)
-        | ConstantInfo::Rec(_) => Err(OleanCheckError::UnsupportedDeclaration {
-            name,
-            kind: info.kind_name(),
-        }),
-    }
-}
-
-#[derive(Debug, Clone)]
-struct OleanDeclarationUnit {
-    constant_indices: Vec<usize>,
-    names: Vec<Name>,
-    declaration: Declaration,
-}
-
-#[derive(Debug)]
-struct OleanDeclarationPlan {
-    units: Vec<OleanDeclarationUnit>,
-    order: Vec<usize>,
-}
-
-fn unsupported_mutual_envelope(value: &DefinitionVal) -> OleanCheckError {
-    OleanCheckError::MutualEnvelopeUnsupported {
-        name: value.base.name.clone(),
-        members: value.all.clone(),
-    }
-}
-
-fn unsupported_inductive_envelope(name: &Name, members: Vec<Name>) -> OleanCheckError {
-    OleanCheckError::InductiveEnvelopeUnsupported {
-        name: name.clone(),
-        members,
-    }
-}
-
-fn quotient_initialization_names() -> [Name; 4] {
-    [
-        Name::from_components(["Quot"]),
-        Name::from_components(["Quot", "mk"]),
-        Name::from_components(["Quot", "lift"]),
-        Name::from_components(["Quot", "ind"]),
+    let supplied: Vec<(OleanModulePart, &[u8])> = [
+        (OleanModulePart::Exported, Some(parts.exported)),
+        (OleanModulePart::Server, parts.server),
+        (OleanModulePart::Private, parts.private),
     ]
-}
-
-fn unsupported_quotient_envelope(constants: &[ConstantInfo]) -> OleanCheckError {
-    OleanCheckError::QuotientEnvelopeUnsupported {
-        names: constants
-            .iter()
-            .filter(|constant| matches!(constant, ConstantInfo::Quot(_)))
-            .map(|constant| constant.name().clone())
-            .collect(),
-    }
-}
-
-fn build_olean_declaration_units(
-    constants: &[ConstantInfo],
-    owners: &BTreeMap<Name, usize>,
-) -> Result<(Vec<OleanDeclarationUnit>, Vec<usize>), OleanCheckError> {
-    let mut units = Vec::new();
-    units
-        .try_reserve_exact(constants.len())
-        .map_err(|_| OleanCheckError::AllocationFailure {
-            resource: ".olean declaration units",
-            requested: constants.len(),
+    .into_iter()
+    .filter_map(|(part, bytes)| bytes.map(|bytes| (part, bytes)))
+    .collect();
+    let bytes = supplied
+        .iter()
+        .try_fold(0_usize, |total, (_, bytes)| total.checked_add(bytes.len()))
+        .ok_or(OleanRebuildError::ArtifactTooLarge {
+            bytes: usize::MAX,
+            limit: max_bytes,
         })?;
-    let mut constant_units = vec![usize::MAX; constants.len()];
-
-    for (index, info) in constants.iter().enumerate() {
-        if constant_units[index] != usize::MAX {
-            continue;
-        }
-        if let ConstantInfo::Induct(inductive) = info {
-            if inductive.all.first() != Some(&inductive.base.name) {
-                continue;
-            }
-            let mut member_indices = Vec::new();
-            let mut members = Vec::new();
-            let mut unique = BTreeSet::new();
-            for type_name in &inductive.all {
-                if !unique.insert(type_name.clone()) {
-                    return Err(unsupported_inductive_envelope(
-                        &inductive.base.name,
-                        inductive.all.clone(),
-                    ));
-                }
-                let Some(&type_index) = owners.get(type_name) else {
-                    return Err(unsupported_inductive_envelope(
-                        &inductive.base.name,
-                        inductive.all.clone(),
-                    ));
-                };
-                let Some(ConstantInfo::Induct(member)) = constants.get(type_index) else {
-                    return Err(unsupported_inductive_envelope(
-                        &inductive.base.name,
-                        inductive.all.clone(),
-                    ));
-                };
-                if member.all != inductive.all || constant_units[type_index] != usize::MAX {
-                    return Err(unsupported_inductive_envelope(
-                        &inductive.base.name,
-                        inductive.all.clone(),
-                    ));
-                }
-                member_indices.push(type_index);
-                members.push(member.base.name.clone());
-                for (ctor_index, ctor_name) in member.ctors.iter().enumerate() {
-                    let Some(&constant_index) = owners.get(ctor_name) else {
-                        return Err(unsupported_inductive_envelope(
-                            &inductive.base.name,
-                            inductive.all.clone(),
-                        ));
-                    };
-                    let Some(ConstantInfo::Ctor(constructor)) = constants.get(constant_index)
-                    else {
-                        return Err(unsupported_inductive_envelope(
-                            &inductive.base.name,
-                            inductive.all.clone(),
-                        ));
-                    };
-                    if constructor.induct != member.base.name
-                        || usize::try_from(constructor.cidx).ok() != Some(ctor_index)
-                        || constant_units[constant_index] != usize::MAX
-                    {
-                        return Err(unsupported_inductive_envelope(
-                            &inductive.base.name,
-                            inductive.all.clone(),
-                        ));
-                    }
-                    member_indices.push(constant_index);
-                    members.push(constructor.base.name.clone());
-                }
-            }
-            for (constant_index, candidate) in constants.iter().enumerate() {
-                let ConstantInfo::Rec(recursor) = candidate else {
-                    continue;
-                };
-                if recursor.all.first() == Some(&inductive.base.name) {
-                    if constant_units[constant_index] != usize::MAX {
-                        return Err(unsupported_inductive_envelope(
-                            &inductive.base.name,
-                            inductive.all.clone(),
-                        ));
-                    }
-                    member_indices.push(constant_index);
-                    members.push(recursor.base.name.clone());
-                }
-            }
-            let mut types = Vec::new();
-            let mut constructors = Vec::new();
-            let mut recursors = Vec::new();
-            for member_index in &member_indices {
-                match &constants[*member_index] {
-                    ConstantInfo::Induct(value) => types.push(value.clone()),
-                    ConstantInfo::Ctor(value) => constructors.push(value.clone()),
-                    ConstantInfo::Rec(value) => recursors.push(value.clone()),
-                    _ => {
-                        return Err(OleanCheckError::InternalInvariant {
-                            detail: "inductive unit contains a non-inductive row",
-                        });
-                    }
-                }
-            }
-            let unit = units.len();
-            for member_index in &member_indices {
-                constant_units[*member_index] = unit;
-            }
-            units.push(OleanDeclarationUnit {
-                constant_indices: member_indices,
-                names: members,
-                declaration: Declaration::Inductive(fln_kernel::InductiveBlock {
-                    types,
-                    ctors: constructors,
-                    recursors,
-                }),
-            });
-            continue;
-        }
-        if matches!(info, ConstantInfo::Ctor(_) | ConstantInfo::Rec(_)) {
-            continue;
-        }
-        if matches!(info, ConstantInfo::Quot(_)) {
-            let names = quotient_initialization_names();
-            let mut member_indices = Vec::new();
-            member_indices.try_reserve_exact(names.len()).map_err(|_| {
-                OleanCheckError::AllocationFailure {
-                    resource: ".olean quotient member indices",
-                    requested: names.len(),
-                }
-            })?;
-            let mut members = Vec::new();
-            members.try_reserve_exact(names.len()).map_err(|_| {
-                OleanCheckError::AllocationFailure {
-                    resource: ".olean quotient declarations",
-                    requested: names.len(),
-                }
-            })?;
-            for name in &names {
-                let Some(&member_index) = owners.get(name) else {
-                    return Err(unsupported_quotient_envelope(constants));
-                };
-                if constant_units[member_index] != usize::MAX {
-                    return Err(unsupported_quotient_envelope(constants));
-                }
-                let Some(ConstantInfo::Quot(member)) = constants.get(member_index) else {
-                    return Err(unsupported_quotient_envelope(constants));
-                };
-                member_indices.push(member_index);
-                members.push(member.clone());
-            }
-            if !names.contains(info.name()) {
-                return Err(unsupported_quotient_envelope(constants));
-            }
-            let unit = units.len();
-            for member_index in &member_indices {
-                constant_units[*member_index] = unit;
-            }
-            units.push(OleanDeclarationUnit {
-                constant_indices: member_indices,
-                names: names.to_vec(),
-                declaration: Declaration::Quotient(members),
-            });
-            continue;
-        }
-        let ConstantInfo::Defn(definition) = info else {
-            let declaration = checked_olean_declaration(info)?;
-            let unit = units.len();
-            constant_units[index] = unit;
-            units.push(OleanDeclarationUnit {
-                constant_indices: vec![index],
-                names: vec![info.name().clone()],
-                declaration,
-            });
-            continue;
-        };
-        if definition.all.len() <= 1 || definition.safety == DefinitionSafety::Safe {
-            let declaration = checked_olean_declaration(info)?;
-            let unit = units.len();
-            constant_units[index] = unit;
-            units.push(OleanDeclarationUnit {
-                constant_indices: vec![index],
-                names: vec![info.name().clone()],
-                declaration,
-            });
-            continue;
-        }
-        let mut member_indices = Vec::new();
-        member_indices
-            .try_reserve_exact(definition.all.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean mutual member indices",
-                requested: definition.all.len(),
-            })?;
-        let mut members = Vec::new();
-        members
-            .try_reserve_exact(definition.all.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean mutual definitions",
-                requested: definition.all.len(),
-            })?;
-        let mut unique = BTreeSet::new();
-        for name in &definition.all {
-            if !unique.insert(name.clone()) {
-                return Err(unsupported_mutual_envelope(definition));
-            }
-            let Some(&member_index) = owners.get(name) else {
-                return Err(unsupported_mutual_envelope(definition));
-            };
-            if constant_units[member_index] != usize::MAX {
-                return Err(unsupported_mutual_envelope(definition));
-            }
-            let Some(ConstantInfo::Defn(member)) = constants.get(member_index) else {
-                return Err(unsupported_mutual_envelope(definition));
-            };
-            if member.safety == DefinitionSafety::Safe || member.all != definition.all {
-                return Err(unsupported_mutual_envelope(definition));
-            }
-            member_indices.push(member_index);
-            members.push(member.clone());
-        }
-        if !unique.contains(&definition.base.name) {
-            return Err(unsupported_mutual_envelope(definition));
-        }
-
-        let unit = units.len();
-        for member_index in &member_indices {
-            constant_units[*member_index] = unit;
-        }
-        units.push(OleanDeclarationUnit {
-            constant_indices: member_indices,
-            names: definition.all.clone(),
-            declaration: Declaration::Mutual(members),
+    if bytes > max_bytes {
+        return Err(OleanRebuildError::ArtifactTooLarge {
+            bytes,
+            limit: max_bytes,
         });
     }
-
-    if let Some((index, _)) = constant_units
-        .iter()
-        .enumerate()
-        .find(|(_, unit)| **unit == usize::MAX)
-    {
-        let name = constants[index].name();
-        let members = match &constants[index] {
-            ConstantInfo::Induct(value) => value.all.clone(),
-            ConstantInfo::Ctor(value) => vec![value.induct.clone(), value.base.name.clone()],
-            ConstantInfo::Rec(value) => value.all.clone(),
-            _ => Vec::new(),
-        };
-        return Err(unsupported_inductive_envelope(name, members));
+    // Each part sees exactly the parts loaded before it, never itself or a
+    // later one.
+    let mut loaded: Vec<&[u8]> = Vec::with_capacity(supplied.len());
+    let mut rebuilt = Vec::with_capacity(supplied.len());
+    for (part, bytes) in supplied {
+        require_pinned_rebuild_header(bytes, part, |error| OleanRebuildError::PartRegion {
+            part,
+            error,
+        })?;
+        let (part_bytes, report) = fln_olean::rebuild::rebuild_with_dependencies(bytes, &loaded)
+            .map_err(|error| OleanRebuildError::PartRegion { part, error })?;
+        rebuilt.push(OleanPartRebuild {
+            part,
+            bytes: part_bytes,
+            report,
+        });
+        loaded.push(bytes);
     }
-    Ok((units, constant_units))
+    Ok(rebuilt)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstantReferenceCollectionError {
-    PresentationLimit { observed: usize, limit: usize },
-    AllocationFailure { requested: usize },
+/// Why a pinned-format `.ir` file could not be read as IR declarations.
+#[derive(Debug)]
+pub enum IrArtifactError {
+    /// The compacted region or its extension entries could not be opened.
+    Container {
+        phase: &'static str,
+        error: OleanRegionError,
+    },
+    /// The container opened and an entry is not a well-formed declaration.
+    Decode(IrDecodeError),
 }
 
-fn collect_constant_references(
-    expression: &Expr,
-    names: &mut BTreeSet<Name>,
-    presentations: &mut usize,
-    limit: usize,
-) -> Result<(), ConstantReferenceCollectionError> {
-    use fln_core::expr::ExprNode;
-
-    let mut pending = Vec::new();
-    pending
-        .try_reserve(1)
-        .map_err(|_| ConstantReferenceCollectionError::AllocationFailure { requested: 1 })?;
-    pending.push(expression);
-    while let Some(expression) = pending.pop() {
-        *presentations = presentations.saturating_add(1);
-        if *presentations > limit {
-            return Err(ConstantReferenceCollectionError::PresentationLimit {
-                observed: *presentations,
-                limit,
-            });
-        }
-        match expression.node() {
-            ExprNode::Const { name, .. } => {
-                names.insert(name.clone());
-            }
-            ExprNode::App { f, a } => {
-                pending.try_reserve(2).map_err(|_| {
-                    ConstantReferenceCollectionError::AllocationFailure {
-                        requested: pending.len().saturating_add(2),
-                    }
-                })?;
-                pending.push(a);
-                pending.push(f);
-            }
-            ExprNode::Lam {
-                binder_type, body, ..
-            }
-            | ExprNode::ForallE {
-                binder_type, body, ..
-            } => {
-                pending.try_reserve(2).map_err(|_| {
-                    ConstantReferenceCollectionError::AllocationFailure {
-                        requested: pending.len().saturating_add(2),
-                    }
-                })?;
-                pending.push(body);
-                pending.push(binder_type);
-            }
-            ExprNode::LetE {
-                type_, value, body, ..
-            } => {
-                pending.try_reserve(3).map_err(|_| {
-                    ConstantReferenceCollectionError::AllocationFailure {
-                        requested: pending.len().saturating_add(3),
-                    }
-                })?;
-                pending.push(body);
-                pending.push(value);
-                pending.push(type_);
-            }
-            ExprNode::MData { expr, .. } => pending.push(expr),
-            ExprNode::Proj {
-                struct_name, expr, ..
-            } => {
-                names.insert(struct_name.clone());
-                pending.push(expr);
-            }
-            ExprNode::BVar { .. }
-            | ExprNode::FVar { .. }
-            | ExprNode::MVar { .. }
-            | ExprNode::Sort { .. }
-            | ExprNode::Lit { .. } => {}
+impl IrArtifactError {
+    /// A budget ran out. This says nothing about whether the file is well formed.
+    pub fn is_resource(&self) -> bool {
+        match self {
+            Self::Container {
+                error:
+                    OleanRegionError::BudgetExhausted { .. }
+                    | OleanRegionError::PayloadBudgetExhausted { .. },
+                ..
+            } => true,
+            Self::Container { .. } => false,
+            Self::Decode(error) => error.is_resource(),
         }
     }
-    Ok(())
 }
 
-fn collect_olean_dependencies(
-    expression: &Expr,
-    names: &mut BTreeSet<Name>,
-    presentations: &mut usize,
-    limit: usize,
-) -> Result<(), OleanCheckError> {
-    collect_constant_references(expression, names, presentations, limit).map_err(
-        |error| match error {
-            ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
-                OleanCheckError::DependencyPresentationLimit { observed, limit }
-            }
-            ConstantReferenceCollectionError::AllocationFailure { requested } => {
-                OleanCheckError::AllocationFailure {
-                    resource: ".olean dependency worklist",
-                    requested,
-                }
-            }
+impl std::fmt::Display for IrArtifactError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Container { phase, error } => write!(formatter, "{phase}: {error}"),
+            Self::Decode(error) => write!(formatter, "decode: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IrArtifactError {}
+
+/// Decode the compiled declarations stored in one `.ir` file of the pinned
+/// Reference epoch: the file a module's compiled code is written to beside its
+/// `.olean`.
+///
+/// `max_bytes` is the caller's allowance for the file. Each declaration is
+/// captured as a standalone region, so a graph two declarations share is
+/// counted once for each; the cumulative capture allowance is therefore 64
+/// times `max_bytes`, and still a bound.
+///
+/// This reads. It executes nothing, admits nothing, and does not establish that
+/// any declaration it returns can be run.
+pub fn decode_ir_artifact(artifact: &[u8], max_bytes: usize) -> Result<IrModule, IrArtifactError> {
+    let capture = max_bytes.saturating_mul(64);
+    let view = OleanView::parse(artifact).map_err(|error| IrArtifactError::Container {
+        phase: "container",
+        error,
+    })?;
+    let blocks = view
+        .extension_payloads(OleanWalkBudget::default(), capture)
+        .map_err(|error| IrArtifactError::Container {
+            phase: "entries",
+            error,
+        })?;
+    fln_olean::ir::decode_ir(
+        &blocks,
+        IrDecodeLimits {
+            max_bytes: capture,
+            ..IrDecodeLimits::default()
         },
     )
-}
-
-fn olean_dependencies(
-    info: &ConstantInfo,
-    presentations: &mut usize,
-    limit: usize,
-) -> Result<BTreeSet<Name>, OleanCheckError> {
-    let mut names = BTreeSet::new();
-    collect_olean_dependencies(&info.constant_val().type_, &mut names, presentations, limit)?;
-    match info {
-        ConstantInfo::Defn(value) => {
-            collect_olean_dependencies(&value.value, &mut names, presentations, limit)?
-        }
-        ConstantInfo::Thm(value) => {
-            collect_olean_dependencies(&value.value, &mut names, presentations, limit)?
-        }
-        ConstantInfo::Opaque(value) => {
-            collect_olean_dependencies(&value.value, &mut names, presentations, limit)?
-        }
-        ConstantInfo::Axiom(_)
-        | ConstantInfo::Quot(_)
-        | ConstantInfo::Induct(_)
-        | ConstantInfo::Ctor(_)
-        | ConstantInfo::Rec(_) => {}
-    }
-    Ok(names)
-}
-
-fn plan_olean_declarations(
-    base: &Environment,
-    constants: &[ConstantInfo],
-    limits: OleanCheckLimits,
-) -> Result<OleanDeclarationPlan, OleanCheckError> {
-    if constants.len() > limits.max_declarations {
-        return Err(OleanCheckError::DeclarationLimit {
-            observed: constants.len(),
-            limit: limits.max_declarations,
-        });
-    }
-    let mut owners = BTreeMap::new();
-    for (index, info) in constants.iter().enumerate() {
-        if owners.insert(info.name().clone(), index).is_some() {
-            return Err(OleanCheckError::DuplicateDeclaration {
-                name: info.name().clone(),
-            });
-        }
-    }
-
-    let (units, constant_units) = build_olean_declaration_units(constants, &owners)?;
-
-    let mut remaining = vec![0_usize; units.len()];
-    let mut dependents = vec![Vec::new(); units.len()];
-    let mut presentations = 0_usize;
-    for (unit_index, unit) in units.iter().enumerate() {
-        let mut missing = BTreeSet::new();
-        let mut dependencies = BTreeSet::new();
-        for constant_index in &unit.constant_indices {
-            let Some(info) = constants.get(*constant_index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "authority unit names a declaration outside the decoded table",
-                });
-            };
-            for dependency in olean_dependencies(
-                info,
-                &mut presentations,
-                limits.max_dependency_presentations,
-            )? {
-                match owners.get(&dependency).copied() {
-                    Some(owner) => {
-                        let Some(&dependency_unit) = constant_units.get(owner) else {
-                            return Err(OleanCheckError::InternalInvariant {
-                                detail: "declaration owner has no authority unit",
-                            });
-                        };
-                        if dependency_unit != unit_index {
-                            dependencies.insert(dependency_unit);
-                        }
-                    }
-                    None if base.find(&dependency).is_some() => {}
-                    None => {
-                        missing.insert(dependency);
-                    }
-                }
-            }
-        }
-        if !missing.is_empty() {
-            return Err(OleanCheckError::MissingConstants {
-                declaration: unit.names[0].clone(),
-                names: missing.into_iter().collect(),
-            });
-        }
-        remaining[unit_index] = dependencies.len();
-        for dependency in dependencies {
-            dependents[dependency].push(unit_index);
-        }
-    }
-
-    let mut ready: BTreeSet<(Name, usize)> = units
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| remaining[*index] == 0)
-        .map(|(index, unit)| {
-            let key = unit
-                .names
-                .iter()
-                .min()
-                .cloned()
-                .unwrap_or_else(Name::anonymous);
-            (key, index)
-        })
-        .collect();
-    let mut order = Vec::new();
-    order
-        .try_reserve_exact(units.len())
-        .map_err(|_| OleanCheckError::AllocationFailure {
-            resource: ".olean declaration order",
-            requested: units.len(),
-        })?;
-    while let Some((_, index)) = ready.pop_first() {
-        order.push(index);
-        let Some(next) = dependents.get(index) else {
-            return Err(OleanCheckError::InternalInvariant {
-                detail: "declaration owner is outside the dependent table",
-            });
-        };
-        for dependent in next {
-            let Some(count) = remaining.get_mut(*dependent) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "dependent declaration is outside the remaining table",
-                });
-            };
-            *count = count
-                .checked_sub(1)
-                .ok_or(OleanCheckError::InternalInvariant {
-                    detail: "declaration dependency count underflowed",
-                })?;
-            if *count == 0 {
-                let Some(unit) = units.get(*dependent) else {
-                    return Err(OleanCheckError::InternalInvariant {
-                        detail: "ready dependent is outside the constant table",
-                    });
-                };
-                let key = unit
-                    .names
-                    .iter()
-                    .min()
-                    .cloned()
-                    .unwrap_or_else(Name::anonymous);
-                ready.insert((key, *dependent));
-            }
-        }
-    }
-    if order.len() != units.len() {
-        let declarations = units
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| remaining[*index] != 0)
-            .flat_map(|(_, unit)| unit.names.iter().cloned())
-            .collect();
-        return Err(OleanCheckError::DependencyCycle { declarations });
-    }
-    Ok(OleanDeclarationPlan { units, order })
+    .map_err(IrArtifactError::Decode)
 }
 
 /// Caller-supplied bounds for one proof-producing bitvector decision and its
@@ -1816,10 +1157,405 @@ impl std::error::Error for EngineBvDecideError {
 /// is the real Prelude. Successful admission or execution returns a new
 /// `Engine` snapshot containing the published declaration; the receiver is
 /// never mutated.
+/// Configurable builder for embeddable [`Engine`] sessions (plan §17.2).
+///
+/// Follows bead `franken_lean-7kc`: toolchain epoch, semantic mode,
+/// reproducibility profile, options, and admission/execution limits are explicit
+/// configuration inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineBuilder {
+    epoch: ModuleEpoch,
+    mode: Mode,
+    reproducibility: ReproducibilityProfile,
+    options: KVMap,
+    admission_limits: Option<EngineAdmissionLimits>,
+    execution_limits: Option<EngineExecutionLimits>,
+}
+
+impl EngineBuilder {
+    /// Create a new builder configured with the toolchain's pinned epoch,
+    /// standard sound mode, standard reproducibility, and empty options.
+    pub fn new() -> Self {
+        Self {
+            epoch: ModuleEpoch::new(OLEAN_PIN_TAG, OLEAN_PIN_COMMIT),
+            mode: Mode::DEFAULT,
+            reproducibility: ReproducibilityProfile::Standard,
+            options: KVMap::new(),
+            admission_limits: None,
+            execution_limits: None,
+        }
+    }
+
+    /// Set the toolchain epoch against which modules and artifacts are validated.
+    pub fn toolchain_epoch(mut self, epoch: ModuleEpoch) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Set the semantic mode (Faithful, Sound, or Frontier).
+    pub fn mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the reproducibility profile (Standard or Certified).
+    pub fn reproducibility(mut self, profile: ReproducibilityProfile) -> Self {
+        self.reproducibility = profile;
+        self
+    }
+
+    /// Set the options participating in the environment's logical root.
+    pub fn options(mut self, options: KVMap) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Set caller-supplied admission bounds.
+    pub fn admission_limits(mut self, limits: EngineAdmissionLimits) -> Self {
+        self.admission_limits = Some(limits);
+        self
+    }
+
+    /// Set caller-supplied execution bounds.
+    pub fn execution_limits(mut self, limits: EngineExecutionLimits) -> Self {
+        self.execution_limits = Some(limits);
+        self
+    }
+
+    /// Set both admission and execution limits from an explicit kernel budget.
+    pub fn kernel_budget(mut self, budget: Budget) -> Self {
+        self.admission_limits = Some(EngineAdmissionLimits::new(budget));
+        self.execution_limits = Some(EngineExecutionLimits::new(budget));
+        self
+    }
+
+    /// The configured toolchain epoch.
+    pub fn epoch(&self) -> &ModuleEpoch {
+        &self.epoch
+    }
+
+    /// The configured semantic mode.
+    pub fn get_mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The configured reproducibility profile.
+    pub fn get_reproducibility(&self) -> ReproducibilityProfile {
+        self.reproducibility
+    }
+
+    /// The configured options map.
+    pub fn get_options(&self) -> &KVMap {
+        &self.options
+    }
+
+    /// The configured admission limits, if set.
+    pub fn get_admission_limits(&self) -> Option<EngineAdmissionLimits> {
+        self.admission_limits
+    }
+
+    /// The configured execution limits, if set.
+    pub fn get_execution_limits(&self) -> Option<EngineExecutionLimits> {
+        self.execution_limits
+    }
+
+    /// Construct an empty engine with an empty environment.
+    pub fn build_empty(&self) -> Engine {
+        Engine {
+            environment: Environment::new(),
+            checker_environment: None,
+            imported_modules: std::sync::Arc::default(),
+            imported_environment: None,
+            checked_runtime_imports: None,
+            imported_module_dependencies: std::sync::Arc::default(),
+            executable_opaques: std::sync::Arc::default(),
+            runtime_initializers: std::sync::Arc::default(),
+            epoch: self.epoch.clone(),
+            mode: self.mode,
+            reproducibility: self.reproducibility,
+            options: self.options.clone(),
+        }
+    }
+
+    /// Attach the configured engine facade to an existing immutable environment.
+    pub fn build_from_environment(&self, environment: Environment) -> Engine {
+        Engine {
+            environment,
+            checker_environment: None,
+            imported_modules: std::sync::Arc::default(),
+            imported_environment: None,
+            checked_runtime_imports: None,
+            imported_module_dependencies: std::sync::Arc::default(),
+            // An environment of unknown provenance runs no opaque value.
+            executable_opaques: std::sync::Arc::default(),
+            runtime_initializers: std::sync::Arc::default(),
+            epoch: self.epoch.clone(),
+            mode: self.mode,
+            reproducibility: self.reproducibility,
+            options: self.options.clone(),
+        }
+    }
+
+    /// Attach the configured engine facade to an applied module state,
+    /// adopting its committed environment, epoch, and options (supplemented by
+    /// any non-empty builder options) while preserving the builder's mode and
+    /// reproducibility profile.
+    pub fn build_from_module_state(&self, state: &ModuleApplyState) -> Engine {
+        let mut options = state.options().clone();
+        for (k, v) in self.options.entries() {
+            options.insert(k.clone(), v.clone());
+        }
+        Engine {
+            environment: state.environment().clone(),
+            checker_environment: None,
+            imported_modules: std::sync::Arc::default(),
+            imported_environment: None,
+            checked_runtime_imports: None,
+            imported_module_dependencies: std::sync::Arc::default(),
+            executable_opaques: std::sync::Arc::default(),
+            runtime_initializers: std::sync::Arc::default(),
+            epoch: state.graph().epoch().clone(),
+            mode: self.mode,
+            reproducibility: self.reproducibility,
+            options,
+        }
+    }
+
+    /// Construct a bounded Nat-seed engine using the specified admission limits.
+    pub fn build_with_nat_seed(
+        &self,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Engine>, EngineAdmissionError> {
+        self.build_empty()
+            .admit_declaration(
+                fln_elab::seed::nat_seed_declaration(),
+                &self.options,
+                limits,
+            )
+            .map(|outcome| outcome.map_complete(|admission| admission.engine))
+    }
+
+    /// Construct a bounded Nat-seed engine using configured or default calibrated limits.
+    pub fn build_nat_seed(&self) -> Result<Outcome<Engine>, EngineAdmissionError> {
+        let limits = self.admission_limits.unwrap_or_else(|| {
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024))
+        });
+        self.build_with_nat_seed(limits)
+    }
+
+    /// Construct a bounded source-seed engine using the specified admission limits.
+    ///
+    /// The seed's constants carry the pin's `protected` marks (bead `fln-8xz8`): a
+    /// headerless file is checked against this seed rather than an imported closure,
+    /// so without them `open Nat` would make the pin's protected `Nat.add` available
+    /// as `add`. The marks are the generated `fln_elab::seed::protected` table, one
+    /// journal entry, as one imported module's tags are.
+    pub fn build_with_source_seed(
+        &self,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Engine>, EngineAdmissionError> {
+        let mut engine = match self.build_unmarked_source_seed(limits)? {
+            Outcome::Complete(engine) => engine,
+            other => return Ok(other),
+        };
+        let protected = fln_elab::seed::protected::seed_protected_names().map_err(|_| {
+            EngineAdmissionError::UnexpectedPublication {
+                detail: "source seed protected table is malformed",
+            }
+        })?;
+        engine.environment =
+            fln_elab::protected_names::register_module(&engine.environment, &protected).map_err(
+                |_| EngineAdmissionError::UnexpectedPublication {
+                    detail: "source seed protected registration failed",
+                },
+            )?;
+        Ok(Outcome::Complete(engine))
+    }
+
+    /// The source seed's constants and registrations, without the `protected` marks:
+    /// what `scripts/extract/gen_seed_protected.sh` asks the pin about, so a seed that
+    /// gained or lost constants can still be listed for regeneration.
+    fn build_unmarked_source_seed(
+        &self,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Engine>, EngineAdmissionError> {
+        let mut engine = self.build_empty();
+        for declaration in fln_elab::seed::source_seed_declarations() {
+            let admission = engine.admit_declaration(declaration, &self.options, limits)?;
+            match admission {
+                Outcome::Complete(admission) => engine = admission.engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        }
+        // The pin's generated recursion helpers are reducible, except the
+        // matcher and Nat.add itself, which are implicit_reducible. Their
+        // Abbrev hints alone must not override the effective source status.
+        for (name, status) in [
+            (
+                "Nat.casesOn",
+                fln_elab::reducibility::Reducibility::Reducible,
+            ),
+            ("Nat.below", fln_elab::reducibility::Reducibility::Reducible),
+            (
+                "Nat.brecOn.go",
+                fln_elab::reducibility::Reducibility::Reducible,
+            ),
+            (
+                "Nat.brecOn",
+                fln_elab::reducibility::Reducibility::Reducible,
+            ),
+            (
+                "Nat.add.match_1",
+                fln_elab::reducibility::Reducibility::InstanceReducible,
+            ),
+            (
+                "Nat.add._f",
+                fln_elab::reducibility::Reducibility::Reducible,
+            ),
+            (
+                "Nat.add",
+                fln_elab::reducibility::Reducibility::InstanceReducible,
+            ),
+        ] {
+            engine.environment = fln_elab::reducibility::register(
+                &engine.environment,
+                &Name::from_components(name.split('.')),
+                status,
+            )
+            .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                detail: "Nat recursion source reducibility registration failed",
+            })?;
+        }
+        // These are the seed's already checked generated definitions. The
+        // helper `Nat.brecOn.go` deliberately has no tag of its own, matching
+        // the pin's auxRecExt; it is identified through its tagged parent.
+        let auxiliary_names = ["Nat.casesOn", "Nat.below", "Nat.brecOn"]
+            .map(|name| Name::from_components(name.split('.')));
+        engine.environment =
+            fln_elab::aux_recursors::register_module(&engine.environment, &auxiliary_names)
+                .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                    detail: "source seed auxiliary-recursion registration failed",
+                })?;
+        for class in ["Inhabited", "Decidable"] {
+            engine.environment = fln_elab::instances::register_class(
+                &engine.environment,
+                &Name::from_components([class]),
+            )
+            .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                detail: "source class registration failed",
+            })?;
+        }
+        for name in [
+            "instInhabitedNat",
+            "String.instInhabited",
+            "instInhabitedBool",
+            "instDecidableTrue",
+            "instDecidableFalse",
+            "instDecidableNot",
+            "instDecidableAnd",
+            "instDecidableOr",
+            "instDecidableForall",
+            "instDecidableIff",
+            "instDecidableEqBool",
+            "instDecidableEqNat",
+        ] {
+            engine.environment = fln_elab::instances::register_instance(
+                &engine.environment,
+                &Name::from_components(name.split('.')),
+                1000,
+            )
+            .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                detail: "source instance registration failed",
+            })?;
+        }
+        let numeric = fln_elab::seed::float_numeric_seed().map_err(|_| {
+            EngineAdmissionError::UnexpectedPublication {
+                detail: "numeric source seed construction failed",
+            }
+        })?;
+        engine = match engine.admit_declarations(&numeric.declarations, &self.options, limits)? {
+            Outcome::Complete(batch) => batch.engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        engine.register_seed_structures(
+            ["And", "Iff", "Inhabited", "PProd"]
+                .map(|name| Name::from_components([name]))
+                .into_iter()
+                .chain(numeric.classes.iter().cloned()),
+        )?;
+        for name in numeric.classes {
+            engine.environment = fln_elab::instances::register_class(&engine.environment, &name)
+                .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                    detail: "numeric source class registration failed",
+                })?;
+        }
+        for name in numeric.instances {
+            let priority = numeric
+                .priorities
+                .iter()
+                .find_map(|(candidate, priority)| (candidate == &name).then_some(*priority))
+                .unwrap_or(1000);
+            engine.environment =
+                fln_elab::instances::register_instance(&engine.environment, &name, priority)
+                    .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                        detail: "numeric source instance registration failed",
+                    })?;
+        }
+        for (name, priority) in numeric.defaults {
+            engine.environment =
+                fln_elab::instances::defaults::register(&engine.environment, &name, priority)
+                    .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                        detail: "numeric source default registration failed",
+                    })?;
+        }
+        Ok(Outcome::Complete(engine))
+    }
+
+    /// Construct a bounded source-seed engine using configured or default calibrated limits.
+    pub fn build_source_seed(&self) -> Result<Outcome<Engine>, EngineAdmissionError> {
+        let limits = self.admission_limits.unwrap_or_else(|| {
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024))
+        });
+        self.build_with_source_seed(limits)
+    }
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     environment: Environment,
     checker_environment: Option<CheckerConstantEnvironment>,
+    /// Modules whose `.olean` declarations this engine's environment admitted
+    /// through [`Engine::check_olean_modules`]; source imports of them are
+    /// satisfied by the base rather than by a source module.
+    imported_modules: std::sync::Arc<BTreeSet<Name>>,
+    /// Exact environment produced solely by independently checked, named
+    /// imports. Later admission preserves this snapshot so artifact production
+    /// can detect any ambient declarations or extension changes.
+    imported_environment: Option<Environment>,
+    /// Complete checked import bodies used only by executable preparation.
+    checked_runtime_imports: Option<std::sync::Arc<runtime_imports::CheckedRuntimeImports>>,
+    /// Direct import edges retained from each checked module's decoded header.
+    imported_module_dependencies: std::sync::Arc<BTreeMap<Name, Vec<Name>>>,
+    /// Admitted opaques whose stored values have executable meaning: handed
+    /// declarations, or imported declarations whose complete private metadata
+    /// excludes a named initializer. Externs and companions still take precedence.
+    executable_opaques: std::sync::Arc<BTreeSet<Name>>,
+    /// Imported globals whose regular or builtin initializer supplies the runtime
+    /// value. Their stored values and recursive companions are placeholders,
+    /// never executable fallbacks. Import records rebuild this from artifact data.
+    runtime_initializers: std::sync::Arc<BTreeSet<Name>>,
+    epoch: ModuleEpoch,
+    mode: Mode,
+    reproducibility: ReproducibilityProfile,
+    options: KVMap,
 }
 
 fn bounded_source_module_name_depth(
@@ -1926,6 +1662,7 @@ struct PlannedSourceModuleExecution {
 
 struct SourceModuleVisibilitySubjects<'a> {
     execution_owners: &'a [usize],
+    command_owners: &'a [usize],
     completed: &'a DefinitionBatchExecution,
     check_owners: &'a [usize],
     checks: &'a [SourceCheck],
@@ -1995,82 +1732,21 @@ fn verify_source_module_visibility(
         }
     }
 
-    let mut declaration_owners = BTreeMap::new();
-    for (execution, &owner) in subjects
-        .completed
-        .executions
-        .iter()
-        .zip(subjects.execution_owners)
-    {
-        let Declaration::Defn(definition) = &execution.declaration else {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "source execution published a non-definition declaration",
-            });
-        };
-        if declaration_owners
-            .insert(definition.base.name.clone(), owner)
-            .is_some()
-        {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "source execution published a duplicate declaration name",
-            });
-        }
-    }
-
-    let mut presentations = 0_usize;
-    let declarations = subjects
-        .completed
-        .executions
-        .iter()
-        .zip(subjects.execution_owners)
-        .map(|(execution, owner)| (&execution.declaration, *owner))
-        .chain(
-            subjects
-                .checks
-                .iter()
-                .zip(subjects.check_owners)
-                .map(|(check, owner)| (&check.declaration, *owner)),
-        );
-    for (declaration, owner) in declarations {
-        let Declaration::Defn(definition) = declaration else {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "source execution or scratch check produced a non-definition declaration",
-            });
-        };
-        let mut references = BTreeSet::new();
-        for expression in [&definition.base.type_, &definition.value] {
-            collect_constant_references(expression, &mut references, &mut presentations, limit)
-                .map_err(|error| match error {
-                    ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
-                        EngineExecutionError::SourceDependencyPresentationLimit { observed, limit }
-                    }
-                    ConstantReferenceCollectionError::AllocationFailure { requested } => {
-                        EngineExecutionError::AllocationFailure {
-                            resource: "source declaration dependency worklist",
-                            requested,
-                        }
-                    }
-                })?;
-        }
-        for referenced in references {
-            let Some(&referenced_owner) = declaration_owners.get(&referenced) else {
-                continue;
-            };
-            let bit = 1_u64 << (referenced_owner % u64::BITS as usize);
-            if visible[owner * words + referenced_owner / u64::BITS as usize] & bit == 0 {
-                return Err(EngineExecutionError::SourceModuleVisibility {
-                    module: modules[owner].name.clone(),
-                    declaration: definition.base.name.clone(),
-                    referenced,
-                    owner: modules[referenced_owner].name.clone(),
-                });
-            }
-        }
-    }
-    Ok(())
+    source_execution::verify_declarations(modules, subjects, &visible, words, limit)
 }
 
 impl Engine {
+    /// Construct a new [`EngineBuilder`] configured with the toolchain's pinned
+    /// epoch, default mode, standard reproducibility, and empty options.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::new()
+    }
+
+    /// The pinned toolchain epoch constant.
+    pub fn pinned_epoch() -> ModuleEpoch {
+        ModuleEpoch::new(OLEAN_PIN_TAG, OLEAN_PIN_COMMIT)
+    }
+
     /// Attach the embeddable facade to an existing immutable environment
     /// produced by an importer, module transaction, or earlier engine session.
     /// This performs no admission and grants no new authority. The independent
@@ -2081,7 +1757,88 @@ impl Engine {
         Self {
             environment,
             checker_environment: None,
+            imported_modules: std::sync::Arc::default(),
+            imported_environment: None,
+            checked_runtime_imports: None,
+            imported_module_dependencies: std::sync::Arc::default(),
+            executable_opaques: std::sync::Arc::default(),
+            runtime_initializers: std::sync::Arc::default(),
+            epoch: Self::pinned_epoch(),
+            mode: Mode::DEFAULT,
+            reproducibility: ReproducibilityProfile::Standard,
+            options: KVMap::new(),
         }
+    }
+}
+
+impl fln_admission::reuse::CheckedEnvironment for Engine {
+    fn environment_ref(&self) -> &Environment {
+        &self.environment
+    }
+}
+
+impl Engine {
+    /// Construct an engine directly from an applied module state, adopting its
+    /// committed environment, epoch, and options while preserving standard mode
+    /// and reproducibility.
+    pub fn from_module_apply_state(state: &ModuleApplyState) -> Self {
+        Self::builder().build_from_module_state(state)
+    }
+
+    /// Advance this engine's environment and epoch from a newly committed
+    /// module state, retaining this engine's mode and reproducibility profile.
+    pub fn apply_module_state(&self, state: &ModuleApplyState) -> Self {
+        Self {
+            environment: state.environment().clone(),
+            checker_environment: None,
+            imported_modules: std::sync::Arc::default(),
+            imported_environment: None,
+            checked_runtime_imports: None,
+            imported_module_dependencies: std::sync::Arc::default(),
+            executable_opaques: std::sync::Arc::default(),
+            runtime_initializers: std::sync::Arc::default(),
+            epoch: state.graph().epoch().clone(),
+            mode: self.mode,
+            reproducibility: self.reproducibility,
+            options: state.options().clone(),
+        }
+    }
+
+    /// The toolchain epoch associated with this engine session.
+    pub fn toolchain_epoch(&self) -> &ModuleEpoch {
+        &self.epoch
+    }
+
+    /// The semantic product mode (Faithful, Sound, or Frontier).
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The scope a source command starts in outside any lexical scope: empty, with
+    /// this mode's code generation permission (bead `franken_lean-z8j.1.6.6`).
+    fn base_source_scope(&self) -> fln_elab::source::scope::SourceScope {
+        fln_elab::source::scope::SourceScope {
+            frontier_recursors: self.mode.permits_frontier(),
+            computability: self.computability_provider(),
+            arithmetic: Some(fln_elab::arithmetic::ArithmeticProvider(
+                if self.mode.permits_frontier() {
+                    fln_anvil::omega::solve_with_integer_search
+                } else {
+                    fln_anvil::omega::solve
+                },
+            )),
+            ..fln_elab::source::scope::SourceScope::default()
+        }
+    }
+
+    /// The reproducibility profile (Standard or Certified).
+    pub fn reproducibility(&self) -> ReproducibilityProfile {
+        self.reproducibility
+    }
+
+    /// The active options contributing to the logical root.
+    pub fn options(&self) -> &KVMap {
+        &self.options
     }
 
     /// Construct the bounded natural-definition engine through the same K1 and
@@ -2095,13 +1852,7 @@ impl Engine {
     pub fn with_nat_seed(
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Self>, EngineAdmissionError> {
-        Self::from_environment(Environment::new())
-            .admit_declaration(
-                fln_elab::seed::nat_seed_declaration(),
-                &KVMap::new(),
-                limits,
-            )
-            .map(|outcome| outcome.map_complete(|admission| admission.engine))
+        Self::builder().build_with_nat_seed(limits)
     }
 
     /// Construct the bounded Nat/String/Bool source engine through the ordinary K1
@@ -2117,22 +1868,33 @@ impl Engine {
     pub fn with_source_seed(
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Self>, EngineAdmissionError> {
-        let mut engine = Self::from_environment(Environment::new());
-        for declaration in fln_elab::seed::source_seed_declarations() {
-            let admission = engine.admit_declaration(declaration, &KVMap::new(), limits)?;
-            match admission {
-                Outcome::Complete(admission) => engine = admission.engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-        }
-        Ok(Outcome::Complete(engine))
+        Self::builder().build_with_source_seed(limits)
+    }
+
+    /// Admit one declaration using this engine's active options.
+    pub fn admit_decl(
+        &self,
+        declaration: Declaration,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
+        self.admit_declaration(declaration, &self.options, limits)
     }
 
     /// The immutable environment snapshot against which the next declaration
     /// will be checked.
     pub fn environment(&self) -> &Environment {
         &self.environment
+    }
+
+    /// Modules admitted from `.olean` artifacts into this engine's environment.
+    pub fn imported_modules(&self) -> &BTreeSet<Name> {
+        &self.imported_modules
+    }
+
+    /// The environment the named imports alone produced, when they were admitted over an
+    /// empty base: a constant it holds came from an `.olean`, not from source.
+    pub fn imported_environment(&self) -> Option<&Environment> {
+        self.imported_environment.as_ref()
     }
 
     /// The deterministic identity of this snapshot under the caller's exact
@@ -2239,41 +2001,59 @@ impl Engine {
         )))
     }
 
+    /// The council's view of this snapshot: the fields admission reads and writes.
+    fn admitted(&self) -> Admitted {
+        Admitted {
+            environment: self.environment.clone(),
+            checker_environment: self.checker_environment.clone(),
+            imported_modules: std::sync::Arc::clone(&self.imported_modules),
+            imported_environment: self.imported_environment.clone(),
+            imported_module_dependencies: std::sync::Arc::clone(&self.imported_module_dependencies),
+            executable_opaques: std::sync::Arc::clone(&self.executable_opaques),
+            runtime_initializers: std::sync::Arc::clone(&self.runtime_initializers),
+            options: self.options.clone(),
+        }
+    }
+
+    /// A council successor of this engine. The fields the council does not hold
+    /// are copied from `self`, exactly as the council's own successor literals
+    /// copied them before it moved to `fln-admission`.
+    fn with_admitted(&self, admitted: Admitted) -> Engine {
+        Engine {
+            environment: admitted.environment,
+            checker_environment: admitted.checker_environment,
+            imported_modules: admitted.imported_modules,
+            imported_environment: admitted.imported_environment,
+            checked_runtime_imports: self.checked_runtime_imports.clone(),
+            imported_module_dependencies: admitted.imported_module_dependencies,
+            executable_opaques: admitted.executable_opaques,
+            runtime_initializers: admitted.runtime_initializers,
+            epoch: self.epoch.clone(),
+            mode: self.mode,
+            reproducibility: self.reproducibility,
+            options: admitted.options,
+        }
+    }
+
     /// Decode and atomically check every declaration in one standalone
-    /// pinned-format `.olean`.
-    ///
-    /// The declaration array is not trusted to be dependency-ordered. This
-    /// method reconstructs validated non-safe mutual definition units, derives
-    /// a stable Kahn order from exact inter-unit constant references, then sends
-    /// every unit through the same K1-plus-independent-checker council as
-    /// [`Self::admit_declaration`]. Acyclic safe definitions, theorems, and
-    /// opaques preserve multi-name metadata while remaining individual units.
-    /// The artifact must be import-free:
-    /// resolving module names to exact predecessor environments belongs to the
-    /// module loader, and treating unresolved imports as axioms would violate
-    /// the Oracle-Only and single-authority laws.
-    ///
-    /// A completed result means all decoded declarations were checked and the
-    /// returned engine contains all of them. It does not mean environment
-    /// extension payloads were interpreted or that K2/receipt/release gates
-    /// were satisfied. Module-system artifacts are refused here because this
-    /// convenience door has no companion-part arguments; use
-    /// [`Self::check_olean_artifact_parts`] for those.
+    /// pinned-format `.olean`: [`Admitted::check_olean_artifact`] on this engine.
     pub fn check_olean_artifact(
         &self,
         artifact: &[u8],
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOlean>, OleanCheckError> {
-        self.check_olean_artifact_parts(artifact, None, None, options, limits)
+        self.admitted()
+            .check_olean_artifact(artifact, options, limits)
+            .map(|outcome| {
+                outcome
+                    .map_complete(|checked| checked.map_engine(|engine| self.with_admitted(engine)))
+            })
     }
 
     /// Decode and atomically check one standalone or complete module-system
-    /// pinned-format `.olean` artifact.
-    ///
-    /// Module-system inputs must provide both companion parts. Refusing an
-    /// incomplete chain is load-bearing: checking only the exported part would
-    /// turn stripped definitions into axioms and omit private auxiliaries.
+    /// pinned-format `.olean` artifact: [`Admitted::check_olean_artifact_parts`]
+    /// on this engine.
     pub fn check_olean_artifact_parts(
         &self,
         artifact: &[u8],
@@ -2282,404 +2062,243 @@ impl Engine {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOlean>, OleanCheckError> {
-        let decoded = match (server_artifact, private_artifact) {
-            (Some(server), Some(private)) => {
-                decode_olean_module_artifacts(artifact, server, private, limits.decode)?
-            }
-            (server, private) => {
-                let decoded = decode_olean_artifact(artifact, limits.decode)?;
-                if decoded.module.is_module {
-                    return Err(OleanCheckError::MissingCompanionParts {
-                        module: None,
-                        missing_server: server.is_none(),
-                        missing_private: private.is_none(),
-                    });
-                }
-                if server.is_some() || private.is_some() {
-                    return Err(OleanCheckError::Decode(
-                        OleanDecodeError::UnexpectedCompanionParts,
-                    ));
-                }
-                decoded
-            }
-        };
-        if !decoded.module.imports.is_empty() {
-            return Err(OleanCheckError::ImportsRequireResolver {
-                imports: decoded
-                    .module
-                    .imports
-                    .iter()
-                    .map(|import| import.module.clone())
-                    .collect(),
-            });
-        }
-        self.check_decoded_olean(decoded, options, limits)
+        self.admitted()
+            .check_olean_artifact_parts(
+                artifact,
+                server_artifact,
+                private_artifact,
+                options,
+                limits,
+            )
+            .map(|outcome| {
+                outcome
+                    .map_complete(|checked| checked.map_engine(|engine| self.with_admitted(engine)))
+            })
     }
 
-    /// Decode and atomically check a closed set of named `.olean` modules.
-    ///
-    /// Every direct import must name another input row. Modules are checked in
-    /// a deterministic import-topological order; declarations within each
-    /// module are independently dependency-sorted. Nothing from a missing
-    /// import is synthesized, and no prefix engine is returned on a later
-    /// failure or non-answer.
+    /// Decode and atomically check a closed set of named `.olean` modules:
+    /// [`Admitted::check_olean_modules`] on this engine.
     pub fn check_olean_modules(
         &self,
         modules: &[OleanModuleInput<'_>],
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        if modules.is_empty() {
-            return Err(OleanCheckError::EmptyModuleSet);
-        }
-        if modules.len() > limits.max_modules {
-            return Err(OleanCheckError::ModuleLimit {
-                observed: modules.len(),
-                limit: limits.max_modules,
-            });
-        }
-        let mut total_bytes = 0_usize;
-        let mut owners = BTreeMap::new();
-        for (index, module) in modules.iter().enumerate() {
-            for artifact in [
-                Some(module.artifact),
-                module.server_artifact,
-                module.private_artifact,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                total_bytes = total_bytes.checked_add(artifact.len()).ok_or(
-                    OleanCheckError::TotalBytesLimit {
-                        observed: usize::MAX,
-                        limit: limits.max_total_bytes,
-                    },
-                )?;
-            }
-            if total_bytes > limits.max_total_bytes {
-                return Err(OleanCheckError::TotalBytesLimit {
-                    observed: total_bytes,
-                    limit: limits.max_total_bytes,
-                });
-            }
-            if owners.insert(module.name.clone(), index).is_some() {
-                return Err(OleanCheckError::DuplicateModule {
-                    module: module.name.clone(),
-                });
-            }
-        }
-
-        let mut decoded = Vec::new();
-        decoded.try_reserve_exact(modules.len()).map_err(|_| {
-            OleanCheckError::AllocationFailure {
-                resource: ".olean decoded module set",
-                requested: modules.len(),
-            }
-        })?;
-        for module in modules {
-            let artifact = match (module.server_artifact, module.private_artifact) {
-                (Some(server), Some(private)) => {
-                    decode_olean_module_artifacts(module.artifact, server, private, limits.decode)
-                }
-                (server, private) => {
-                    let decoded = decode_olean_artifact(module.artifact, limits.decode);
-                    match decoded {
-                        Ok(decoded) if decoded.module.is_module => {
-                            return Err(OleanCheckError::MissingCompanionParts {
-                                module: Some(module.name.clone()),
-                                missing_server: server.is_none(),
-                                missing_private: private.is_none(),
-                            });
-                        }
-                        Ok(_) if server.is_some() || private.is_some() => {
-                            return Err(OleanCheckError::Decode(
-                                OleanDecodeError::UnexpectedCompanionParts,
-                            ));
-                        }
-                        other => other,
-                    }
-                }
-            }
-            .map_err(|error| OleanCheckError::ModuleDecode {
-                module: module.name.clone(),
-                error,
-            })?;
-            decoded.push(Some((module.name.clone(), artifact)));
-        }
-
-        // The per-module companion guard (see `decode_olean_module_artifacts`)
-        // proves no single module loses a declaration its exported part
-        // declared. It says nothing about the SET: two modules can decode to
-        // declarations sharing a name, and at corpus scale they do. Across the
-        // 2,431 pinned modules that carry a complete chain, 215,111 per-module
-        // constants collapse to 214,919 distinct names — 128 names are declared
-        // by more than one module, all re-generated `eq_N` and `congr_simp`
-        // lemmas.
-        //
-        // A repeat is therefore NOT a fault by itself, and refusing one would
-        // reject the real corpus. A repeat whose two sides DISAGREE is a fault:
-        // the set has no single meaning for that name, and admission in
-        // dependency order would let whichever module sorted first silently win
-        // while the loser surfaced as an already-declared rejection from the
-        // kernel — attributing to the kernel what is a property of the input.
-        // This names both modules instead, at decode time.
-        let mut declared: BTreeMap<&Name, (&Name, &ConstantInfo)> = BTreeMap::new();
-        for entry in &decoded {
-            let Some((module_name, artifact)) = entry.as_ref() else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "decoded module disappeared before the set-wide declaration scan",
-                });
-            };
-            for info in &artifact.constants {
-                match declared.get(info.name()) {
-                    Some((owner, previous)) if *previous != info => {
-                        return Err(OleanCheckError::ConflictingModuleDeclaration {
-                            name: info.name().clone(),
-                            first_module: (*owner).clone(),
-                            second_module: module_name.clone(),
-                        });
-                    }
-                    // An identical repeat is benign: both modules mean the same
-                    // declaration, so the set stays coherent. Keep the first
-                    // owner so a later conflict is reported against it.
-                    Some(_) => {}
-                    None => {
-                        declared.insert(info.name(), (module_name, info));
-                    }
-                }
-            }
-        }
-
-        let mut remaining = vec![0_usize; modules.len()];
-        let mut dependents = vec![Vec::new(); modules.len()];
-        for (index, module) in decoded.iter().enumerate() {
-            let Some((_, artifact)) = module.as_ref() else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "decoded module disappeared before planning",
-                });
-            };
-            let mut missing = BTreeSet::new();
-            let mut dependencies = BTreeSet::new();
-            for import in &artifact.module.imports {
-                match owners.get(&import.module).copied() {
-                    Some(owner) if owner != index => {
-                        dependencies.insert(owner);
-                    }
-                    Some(_) => {
-                        dependencies.insert(index);
-                    }
-                    None => {
-                        missing.insert(import.module.clone());
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                let Some(input) = modules.get(index) else {
-                    return Err(OleanCheckError::InternalInvariant {
-                        detail: "decoded module has no corresponding input",
-                    });
-                };
-                return Err(OleanCheckError::MissingModuleImports {
-                    module: input.name.clone(),
-                    imports: missing.into_iter().collect(),
-                });
-            }
-            remaining[index] = dependencies.len();
-            for dependency in dependencies {
-                dependents[dependency].push(index);
-            }
-        }
-
-        let mut ready: BTreeSet<Name> = modules
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| remaining[*index] == 0)
-            .map(|(_, module)| module.name.clone())
-            .collect();
-        let mut order = Vec::new();
-        order
-            .try_reserve_exact(modules.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean module order",
-                requested: modules.len(),
-            })?;
-        while let Some(name) = ready.pop_first() {
-            let Some(&index) = owners.get(&name) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "ready module has no owner",
-                });
-            };
-            order.push(index);
-            let Some(next) = dependents.get(index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "module owner is outside the dependent table",
-                });
-            };
-            for dependent in next {
-                let Some(count) = remaining.get_mut(*dependent) else {
-                    return Err(OleanCheckError::InternalInvariant {
-                        detail: "dependent module is outside the remaining table",
-                    });
-                };
-                *count = count
-                    .checked_sub(1)
-                    .ok_or(OleanCheckError::InternalInvariant {
-                        detail: "module dependency count underflowed",
-                    })?;
-                if *count == 0 {
-                    let Some(module) = modules.get(*dependent) else {
-                        return Err(OleanCheckError::InternalInvariant {
-                            detail: "ready dependent is outside the module table",
-                        });
-                    };
-                    ready.insert(module.name.clone());
-                }
-            }
-        }
-        if order.len() != modules.len() {
-            return Err(OleanCheckError::ModuleImportCycle {
-                modules: modules
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| remaining[*index] != 0)
-                    .map(|(_, module)| module.name.clone())
-                    .collect(),
-            });
-        }
-
-        let base_logical_root = self.logical_root(options);
-        let mut engine = self.clone();
-        let mut checked_modules = Vec::new();
-        checked_modules
-            .try_reserve_exact(modules.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean checked module records",
-                requested: modules.len(),
-            })?;
-        for index in order {
-            let Some(slot) = decoded.get_mut(index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "topological module is outside the decoded table",
-                });
-            };
-            let Some((name, artifact)) = slot.take() else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "topological module was consumed more than once",
-                });
-            };
-            let checked = match engine.check_decoded_olean(artifact, options, limits)? {
-                Outcome::Complete(checked) => checked,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            engine = checked.engine;
-            checked_modules.push(CheckedOleanModule {
-                name,
-                decoded: checked.decoded,
-                base_logical_root: checked.base_logical_root,
-                result_logical_root: checked.result_logical_root,
-                declarations: checked.declarations,
-            });
-        }
-        let result_logical_root = engine.logical_root(options);
-        Ok(Outcome::Complete(CheckedOleanSet {
-            engine,
-            base_logical_root,
-            result_logical_root,
-            modules: checked_modules,
-        }))
+        self.admitted()
+            .check_olean_modules(modules, options, limits)
+            .map(|outcome| {
+                outcome
+                    .map_complete(|checked| checked.map_engine(|engine| self.with_admitted(engine)))
+            })
     }
 
-    fn check_decoded_olean(
+    /// Check a closed set of named `.olean` modules module by module, reporting a
+    /// verdict for every one: [`Admitted::check_olean_frontier`] on this engine.
+    pub fn check_olean_frontier(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+    ) -> Result<OleanFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier(modules, options, limits)
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// [`Engine::check_olean_frontier`], reporting each [`OleanFrontierEvent`] as it
+    /// happens: [`Admitted::check_olean_frontier_observed`] on this engine.
+    pub fn check_olean_frontier_observed(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+    ) -> Result<OleanFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_observed(modules, options, limits, on_event)
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// [`Engine::check_olean_frontier_observed`] over `jobs.threads` modules at once:
+    /// [`Admitted::check_olean_frontier_scheduled`] on this engine.
+    pub fn check_olean_frontier_scheduled(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+    ) -> Result<OleanFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_scheduled(modules, options, limits, jobs, on_event)
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// Memory-bounded streaming frontier check that reports rows without retaining
+    /// a merged union engine: [`Admitted::check_olean_frontier_rows_scheduled`].
+    pub fn check_olean_frontier_rows_scheduled(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+    ) -> Result<OleanFrontier<()>, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_rows_scheduled(modules, options, limits, jobs, on_event)
+    }
+
+    /// Check a closed `.olean` set with Phase-2 provisional exploration past
+    /// inconclusive imports (`--continue --provisional`, bead
+    /// `fln-provisional-frontier-vf32`).
+    pub fn check_olean_frontier_provisional(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+    ) -> Result<ProvisionalFrontier, OleanCheckError> {
+        self.check_olean_frontier_provisional_scheduled(
+            modules,
+            options,
+            limits,
+            OleanFrontierJobs::SERIAL,
+            None,
+            &mut |_| {},
+        )
+    }
+
+    /// [`Engine::check_olean_frontier_provisional`] over `jobs.threads` modules
+    /// at once, with optional cancellation probe and Phase-1 observer.
+    pub fn check_olean_frontier_provisional_scheduled(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+    ) -> Result<ProvisionalFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_provisional_scheduled(
+                modules,
+                options,
+                limits,
+                jobs,
+                cancellation,
+                on_event,
+            )
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// Like [`Self::check_olean_frontier_provisional_scheduled`], also reporting
+    /// each Phase-2 module row as it finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_olean_frontier_provisional_scheduled_with_progress(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        on_phase2: Option<fln_admission::provisional::Phase2ProgressCallback<'_>>,
+    ) -> Result<ProvisionalFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_provisional_scheduled_with_progress(
+                modules,
+                options,
+                limits,
+                jobs,
+                cancellation,
+                on_event,
+                on_phase2,
+            )
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// Memory-bounded streaming provisional frontier check that reports Phase-1
+    /// and Phase-2 rows without retaining a merged Phase-1 union engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_olean_frontier_provisional_rows_scheduled_with_progress(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: impl Into<fln_admission::provisional::ProvisionalFrontierJobs>,
+        cancellation: Option<&dyn CancellationProbe>,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        on_phase2: Option<fln_admission::provisional::Phase2ProgressCallback<'_>>,
+    ) -> Result<ProvisionalFrontier<()>, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_provisional_rows_scheduled_with_progress(
+                modules,
+                options,
+                limits,
+                jobs,
+                cancellation,
+                on_event,
+                on_phase2,
+            )
+    }
+
+    /// Hookable provisional frontier entry point for deterministic unit/fault tests.
+    pub fn check_olean_frontier_provisional_using(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        hooks: FrontierRunHooks<'_>,
+    ) -> Result<ProvisionalFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_provisional_using(
+                modules,
+                limits,
+                jobs,
+                cancellation,
+                on_event,
+                hooks,
+            )
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// [`Engine::check_olean_modules`] over `jobs.threads` modules at once:
+    /// [`Admitted::check_olean_modules_scheduled`] on this engine.
+    pub fn check_olean_modules_scheduled(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
+        self.admitted()
+            .check_olean_modules_scheduled(modules, options, limits, jobs, cancellation)
+            .map(|outcome| {
+                outcome
+                    .map_complete(|checked| checked.map_engine(|engine| self.with_admitted(engine)))
+            })
+    }
+
+    /// Check one decoded `.olean` against this engine's environment:
+    /// [`Admitted::check_decoded_olean`] on this engine.
+    pub fn check_decoded_olean(
         &self,
         decoded: DecodedOlean,
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOlean>, OleanCheckError> {
-        let plan = plan_olean_declarations(&self.environment, &decoded.constants, limits)?;
-        let base_logical_root = self.logical_root(options);
-        if plan.order.is_empty() {
-            return Ok(Outcome::Complete(CheckedOlean {
-                engine: self.clone(),
-                decoded,
-                base_logical_root,
-                result_logical_root: base_logical_root,
-                declarations: Vec::new(),
-            }));
-        }
-
-        let mut declarations = Vec::new();
-        declarations
-            .try_reserve_exact(plan.order.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean declaration batch",
-                requested: plan.order.len(),
-            })?;
-        for index in &plan.order {
-            let Some(unit) = plan.units.get(*index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "planned declaration unit is outside the unit table",
-                });
-            };
-            declarations.push(unit.declaration.clone());
-        }
-        let admitted = match self
-            .admit_declarations(&declarations, options, limits.admission)
-            .map_err(OleanCheckError::Admission)?
-        {
-            Outcome::Complete(admitted) => admitted,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
-        if admitted.admissions.len() != plan.order.len() {
-            return Err(OleanCheckError::InternalInvariant {
-                detail: "admission result count differs from the authority-unit plan",
-            });
-        }
-        let mut checked = Vec::new();
-        checked
-            .try_reserve_exact(decoded.constants.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean completed declaration records",
-                requested: decoded.constants.len(),
-            })?;
-        for (unit_index, admission) in plan.order.iter().zip(&admitted.admissions) {
-            let Some(unit) = plan.units.get(*unit_index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "completed declaration unit is outside the unit table",
-                });
-            };
-            for name in &unit.names {
-                checked.push(OleanCheckedDeclaration {
-                    name: name.clone(),
-                    checker: admission.checker,
-                });
-            }
-        }
-        if checked.len() != decoded.constants.len() {
-            return Err(OleanCheckError::InternalInvariant {
-                detail: "checked declaration count differs from the decoded declaration table",
-            });
-        }
-        Ok(Outcome::Complete(CheckedOlean {
-            engine: admitted.engine,
-            decoded,
-            base_logical_root: admitted.base_logical_root,
-            result_logical_root: admitted.result_logical_root,
-            declarations: checked,
-        }))
+        self.admitted()
+            .check_decoded_olean(decoded, options, limits)
+            .map(|outcome| {
+                outcome
+                    .map_complete(|checked| checked.map_engine(|engine| self.with_admitted(engine)))
+            })
     }
 
-    /// Admit and publish one declaration without compiling or executing it.
-    ///
-    /// This is the environment-building counterpart to
-    /// [`Self::execute_definition`]. It currently accepts the declaration kinds
-    /// on which both K1 and the independent checker can issue a completed
-    /// verdict: axioms, definitions, theorems, opaques, non-safe mutual
-    /// definition blocks, the fixed quotient initialization unit, and safe,
-    /// nonrecursive, non-nested, parameter-free `Type` inductives with bounded
-    /// constructor fields. Other inductive families remain checker
-    /// non-answers until an independent complete-unit ground exists for them.
+    /// Admit and publish one declaration without compiling or executing it:
+    /// [`Admitted::admit_declaration`] on this engine.
     ///
     /// Success returns a new immutable engine snapshot. A rejection,
     /// independent-checker non-answer, duplicate, resource stop, or internal
@@ -2690,100 +2309,112 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        if !matches!(
-            declaration,
-            Declaration::Axiom(_)
-                | Declaration::Defn(_)
-                | Declaration::Thm(_)
-                | Declaration::Opaque(_)
-                | Declaration::Mutual(_)
-                | Declaration::Inductive(_)
-                | Declaration::Quotient(_)
-        ) {
-            return Err(EngineAdmissionError::UnsupportedDeclaration {
-                kind: declaration_kind(&declaration),
-            });
-        }
+        self.admitted()
+            .admit_declaration(declaration, options, limits)
+            .map(|outcome| {
+                outcome.map_complete(|admission| {
+                    admission.map_engine(|engine| self.with_admitted(engine))
+                })
+            })
+    }
 
-        let base_logical_root = self.logical_root(options);
-        let checker_review = review_with_independent_checker(
-            &self.environment,
-            self.checker_environment.as_ref(),
-            &declaration,
-            limits.checker,
-        );
-        let admitted = match admit(&self.environment, declaration.clone(), limits.kernel) {
-            Outcome::Complete(admitted) => admitted,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
-        let checked = match convene(&checker_review.council, admitted) {
-            CouncilOutcome::Agreed(checked) => checked,
-            CouncilOutcome::KernelRejected { class, message, .. } => {
-                return Err(EngineAdmissionError::KernelRejected { class, message });
-            }
-            CouncilOutcome::Halted(halt) => {
-                return Err(EngineAdmissionError::CouncilHalted {
-                    summary: halt.summary(),
-                });
-            }
-        };
-        let checker =
-            checker_review
-                .agreement
-                .ok_or_else(|| EngineAdmissionError::CheckerBridge {
-                    detail: "the checker council agreed without an admission record".to_owned(),
-                })?;
-        let checker_environment = checker_review.successor_environment.ok_or_else(|| {
-            EngineAdmissionError::CheckerBridge {
-                detail: "the checker council agreed without a retained successor environment"
-                    .to_owned(),
-            }
-        })?;
-        let expects_block = matches!(
-            declaration,
-            Declaration::Mutual(_) | Declaration::Inductive(_) | Declaration::Quotient(_)
-        );
-        let environment = match checked.publish(limits.declaration, limits.collisions, None) {
-            Outcome::Complete(Published::Committed(DeclarationCommitted::Published(
-                publication,
-            ))) => {
-                if expects_block {
-                    return Err(EngineAdmissionError::UnexpectedPublication {
-                        detail: "a block declaration published as one constant",
-                    });
-                }
-                publication.environment
-            }
-            Outcome::Complete(Published::Committed(DeclarationCommitted::DuplicateName {
-                name,
-            }))
-            | Outcome::Complete(Published::DuplicateName { name }) => {
-                return Err(EngineAdmissionError::DuplicateName { name });
-            }
-            Outcome::Complete(Published::BlockCommitted(publication)) => {
-                if !expects_block {
-                    return Err(EngineAdmissionError::UnexpectedPublication {
-                        detail: "a non-block declaration published as a block",
-                    });
-                }
-                publication.environment
-            }
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
-        let result_logical_root = environment.logical_root(options);
+    /// [`Admitted::admit_declaration_unrooted`] on this engine.
+    fn admit_declaration_unrooted(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+    ) -> Result<Outcome<UnrootedAdmission>, EngineAdmissionError> {
+        self.admitted()
+            .admit_declaration_unrooted(declaration, options, limits, reading)
+            .map(|outcome| {
+                outcome.map_complete(|admission| {
+                    admission.map_engine(|engine| self.with_admitted(engine))
+                })
+            })
+    }
 
-        Ok(Outcome::Complete(DeclarationAdmission {
-            engine: Engine {
-                environment,
-                checker_environment: Some(checker_environment),
-            },
-            declaration,
-            base_logical_root,
-            result_logical_root,
-            checker,
-        }))
+    /// [`Admitted::check_olean_frontier_using`] on this engine, for the scheduler's
+    /// fault tests.
+    #[cfg(test)]
+    fn check_olean_frontier_using(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        check: &(dyn Fn(FrontierJob) -> FrontierDone + Sync),
+        decode: &(dyn Fn(usize) -> Result<DecodedOlean, OleanCheckError> + Sync),
+    ) -> Result<OleanFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_using(modules, limits, jobs, on_event, check, decode)
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    #[cfg(test)]
+    fn check_olean_frontier_using_with_memory(
+        &self,
+        modules: &[OleanModuleInput<'_>],
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        hooks: FrontierRunHooks<'_>,
+    ) -> Result<OleanFrontier, OleanCheckError> {
+        self.admitted()
+            .check_olean_frontier_using_with_memory(modules, limits, jobs, on_event, hooks)
+            .map(|frontier| frontier.map_engine(|engine| self.with_admitted(engine)))
+    }
+
+    /// [`Admitted::frontier_check_module`] on this engine.
+    #[cfg(test)]
+    fn frontier_check_module(
+        &self,
+        job: FrontierJob,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+    ) -> FrontierDone {
+        self.admitted().frontier_check_module(job, options, limits)
+    }
+
+    /// [`Admitted::frontier_union_engine`] on this engine.
+    #[cfg(test)]
+    fn frontier_union_engine<'a>(
+        &self,
+        accepted: impl IntoIterator<Item = &'a FrontierAccepted>,
+    ) -> Result<Engine, OleanCheckError> {
+        self.admitted()
+            .frontier_union_engine(accepted)
+            .map(|engine| self.with_admitted(engine))
+    }
+
+    /// [`Admitted::recheck_subsumed_repeats`] on this engine.
+    #[cfg(test)]
+    fn recheck_subsumed_repeats(
+        &self,
+        repeats: Vec<ConstantInfo>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+    ) -> Result<Outcome<Vec<OleanCheckedDeclaration>>, OleanCheckError> {
+        self.admitted()
+            .recheck_subsumed_repeats(repeats, options, limits, reading)
+    }
+
+    /// [`Admitted::admit_declarations_unrooted`] on this engine.
+    #[cfg(test)]
+    fn admit_declarations_unrooted(
+        &self,
+        declarations: &[Declaration],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+    ) -> Result<Outcome<(Engine, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        self.admitted()
+            .admit_declarations_unrooted(declarations, options, limits, reading)
+            .map(|outcome| {
+                outcome.map_complete(|(engine, checkers)| (self.with_admitted(engine), checkers))
+            })
     }
 
     /// Admit and publish a nonempty declaration sequence atomically.
@@ -2831,7 +2462,299 @@ impl Engine {
             base_logical_root,
             result_logical_root,
             admissions,
+            local_instance: None,
+            local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         }))
+    }
+
+    /// Parse, elaborate and dual-check one source definition or theorem without
+    /// attempting to compile or execute a proof. Publication remains the same
+    /// immutable K1-plus-independent-checker transition as `admit_declaration`.
+    /// Kernel nonanswers during elaboration use the same `Outcome` arms as
+    /// admission; semantic frontend errors remain in the `Err` channel.
+    pub fn admit_source_declaration(
+        &self,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<SourceDeclarationAdmission>, EngineExecutionError> {
+        // Under an entered grammar (`source_check::grammar`) the file's notations expand first,
+        // as `source_records::parse_scoped_command` expands them.
+        let parsed = fln_parse::parse_definition(source)
+            .and_then(fln_parse::ParsedDefinition::expanded)
+            .map_err(DefinitionFrontendError::Parse)
+            .map_err(EngineExecutionError::Frontend)?;
+        self.admit_source_syntax(source, parsed.syntax(), options, limits)
+    }
+
+    /// The shared admission path for parsed source and imported macro output.
+    /// Syntax stays untrusted: elaboration, both admission seats, declaration
+    /// attributes and separately checked local helpers are unchanged.
+    fn admit_source_syntax(
+        &self,
+        source: &[u8],
+        syntax: &fln_syntax::tree::Syntax,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<SourceDeclarationAdmission>, EngineExecutionError> {
+        let mut scope = self.base_source_scope();
+        scope.source_site = Some(source_check::source_site(source)?);
+        let elaborated = match source_records::elaboration_outcome(
+            fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                syntax,
+                self.environment(),
+                limits.kernel,
+                &scope,
+            ),
+        )? {
+            Outcome::Complete(declaration) => declaration,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let default_priorities = fln_elab::source::default_instance_registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let registration = fln_elab::source::instance_registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let instance_namespace = fln_elab::source::instance_registration_is_scoped(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .then(|| self.base_source_scope().namespace);
+        let local = fln_elab::source::instance_registration_is_local(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let simp = fln_elab::source::scope::simp::registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let macro_inline = fln_elab::source::scope::simp::macro_inline(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let executable = fln_elab::source::scope::executable::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let symm = fln_elab::source::scope::symm::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let noncomputable = fln_elab::source::noncomputable_registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let protected = fln_elab::source::protected_registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .map(|name| fln_elab::source::scope::SourceScope::default().declaration_name(&name))
+            .transpose()
+            .map_err(|error| {
+                EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::Inference(
+                        fln_elab::source::SourceInferenceError::NameScope(error),
+                    ),
+                ))
+            })?;
+        let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
+            None
+        } else {
+            match self.admit_declarations(&elaborated.auxiliary_declarations, options, limits)? {
+                Outcome::Complete(admitted) => Some(admitted),
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let predecessor = auxiliaries.as_ref().map_or(self, |batch| &batch.engine);
+        let result = predecessor
+            .admit_declaration(elaborated.declaration, options, limits)
+            .map_err(EngineExecutionError::from)?;
+        Ok(match result {
+            Outcome::Complete(mut admitted) => {
+                source_records::apply_admission_effects(
+                    &mut admitted,
+                    registration.is_some(),
+                    elaborated.irreducible,
+                    elaborated.equation_info.as_ref(),
+                    options,
+                )?;
+                if fln_elab::source::scope::simp::defeq::direct_rfl(syntax) {
+                    let name = match &admitted.declaration {
+                        Declaration::Thm(theorem) => Some(&theorem.base.name),
+                        Declaration::Defn(definition) => Some(&definition.base.name),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        admitted.engine.environment = fln_elab::source::scope::simp::defeq::infer(
+                            admitted.engine.environment(),
+                            name,
+                            limits.kernel,
+                        )
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)?;
+                        admitted.result_logical_root = admitted.engine.logical_root(options);
+                    }
+                }
+                if let Some((name, priority)) = registration {
+                    // A proof instance is admitted as a theorem. Both it and
+                    // a data definition register the actual completed name,
+                    // including names generated for anonymous instances.
+                    let declared = match &admitted.declaration {
+                        Declaration::Defn(definition) => &definition.base.name,
+                        Declaration::Thm(theorem) => &theorem.base.name,
+                        _ => {
+                            return Err(EngineExecutionError::NotImplemented {
+                                feature: "an instance command must admit a definition or theorem",
+                            });
+                        }
+                    };
+                    let name = if name.is_anonymous() {
+                        declared.clone()
+                    } else {
+                        self.base_source_scope()
+                            .declaration_name(&name)
+                            .map_err(|error| {
+                                EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                                    fln_elab::NatDefinitionElabError::Inference(
+                                        fln_elab::source::SourceInferenceError::NameScope(error),
+                                    ),
+                                ))
+                            })?
+                    };
+                    if &name != declared {
+                        return Err(EngineExecutionError::NotImplemented {
+                            feature: "instance metadata must name the completed checked declaration",
+                        });
+                    }
+                    admitted.engine = match admitted.engine.register_checked_source_instance(
+                        &name,
+                        priority,
+                        instance_namespace.as_ref(),
+                        local,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !default_priorities.is_empty() {
+                    admitted.engine = admitted.engine.register_checked_source_defaults(
+                        &admitted.declaration,
+                        &default_priorities,
+                    )?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                // Reducibility attributes run after type checking in the pin,
+                // before simp's after-compilation registration captures keys.
+                if let Some((name, status)) = reducibility {
+                    let name = fln_elab::source::scope::SourceScope::default()
+                        .declaration_name(&name)
+                        .map_err(|error| {
+                            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                                fln_elab::NatDefinitionElabError::Inference(
+                                    fln_elab::source::SourceInferenceError::NameScope(error),
+                                ),
+                            ))
+                        })?;
+                    admitted.engine.environment =
+                        source_records::set_reducibility(&admitted.engine, &name, status)?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if let Some(name) = noncomputable {
+                    admitted.engine.environment = source_records::tag_noncomputable(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &name,
+                        &self.base_source_scope(),
+                    )?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if let Some(name) = protected {
+                    admitted.engine.environment =
+                        source_records::tag_protected(&admitted.engine, &name)?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if macro_inline {
+                    admitted.engine.environment =
+                        source_records::tag_macro_inline(&admitted.engine, &admitted.declaration)?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !executable.is_empty() {
+                    admitted.engine.environment = source_records::tag_executable(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &scope,
+                        &executable,
+                    )?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !symm.is_empty() {
+                    let (environment, _) = match source_records::tag_symm(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &scope,
+                        &symm,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.engine.environment = environment;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if let Some(declared) =
+                    source_records::declared_name(&admitted.declaration).cloned()
+                    && let Some(environment) = source_records::tag_deprecated(
+                        &admitted.engine,
+                        syntax,
+                        &declared,
+                        &self.base_source_scope(),
+                        limits.kernel,
+                    )?
+                {
+                    admitted.engine.environment = environment;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                let admitted = match self.finish_local_function_admission(
+                    admitted,
+                    &elaborated.local_functions,
+                    options,
+                    limits,
+                )? {
+                    Outcome::Complete(admitted) => admitted,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                let scope = scope
+                    .for_declaration(syntax)
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?;
+                let result = self.finish_source_simp_admission(
+                    admitted,
+                    simp,
+                    &named_simp,
+                    &scope,
+                    options,
+                    limits,
+                )?;
+                return Ok(result.map_complete(|mut admitted| {
+                    // Owner-specific attributes and helpers are already complete.
+                    // Retain every real predecessor receipt in dependency order.
+                    if let Some(auxiliaries) = auxiliaries {
+                        admitted.base_logical_root = auxiliaries.base_logical_root;
+                        admitted.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    admitted
+                }));
+            }
+            Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+        })
     }
 
     /// Parse, elaborate, admit, publish, compile, canonically encode/decode,
@@ -2863,11 +2786,33 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        let declaration =
-            fln_elab::elaborate_nat_definition_in(parsed.syntax(), self.environment())
-                .map_err(NatDefinitionFrontendError::Elaborate)
-                .map_err(EngineExecutionError::Frontend)?;
-        self.execute_definition(declaration, options, limits)
+        let declaration = match source_records::elaboration_outcome(
+            fln_elab::elaborate_nat_definition_in(parsed.syntax(), self.environment()),
+        )? {
+            Outcome::Complete(declaration) => declaration,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        Ok(
+            match self.execute_definition(declaration, options, limits)? {
+                Outcome::Complete(mut execution) => {
+                    execution.engine = match execution.engine.freeze_source_equation_policy(
+                        &execution.declaration,
+                        &self.base_source_scope(),
+                        options,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    execution.result_logical_root = execution.engine.logical_root(options);
+                    Outcome::Complete(execution)
+                }
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            },
+        )
     }
 
     /// Parse, elaborate, admit, publish, compile, canonically encode/decode,
@@ -2916,15 +2861,66 @@ impl Engine {
         limits: EngineAdmissionLimits,
         command_index: usize,
     ) -> Result<Outcome<SourceCheck>, EngineExecutionError> {
-        let name = fresh_generated_command_name(self.environment(), command_index)?;
-        let declaration = fln_elab::elaborate_check_in_with_budget(
-            parsed.syntax(),
-            name,
-            self.environment(),
-            limits.kernel,
+        self.check_parsed_source_command_in_scope(
+            parsed,
+            options,
+            limits,
+            command_index,
+            &self.base_source_scope(),
         )
-        .map_err(DefinitionFrontendError::Elaborate)
-        .map_err(EngineExecutionError::Frontend)?;
+    }
+
+    fn check_parsed_source_command_in_scope(
+        &self,
+        parsed: ParsedSourceCommand,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        command_index: usize,
+        scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<SourceCheck>, EngineExecutionError> {
+        use fln_elab::source::ElaboratedCheck;
+
+        let mut scope = scope.clone();
+        if scope.source_site.is_none() {
+            scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
+        }
+        let scope = &scope;
+        let name = fresh_generated_command_name(self.environment(), command_index)?;
+        let elaborated = source_records::elaboration_outcome(match parsed.kind() {
+            SourceCommandKind::Example => {
+                fln_elab::source::scope::elaborate_example_with_auxiliaries(
+                    parsed.syntax(),
+                    name,
+                    self.environment(),
+                    limits.kernel,
+                    scope,
+                )
+                .map(|(declaration, auxiliary_declarations)| ElaboratedCheck {
+                    declaration,
+                    auxiliary_declarations,
+                    section_variables: Vec::new(),
+                })
+            }
+            SourceCommandKind::Check => {
+                fln_elab::elaborate_check_with_auxiliaries_in_scope_with_budget(
+                    parsed.syntax(),
+                    name,
+                    self.environment(),
+                    limits.kernel,
+                    scope,
+                )
+            }
+            _ => return Err(EngineExecutionError::StandaloneCheckRequired),
+        })?;
+        let ElaboratedCheck {
+            declaration,
+            section_variables,
+            auxiliary_declarations,
+        } = match elaborated {
+            Outcome::Complete(declaration) => declaration,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         let checked_type = match &declaration {
             Declaration::Defn(definition) => definition.base.type_.clone(),
             _ => {
@@ -2933,14 +2929,47 @@ impl Engine {
                 });
             }
         };
+        // Admit the auxiliaries before the scratch owner that cites them.
+        let environment_root = self.logical_root(options);
+        let scratch = if auxiliary_declarations.is_empty() {
+            None
+        } else {
+            match self.admit_declarations(&auxiliary_declarations, options, limits)? {
+                Outcome::Complete(admission) => Some(admission.engine),
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        // The check keeps the scope it was elaborated in, without the command's evaluator.
+        let mut scope = scope.clone();
+        scope.native = None;
+        let rendering_environment = if parsed.kind() == SourceCommandKind::Check {
+            scratch
+                .as_ref()
+                .map(|engine| Box::new(engine.environment().clone()))
+        } else {
+            None
+        };
         Ok(
-            match self.admit_declaration(declaration, options, limits)? {
+            match scratch.as_ref().unwrap_or(self).admit_declaration(
+                declaration,
+                options,
+                limits,
+            )? {
                 Outcome::Complete(admission) => Outcome::Complete(SourceCheck {
                     parsed,
                     declaration: admission.declaration,
                     checked_type,
-                    environment_root: admission.base_logical_root,
+                    environment_root: if scratch.is_some() {
+                        environment_root
+                    } else {
+                        admission.base_logical_root
+                    },
                     checker: admission.checker,
+                    scope,
+                    section_variables,
+                    notations: Default::default(),
+                    rendering_environment,
                 }),
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -2951,8 +2980,10 @@ impl Engine {
     /// Execute one import-free source command stream containing definitions,
     /// evaluations, and scratch-only `#check` queries in source order.
     ///
-    /// Definitions and evaluations use the ordinary dual-check, publication,
-    /// compiler, codec, and Golem path. Each query observes the exact immutable
+    /// Executable definitions and evaluations use the ordinary dual-check,
+    /// publication, compiler, codec, and Golem path. Parametric definitions are
+    /// admitted as templates for concrete call-site specialization; instance
+    /// commands use the source registry and neither fabricates a VM result. Each query observes the exact immutable
     /// successor produced by the preceding executable commands, but its
     /// generated candidate is admitted only into a discarded scratch successor.
     /// A later frontend/admission/compiler refusal or non-answer returns no
@@ -2967,7 +2998,70 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
-        let partitioned = fln_parse::partition_source_module(source)
+        self.execute_source_commands_with_presentation(
+            source,
+            options,
+            limits,
+            EvaluationPresentation::Raw,
+        )
+    }
+
+    /// Execute an import-free command stream with an explicitly selected
+    /// evaluation presentation. `Raw` retains the original checked result;
+    /// `Lean` requests actual Repr/ToString instances for supported pure values.
+    pub fn execute_source_commands_with_presentation(
+        &self,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        presentation: EvaluationPresentation,
+    ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
+        self.execute_source_commands_with_optional_observer(
+            source,
+            options,
+            limits,
+            presentation,
+            None,
+        )
+    }
+
+    /// Execute once, retaining observation-only output when a later command
+    /// fails. The observer receives one completed command prefix, including its
+    /// warnings and guard evidence; it never receives an Engine or Environment.
+    /// Its `is_complete` flag distinguishes a finished stream from a prefix.
+    ///
+    /// Syntax preflight failures produce no observation. Nested scoped and
+    /// guarded commands form one boundary: a failed body contributes no partial
+    /// query, warning or evaluation. The ordinary return value remains atomic
+    /// and preserves every typed failure or nonanswer.
+    pub fn execute_source_commands_with_observer(
+        &self,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        presentation: EvaluationPresentation,
+        observe: &mut dyn FnMut(SourceCommandObservation<'_>),
+    ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
+        self.execute_source_commands_with_optional_observer(
+            source,
+            options,
+            limits,
+            presentation,
+            Some(observe),
+        )
+    }
+
+    fn execute_source_commands_with_optional_observer(
+        &self,
+        source: &[u8],
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        presentation: EvaluationPresentation,
+        observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
+    ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
+        let grammar = source_check::grammar::SourceGrammar::for_engine(self, None, false)?;
+        let partitioned = grammar
+            .enter(|| fln_parse::partition_source_module(source))
             .map_err(DefinitionFrontendError::Parse)
             .map_err(EngineExecutionError::Frontend)?;
         if !partitioned.imports.is_empty() {
@@ -2976,16 +3070,33 @@ impl Engine {
             });
         }
         if partitioned.commands.is_empty() {
-            return Ok(Outcome::Complete(
-                self.empty_source_command_execution(options),
-            ));
+            let completed = self.empty_source_command_execution(options);
+            if let Some(observe) = observe {
+                observe(completed.observation());
+            }
+            return Ok(Outcome::Complete(completed));
         }
-        self.execute_source_command_stream(partitioned.commands, options, limits)
+        self.execute_source_command_stream(
+            partitioned.commands,
+            options,
+            limits,
+            true,
+            &[],
+            None,
+            None,
+            None,
+            presentation,
+            &[(source, None)],
+            None,
+            observe,
+            true,
+        )
     }
 
     fn empty_source_command_execution(&self, options: &KVMap) -> SourceCommandBatchExecution {
         let root = self.logical_root(options);
         SourceCommandBatchExecution {
+            scope: self.base_source_scope(),
             batch: DefinitionBatchExecution {
                 engine: self.clone(),
                 base_logical_root: root,
@@ -2993,25 +3104,61 @@ impl Engine {
                 executions: Vec::new(),
                 source_module_order: Vec::new(),
                 source_evaluation_indices: Vec::new(),
+                source_admissions: Vec::new(),
+                source_execution_command_indices: Vec::new(),
             },
             command_count: 0,
             execution_command_indices: Vec::new(),
             outputs: Vec::new(),
             checks: Vec::new(),
+            guards: Vec::new(),
+            warnings: Vec::new(),
+            traces: Vec::new(),
+            final_file_base: self.environment.clone(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_source_command_stream(
         &self,
         commands: Vec<(fln_parse::BytePos, &[u8])>,
         options: &KVMap,
         limits: EngineExecutionLimits,
+        allow_checks: bool,
+        file_starts: &[usize],
+        private_module: Option<&Name>,
+        source_module: Option<&Name>,
+        mut public: Option<&mut source_check::modules::visibility::PublicWorld<'_>>,
+        presentation: EvaluationPresentation,
+        source_files: &[(&[u8], Option<&Name>)],
+        mut macros: Option<&mut imported_macros::source::FileSession<'_>>,
+        mut observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
+        retain_evaluation_candidates: bool,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
+        use imported_macros::source::ProgramCommandSyntax;
+        if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
+            return Ok(Outcome::Inconclusive(reason));
+        }
+        if macros.is_some() && !file_starts.is_empty() {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "an imported macro session belongs to exactly one source module",
+            });
+        }
         if commands.is_empty() {
             return Err(EngineExecutionError::EmptyBatch);
         }
 
-        let command_count = commands.len();
+        let mut command_count = commands.len();
+        let sites = source_files
+            .iter()
+            .map(|(source, module)| source_check::source_site(source).map(|site| (site, *module)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if sites.len() != file_starts.len() + 1 {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "source command locations disagree with the file boundaries",
+            });
+        }
+        let mut source_file = 0usize;
         let mut executions = Vec::new();
         executions.try_reserve_exact(command_count).map_err(|_| {
             EngineExecutionError::AllocationFailure {
@@ -3040,7 +3187,36 @@ impl Engine {
                 requested: command_count,
             }
         })?;
+        let mut guards: Vec<SourceGuard> = Vec::new();
+        // Errors of guarded commands whose `#guard_msgs` checks errors, in command order.
+        let mut guarded_errors: Vec<SourceWarning> = Vec::new();
+        let mut recovered_instance_commands = BTreeSet::new();
+        let mut trace_messages = Vec::new();
+        let mut trace_bytes = 0usize;
+        // Where each declaration command would warn, and whether `warn.sorry` is on for it. A
+        // command revisited as an `… in` body keeps the body's entry, which is the declaration's.
+        let mut warning_sites: BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)> = BTreeMap::new();
+        // Each declaration's own syntax, offset and options, for the unused-variables linter, by
+        // command and, within a `mutual` block, by member, with the block's `mutual` keyword.
+        let mut lint_sites: BTreeMap<(usize, usize), LintSite> = BTreeMap::new();
+        // Per-command `linter.unusedSimpArgs` usage sinks (`fln-unused-simp-args-linter-fdk7`).
+        let mut simp_arg_lint_sinks: BTreeMap<usize, SimpArgLintSite<'_>> = BTreeMap::new();
+        // `#exit`'s warning (`elabExit`); the partition made it the last command.
+        let mut exit_warning: Option<SourceWarning> = None;
+        // The pin's warning for each definition an `attribute [instance]` command adds while it
+        // is neither `@[reducible]` nor `@[implicit_reducible]` (`Lean/Meta/Instances.lean:288`).
+        let mut instance_attribute_warnings: Vec<SourceWarning> = Vec::new();
+        let mut macro_pattern_warnings: Vec<SourceWarning> = Vec::new();
+        let mut syntax_documentation_warnings: Vec<SourceWarning> = Vec::new();
+        // The pin's deprecation warnings, logged while each command elaborates
+        // (`Linter.checkDeprecated`). This thread's elaborations publish their uses here; the
+        // uses of a command are read at the next step, before anything else runs, with the
+        // environment and scope the command left.
+        let deprecation_sink = fln_elab::deprecations::UseSink::install();
+        let mut deprecations: Vec<SourceWarning> = Vec::new();
+        let mut elaborated_command: Option<(usize, fln_parse::BytePos)> = None;
         let mut evaluation_indices = Vec::new();
+        let mut evaluation_output_bytes = 0usize;
         evaluation_indices
             .try_reserve_exact(command_count)
             .map_err(|_| EngineExecutionError::AllocationFailure {
@@ -3048,28 +3224,2449 @@ impl Engine {
                 requested: command_count,
             })?;
 
+        let mut source_admissions = Vec::new();
+        source_admissions
+            .try_reserve_exact(command_count)
+            .map_err(|_| EngineExecutionError::AllocationFailure {
+                resource: "source admission table",
+                requested: command_count,
+            })?;
         let base_logical_root = self.logical_root(options);
         let mut engine = self.clone();
-        for (command_index, (original_offset, command_source)) in commands.into_iter().enumerate() {
-            let parsed = fln_parse::parse_source_command(command_source)
-                .map_err(|error| error.with_original_offset(original_offset))
-                .map_err(DefinitionFrontendError::Parse)
+        // A real Lean module compiles ordinary declarations even when their
+        // values are never evaluated. Raw command/seed APIs keep their existing
+        // admission-and-evaluation contract; neither path runs a body here.
+        let check_compilation = |environment: &Environment,
+                                 admission: &DeclarationBatchAdmission,
+                                 index: usize,
+                                 at: fln_parse::BytePos,
+                                 scope: &fln_elab::source::scope::SourceScope|
+         -> Result<Vec<usize>, EngineExecutionError> {
+            if presentation == EvaluationPresentation::Lean && source_module.is_some() {
+                runtime::check_source_compiler_prerequisites(
+                    environment,
+                    admission,
+                    limits.ingress,
+                    scope.noncomputable_section,
+                )
                 .map_err(|error| EngineExecutionError::BatchCommand {
-                    index: command_index,
-                    error: Box::new(EngineExecutionError::Frontend(error)),
-                    at: Some(original_offset),
+                    index,
+                    error: Box::new(error),
+                    at: Some(at),
+                })
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let retain_noncomputable = |admission: &mut DeclarationBatchAdmission,
+                                    declarations: &[usize],
+                                    index: usize,
+                                    at: fln_parse::BytePos,
+                                    scope: &fln_elab::source::scope::SourceScope|
+         -> Result<(), EngineExecutionError> {
+            if declarations.is_empty() {
+                return Ok(());
+            }
+            for &declaration in declarations {
+                admission.engine.environment = source_records::tag_noncomputable(
+                    &admission.engine,
+                    &admission.admissions[declaration].declaration,
+                    &Name::anonymous(),
+                    scope,
+                )
+                .map_err(|error| EngineExecutionError::BatchCommand {
+                    index,
+                    error: Box::new(error),
+                    at: Some(at),
                 })?;
-            if parsed.kind() == fln_parse::SourceCommandKind::Check {
-                let checked = match engine.check_parsed_source_command(
-                    parsed,
-                    options,
-                    limits.admission(),
-                    command_index,
-                ) {
-                    Ok(Outcome::Complete(checked)) => checked,
-                    Ok(Outcome::Inconclusive(reason)) => {
-                        return Ok(Outcome::Inconclusive(reason));
+            }
+            admission.result_logical_root = admission.engine.logical_root(options);
+            Ok(())
+        };
+        // Lexical scopes (`namespace`, `section`, `open`, `open … in`), as `check-source`
+        // keeps them: they change name resolution and declaration names, never the
+        // environment. `open A in c` is the pin's `section open A c end`.
+        enum Step<'s> {
+            Command(usize, fln_parse::BytePos, &'s [u8], bool),
+            Scope(usize, fln_parse::command_scope::ScopeCommand),
+        }
+        let mut file_base = engine.environment.clone();
+        let mut file_starts = file_starts.iter().copied().peekable();
+        let mut scopes = source_check::scopes::Scopes::new(&engine);
+        scopes.current.private_module = private_module.cloned();
+        scopes.current.source_module = source_module.cloned();
+        if let Some(session) = macros.as_deref() {
+            scopes.set_imported_macros(session.registry());
+        }
+        // The syntax a file declares extends the grammar of its commands after it
+        // (`source_check::grammar`). The stream was partitioned before any of it was declared.
+        let grammar_for_file =
+            |engine: &Engine,
+             source: &[u8],
+             parsers: Option<&imported_parsers::SourceParserProjection>| {
+                if private_module.is_some() {
+                    let header = source_check::modules::parse_source_header(source)
+                        .map_err(NatDefinitionFrontendError::Parse)
+                        .map_err(EngineExecutionError::Frontend)?;
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                        engine,
+                        source_module,
+                        true,
+                        !header.module_system || header.prelude,
+                        &header.imports,
+                        parsers,
+                    )
+                } else {
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                        engine,
+                        source_module,
+                        false,
+                        false,
+                        &[],
+                        parsers,
+                    )
+                }
+            };
+        let mut grammar = grammar_for_file(
+            &engine,
+            source_files[source_file].0,
+            macros.as_deref().map(|session| session.parsers()),
+        )?;
+        if let Some(session) = macros.as_deref() {
+            grammar.bind_imported_macros(&session.registry());
+        }
+        grammar.extend_scopes(&mut scopes);
+        let mut queue: std::collections::VecDeque<Step<'_>> = commands
+            .into_iter()
+            .enumerate()
+            .map(|(index, (offset, source))| Step::Command(index, offset, source, true))
+            .collect();
+        let scope_error = |index: usize, at: fln_parse::BytePos, message: String| {
+            EngineExecutionError::BatchCommand {
+                index,
+                error: Box::new(EngineExecutionError::ScopeTransition { message }),
+                at: Some(at),
+            }
+        };
+        // Nested `… in` commands inherit already-active stream captures. A
+        // local false cannot undo an enclosing capture; a local true can add
+        // one. Keep that ownership separate from the innermost option map.
+        let mut command_stderr_capture: Option<(usize, bool)> = None;
+        let macro_error = |index, at, error: imported_macros::source::SourceMacroError| {
+            EngineExecutionError::BatchCommand {
+                index,
+                error: Box::new(error.into_execution_error()),
+                at: Some(at),
+            }
+        };
+        // Save only immutable world handles at a top-level boundary, never a
+        // second execution. Nested `... in` bodies keep their enclosing
+        // boundary so a failing scoped or guarded command cannot leak rows.
+        let mut prefix = observe.as_ref().map(|_| {
+            (
+                0usize,
+                engine.clone(),
+                scopes.current.clone(),
+                file_base.clone(),
+            )
+        });
+        let stream_result: Result<Outcome<()>, EngineExecutionError> = (|| {
+            while let Some(step) = queue.pop_front() {
+                if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
+                    // Cancellation first observed at the next top-level
+                    // command must retain the command that just completed.
+                    // A nested body or pending scope restoration still belongs
+                    // to the enclosing command's earlier boundary.
+                    if observe.is_some()
+                        && let Step::Command(index, _, _, true) = &step
+                    {
+                        prefix = Some((
+                            *index,
+                            engine.clone(),
+                            scopes.current.clone(),
+                            file_base.clone(),
+                        ));
                     }
+                    return Ok(Outcome::Inconclusive(reason));
+                }
+                if let Some((index, offset)) = elaborated_command.take() {
+                    deprecations.extend(deprecation_warnings(
+                        deprecation_sink.take(),
+                        index,
+                        offset,
+                        engine.environment(),
+                        &scopes.current,
+                        limits.kernel,
+                    )?);
+                }
+                let (command_index, original_offset, command_source, top_level) = match step {
+                    Step::Command(index, offset, source, top_level) => {
+                        (index, offset, source, top_level)
+                    }
+                    Step::Scope(index, transition) => {
+                        if let Some(session) = macros.as_deref() {
+                            session
+                                .check_native_control(
+                                    scopes.imported_macros().expect("imported macro file scope"),
+                                    &transition,
+                                )
+                                .map_err(|error| {
+                                    macro_error(index, fln_parse::BytePos(0), error)
+                                })?;
+                        }
+                        grammar.observe(&transition);
+                        scopes
+                            .check_limits(&transition)
+                            .map_err(|(resource, limit)| {
+                                scope_error(
+                                    index,
+                                    fln_parse::BytePos(0),
+                                    format!("{resource} limit {limit} exceeded"),
+                                )
+                            })?;
+                        scopes
+                            .transition_worlds(
+                                transition,
+                                engine.environment(),
+                                public.as_ref().map(|world| world.engine().environment()),
+                            )
+                            .map_err(|error| error.into_command(index, fln_parse::BytePos(0)))?;
+                        continue;
+                    }
+                };
+                if top_level && observe.is_some() {
+                    prefix = Some((
+                        command_index,
+                        engine.clone(),
+                        scopes.current.clone(),
+                        file_base.clone(),
+                    ));
+                }
+                elaborated_command = Some((command_index, original_offset));
+                // Consume each file boundary once, including when a temporary
+                // scope expansion revisits its original command index.
+                if file_starts.peek() == Some(&command_index) {
+                    file_starts.next();
+                    if sites[source_file].1.is_some() {
+                        engine.environment =
+                            fln_elab::source::scope::simp::export::export_source_module(
+                                &file_base,
+                                &engine.environment,
+                            )
+                            .map_err(|error| {
+                                scope_error(command_index, original_offset, error.to_string())
+                            })?;
+                    }
+                    source_file += 1;
+                    file_base = engine.environment.clone();
+                    scopes = source_check::scopes::Scopes::new(&engine);
+                    scopes.current.private_module = private_module.cloned();
+                    scopes.current.source_module = source_module.cloned();
+                    grammar = grammar_for_file(
+                        &engine,
+                        source_files[source_file].0,
+                        macros.as_deref().map(|session| session.parsers()),
+                    )?;
+                    if let Some(session) = macros.as_deref() {
+                        scopes.set_imported_macros(session.registry());
+                        grammar.bind_imported_macros(&session.registry());
+                    }
+                    grammar.extend_scopes(&mut scopes);
+                }
+                if let Some(session) = macros.as_deref_mut() {
+                    session.set_templates(grammar.templates()?);
+                }
+                let local_stderr_capture = scopes.current.options.get_bool(
+                    &Name::from_components(["stderrAsMessages"]),
+                    options.get_bool(&Name::from_components(["stderrAsMessages"]), true),
+                );
+                let isolate_stderr = match command_stderr_capture.as_mut() {
+                    Some((index, active)) if *index == command_index => {
+                        *active |= local_stderr_capture;
+                        *active
+                    }
+                    _ => {
+                        command_stderr_capture = Some((command_index, local_stderr_capture));
+                        local_stderr_capture
+                    }
+                };
+                let (site, module) = &sites[source_file];
+                scopes.current.source_site = Some(site.at_offset(original_offset));
+                if let Some(module) = module {
+                    scopes.current.source_module = Some((*module).clone());
+                }
+                let control = grammar
+                    .enter(|| fln_parse::command_scope::parse(command_source))
+                    .map_err(|error| error.with_original_offset(original_offset))
+                    .map_err(DefinitionFrontendError::Parse)
+                    .map_err(|error| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::Frontend(error)),
+                        at: Some(original_offset),
+                    })?;
+                if top_level
+                    && !matches!(
+                        control,
+                        Some(fln_parse::command_scope::ScopeCommand::Trivia)
+                    )
+                    && let Some(session) = macros.as_deref_mut()
+                {
+                    match grammar.enter(|| session.observe_top_level_command(command_source)) {
+                        Outcome::Complete(()) => {}
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                }
+                if let Some(control) = control {
+                    use fln_parse::command_scope::ScopeCommand;
+                    let control = if let Some(session) = macros.as_deref_mut() {
+                        let registry = scopes.imported_macros().expect("imported macro file scope");
+                        session
+                            .check_native_control(registry, &control)
+                            .map_err(|error| macro_error(command_index, original_offset, error))?;
+                        if matches!(control, ScopeCommand::GuardMsgs { .. }) {
+                            return Err(EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::NotImplemented {
+                                    feature: "imported macro execution under `#guard_msgs`",
+                                }),
+                                at: Some(original_offset),
+                            });
+                        }
+                        match session.expand_control(
+                            &engine,
+                            registry,
+                            command_source,
+                            control,
+                            &scopes.current,
+                        ) {
+                            Outcome::Complete(Ok(control)) => control,
+                            Outcome::Complete(Err(error)) => {
+                                return Err(macro_error(command_index, original_offset, error));
+                            }
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    } else {
+                        control
+                    };
+                    match control {
+                        ScopeCommand::Trivia => {}
+                        // The command ends at its `#exit` token, so the warning sits there.
+                        ScopeCommand::Exit => {
+                            exit_warning = Some(SourceWarning {
+                                command_index,
+                                at: fln_parse::BytePos(
+                                    original_offset.0
+                                        + command_source.len().saturating_sub("#exit".len()),
+                                ),
+                                message: "using 'exit' to interrupt Lean".to_owned(),
+                                severity: SourceSeverity::Warning,
+                                follows_output: false,
+                            });
+                        }
+                        ScopeCommand::OpenIn {
+                            names,
+                            scoped,
+                            body,
+                        } => {
+                            let open = if scoped {
+                                ScopeCommand::OpenScoped(names)
+                            } else {
+                                ScopeCommand::Open(names)
+                            };
+                            for step in [
+                                Step::Scope(command_index, ScopeCommand::Section(None)),
+                                Step::Scope(command_index, open),
+                                Step::Command(
+                                    command_index,
+                                    fln_parse::BytePos(original_offset.0 + body),
+                                    &command_source[body..],
+                                    false,
+                                ),
+                                Step::Scope(command_index, ScopeCommand::End(None)),
+                            ]
+                            .into_iter()
+                            .rev()
+                            {
+                                queue.push_front(step);
+                            }
+                        }
+                        // The pin's `in` macro for any other head: `section <head> <command> end`,
+                        // the head run as the command it is.
+                        ScopeCommand::In { head, body } => {
+                            for step in [
+                                Step::Scope(command_index, ScopeCommand::Section(None)),
+                                Step::Command(
+                                    command_index,
+                                    original_offset,
+                                    &command_source[..head],
+                                    false,
+                                ),
+                                Step::Command(
+                                    command_index,
+                                    fln_parse::BytePos(original_offset.0 + body),
+                                    &command_source[body..],
+                                    false,
+                                ),
+                                Step::Scope(command_index, ScopeCommand::End(None)),
+                            ]
+                            .into_iter()
+                            .rev()
+                            {
+                                queue.push_front(step);
+                            }
+                        }
+                        // The pin's `in` macro: `section set_option o v <command> end`.
+                        ScopeCommand::SetOptionIn { name, value, body } => {
+                            for step in [
+                                Step::Scope(command_index, ScopeCommand::Section(None)),
+                                Step::Scope(command_index, ScopeCommand::SetOption { name, value }),
+                                Step::Command(
+                                    command_index,
+                                    fln_parse::BytePos(original_offset.0 + body),
+                                    &command_source[body..],
+                                    false,
+                                ),
+                                Step::Scope(command_index, ScopeCommand::End(None)),
+                            ]
+                            .into_iter()
+                            .rev()
+                            {
+                                queue.push_front(step);
+                            }
+                        }
+                        // The guarded command runs as written, as the pin's `runAndCollectMessages`
+                        // runs it; its messages are judged by the presentation, against `expected`.
+                        // Retain the parsed policy for the judge. A nested guard and unavailable
+                        // message sources remain explicit capability refusals.
+                        ScopeCommand::GuardMsgs {
+                            expected,
+                            specified,
+                            body,
+                        } => {
+                            let not_implemented = |feature| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::NotImplemented { feature }),
+                                at: Some(original_offset),
+                            };
+                            // `#guard_msgs` is syntax `Init/Notation.lean` declares
+                            // (`Lean.guardMsgsCmd`). A world built from `.olean`s that does not reach
+                            // it reads the command as an unknown token, as the pin does ("expected
+                            // token"); the seed stands for the implicit `Init`, which declares it.
+                            if !engine.imported_modules.is_empty()
+                                && !engine
+                                    .environment()
+                                    .contains(&Name::from_components(["Lean", "guardMsgsCmd"]))
+                            {
+                                let keyword = command_source
+                                    .windows(b"#guard_msgs".len())
+                                    .position(|window| window == b"#guard_msgs")
+                                    .unwrap_or(0);
+                                return Err(EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::Frontend(
+                                    DefinitionFrontendError::Parse(
+                                        fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
+                                            at: fln_parse::BytePos(original_offset.0 + keyword),
+                                            expected:
+                                                fln_parse::NatDefinitionExpectation::DefinitionKeyword,
+                                        },
+                                    ),
+                                )),
+                                at: Some(original_offset),
+                            });
+                            }
+                            let spec = if specified {
+                                grammar
+                                    .enter(|| {
+                                        fln_parse::command_scope::guard_spec::parse(
+                                            command_source,
+                                            body,
+                                        )
+                                    })
+                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(EngineExecutionError::Frontend(
+                                            DefinitionFrontendError::Parse(error),
+                                        )),
+                                        at: Some(original_offset),
+                                    })?
+                            } else {
+                                fln_parse::command_scope::guard_spec::GuardSpec::default()
+                            };
+                            if spec.positions {
+                                return Err(not_implemented(
+                                    "`#guard_msgs` with message positions",
+                                ));
+                            }
+                            // We cannot recover and reproduce failed command diagnostics yet.
+                            // Never implement `drop error` by ignoring a failed computation.
+                            if spec.action(fln_parse::command_scope::guard_spec::Severity::Error)
+                                == fln_parse::command_scope::guard_spec::Action::Drop
+                            {
+                                return Err(not_implemented(
+                                    "`#guard_msgs` dropping error messages",
+                                ));
+                            }
+                            if guards
+                                .last()
+                                .is_some_and(|guard| guard.command_index == command_index)
+                            {
+                                return Err(not_implemented("`#guard_msgs` inside `#guard_msgs`"));
+                            }
+                            // The pin passes such a guard by capturing the command's errors or
+                            // warnings, whose text this engine does not reproduce. Running the command
+                            // here would turn the pin's pass into a rejection. The warnings it does
+                            // reproduce ([`reproduced_warning`]) are judged. Expected `trace:`
+                            // lines run: goal traces are reproduced and routed at trace severity, and
+                            // the `lean` front door makes any mismatch against an expected trace a
+                            // non-answer rather than a rejection (fln-guard-msgs-trace-severity-iss2).
+                            // The source command below decides which errors it can reproduce.
+                            if expected.lines().any(|line| {
+                                let line = line.trim_start();
+                                line.starts_with("warning:")
+                                    && !reproduced_warning(line, engine.environment())
+                            }) {
+                                return Err(not_implemented(
+                                    "`#guard_msgs` expecting an error or warning message",
+                                ));
+                            }
+                            guards.push(SourceGuard {
+                                command_index,
+                                expected,
+                                spec,
+                            });
+                            queue.push_front(Step::Command(
+                                command_index,
+                                fln_parse::BytePos(original_offset.0 + body),
+                                &command_source[body..],
+                                false,
+                            ));
+                        }
+                        ScopeCommand::Namespace(_)
+                        | ScopeCommand::InitQuot
+                        | ScopeCommand::AddDeclDoc(_)
+                        | ScopeCommand::Section(_)
+                        | ScopeCommand::SectionWithModifiers { .. }
+                        | ScopeCommand::End(_)
+                        | ScopeCommand::Open(_)
+                        | ScopeCommand::OpenExplicit { .. }
+                        | ScopeCommand::OpenHiding { .. }
+                        | ScopeCommand::OpenRenaming { .. }
+                        | ScopeCommand::OpenScoped(_)
+                        | ScopeCommand::SetOption { .. }
+                        | ScopeCommand::Universe(_)
+                        | ScopeCommand::Variable(_)
+                        | ScopeCommand::Include(_)
+                        | ScopeCommand::Omit(_)
+                        | ScopeCommand::OmitBinders(_)
+                        | ScopeCommand::Simp(_)
+                        | ScopeCommand::Symm(_)
+                        | ScopeCommand::GrindPattern(_)
+                        | ScopeCommand::ConstructorElims(_)
+                        | ScopeCommand::Executable(_)
+                        | ScopeCommand::Instance(_)
+                        | ScopeCommand::Export { .. }
+                        | ScopeCommand::Reducibility(_) => {
+                            grammar.observe(&control);
+                            // Read before the attribute applies: the status it finds is the
+                            // declaration's own.
+                            let unmarked: Vec<(fln_parse::BytePos, Name)> = match &control {
+                                ScopeCommand::Instance(attribute) => {
+                                    source_check::instance_attributes::unmarked_definitions(
+                                        engine.environment(),
+                                        &scopes.current,
+                                        attribute,
+                                    )
+                                    .into_iter()
+                                    .map(|name| (attribute.at, name))
+                                    .collect()
+                                }
+                                _ => Vec::new(),
+                            };
+                            let command_base = engine.logical_root(options);
+                            match source_check::apply_module_control_command(
+                                &mut engine,
+                                &mut scopes,
+                                &file_base,
+                                control,
+                                limits.admission(),
+                                (0, command_index, original_offset.0),
+                                public.as_deref_mut(),
+                                options,
+                            )
+                            .map_err(|error| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error.into_execution_error()),
+                                    at: Some(original_offset),
+                                }
+                            })? {
+                                Outcome::Complete(admissions) => {
+                                    if !admissions.is_empty() {
+                                        for admitted in &admissions {
+                                            scopes.admitted(&admitted.declaration);
+                                        }
+                                        source_records::push_command_admission(
+                                            &mut source_admissions,
+                                            SourceCommandAdmission {
+                                                command_index,
+                                                admission: DeclarationBatchAdmission {
+                                                    engine: engine.clone(),
+                                                    base_logical_root: command_base,
+                                                    result_logical_root: engine
+                                                        .logical_root(options),
+                                                    admissions,
+                                                    local_instance: None,
+                                                    local_symm: Vec::new(),
+                                                    local_named_simp: Vec::new(),
+                                                },
+                                            },
+                                        );
+                                    }
+                                }
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            }
+                            instance_attribute_warnings.extend(unmarked.into_iter().map(
+                                |(at, name)| SourceWarning {
+                                    command_index,
+                                    at: fln_parse::BytePos(original_offset.0 + at.0),
+                                    message: linters::unmarked_instance_message(&name),
+                                    severity: SourceSeverity::Warning,
+                                    follows_output: false,
+                                },
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                // Syntax registration admits generated parser data without executing it.
+                if grammar
+                    .declare_checked(
+                        &engine,
+                        command_source,
+                        source_check::grammar::resolver(engine.environment(), &scopes.current),
+                        |name| engine.environment().contains(name),
+                    )
+                    .map_err(|error| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(error),
+                        at: Some(original_offset),
+                    })?
+                {
+                    if let Some(session) = macros.as_deref() {
+                        session
+                            .check_native_syntax_declaration(
+                                scopes.imported_macros().expect("imported macro file scope"),
+                            )
+                            .map_err(|error| macro_error(command_index, original_offset, error))?;
+                        grammar.export_native().map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })?;
+                    }
+                    macro_pattern_warnings.extend(
+                        grammar
+                            .macro_warnings(&scopes.current.options)
+                            .iter()
+                            .map(|binder| SourceWarning {
+                                command_index,
+                                at: fln_parse::BytePos(original_offset.0 + binder.at),
+                                message: unused_variables::message(&binder.name),
+                                severity: SourceSeverity::Warning,
+                                follows_output: true,
+                            }),
+                    );
+                    // Grammar declarations take this early route instead of ordinary declaration
+                    // admission. They still run the documentation linter under their own options.
+                    if linters::missing_docs_enabled(&scopes.current.options)
+                        && let Some(parsed) = grammar.declared_command()
+                    {
+                        let lints = linters::MissingDocs::new(engine.environment())
+                            .lint(parsed.syntax(), &scopes.current.options, &scopes.current)
+                            .map_err(|feature| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::NotImplemented { feature }),
+                                at: Some(original_offset),
+                            })?;
+                        syntax_documentation_warnings.extend(lints.into_iter().map(|lint| {
+                            SourceWarning {
+                                command_index,
+                                at: fln_parse::BytePos(
+                                    original_offset.0
+                                        + parsed
+                                            .source_view()
+                                            .to_original(fln_parse::BytePos(lint.at))
+                                            .0,
+                                ),
+                                message: lint.message,
+                                severity: SourceSeverity::Warning,
+                                follows_output: true,
+                            }
+                        }));
+                    }
+                    let parser_scope = grammar.parser_scope(&scopes.current).map_err(|error| {
+                        EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        }
+                    })?;
+                    match grammar
+                        .admit_parser(&engine, options, limits.admission(), &parser_scope)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(Some(admission)) => {
+                            if grammar.exports_parser() {
+                                let Some(public) = public.as_deref_mut() else {
+                                    return Err(EngineExecutionError::UnexpectedPublication {
+                                        detail: "a module parser requires its checked public predecessor",
+                                    });
+                                };
+                                let mut public_scope = scopes.public_scope();
+                                public_scope.expose_definitions = parser_scope.expose_definitions;
+                                match public
+                                    .admit_parser_interface(
+                                        &engine,
+                                        &admission,
+                                        &public_scope,
+                                        options,
+                                        limits.admission(),
+                                    )
+                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    })? {
+                                    Outcome::Complete(()) => {}
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            }
+                            for row in &admission.admissions {
+                                scopes.admitted(&row.declaration);
+                            }
+                            engine = admission.engine.clone();
+                            source_records::push_command_admission(
+                                &mut source_admissions,
+                                SourceCommandAdmission {
+                                    command_index,
+                                    admission,
+                                },
+                            );
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                    }
+                    grammar.extend_scopes(&mut scopes);
+                    continue;
+                }
+                let mut expanded = if let Some(session) = macros.as_deref_mut() {
+                    let result = grammar.enter(|| {
+                        session.expand_program_command(
+                            &engine,
+                            scopes.imported_macros().expect("imported macro file scope"),
+                            command_source,
+                            &scopes.current,
+                        )
+                    });
+                    match result {
+                        Outcome::Complete(Ok(parsed)) => Some(parsed),
+                        Outcome::Complete(Err(error)) => {
+                            return Err(macro_error(command_index, original_offset, error));
+                        }
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                } else {
+                    grammar
+                        .enter(|| {
+                            if let Some(parsed) =
+                                source_records::parse_deriving_command(command_source)?
+                            {
+                                return Ok(Some(ProgramCommandSyntax::Deriving(
+                                    parsed.syntax().clone(),
+                                )));
+                            }
+                            let Ok(parsed) = fln_parse::parse_source_command(command_source) else {
+                                return Ok(None);
+                            };
+                            if !fln_parse::extensions::is_active_command_macro(parsed.syntax()) {
+                                return Ok(None);
+                            }
+                            let parsed = parsed
+                                .expanded()
+                                .map_err(DefinitionFrontendError::Parse)
+                                .map_err(EngineExecutionError::Frontend)?;
+                            ProgramCommandSyntax::from_expanded_command(parsed)
+                                .map(Some)
+                                .map_err(
+                                    imported_macros::source::SourceMacroError::into_execution_error,
+                                )
+                        })
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                };
+                let mut scope = if public.is_some() {
+                    let scope = match &expanded {
+                        Some(ProgramCommandSyntax::Deriving(syntax)) => {
+                            fln_elab::source::deriving::prepare_existing(
+                                syntax,
+                                engine.environment(),
+                                limits.kernel,
+                                &scopes.current,
+                            )
+                            .map(|request| request.scope)
+                            .map_err(DefinitionFrontendError::Elaborate)
+                        }
+                        Some(ProgramCommandSyntax::Mutual(members)) => scopes
+                            .current
+                            .for_mutual_declarations(members)
+                            .map_err(DefinitionFrontendError::Elaborate),
+                        Some(ProgramCommandSyntax::Single(parsed))
+                            if matches!(
+                                parsed.kind(),
+                                SourceCommandKind::Definition | SourceCommandKind::Example
+                            ) =>
+                        {
+                            scopes
+                                .current
+                                .for_declaration(parsed.syntax())
+                                .map_err(DefinitionFrontendError::Elaborate)
+                        }
+                        _ => grammar.enter(|| scopes.command_scope(command_source)),
+                    };
+                    let mut scope = scope.map_err(|error| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::Frontend(error)),
+                        at: Some(original_offset),
+                    })?;
+                    if expanded.is_some() && scope.exports_declaration() {
+                        scope.instance_scopes = scopes.public_scope().instance_scopes;
+                    }
+                    scope
+                } else {
+                    scopes.current.clone()
+                };
+                if let Some(session) = macros.as_deref_mut() {
+                    match session.bind_tactics(
+                        scopes.imported_macros().expect("imported macro file scope"),
+                        command_source,
+                        &mut scope,
+                    ) {
+                        Outcome::Complete(Ok(())) => {}
+                        Outcome::Complete(Err(error)) => {
+                            return Err(macro_error(command_index, original_offset, error));
+                        }
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                }
+                // The equation theorems this command names, generated and admitted before it, as
+                // the pin's reserved-name action adds them when it resolves the name.
+                if public.is_none()
+                    && (expanded.is_some()
+                        || source_records::may_name_equation_theorems(command_source))
+                {
+                    // Mixed dispatch already returned the authoritative syntax.
+                    // Re-expanding the source here would replay native templates
+                    // solely to discard them during equation-name discovery.
+                    let parsed = expanded.is_none().then(|| {
+                        grammar.enter(|| {
+                            fln_parse::parse_source_command(command_source).and_then(|parsed| {
+                                grammar.expand_command(
+                                    parsed,
+                                    source_check::grammar::resolver(engine.environment(), &scope),
+                                )
+                            })
+                        })
+                    });
+                    let members = match &parsed {
+                        Some(Err(_)) => grammar
+                            .enter(|| fln_parse::command_scope::mutual::parse(command_source))
+                            .ok()
+                            .flatten(),
+                        _ => None,
+                    };
+                    let syntaxes: Vec<&fln_syntax::tree::Syntax> = match &expanded {
+                        Some(parsed) => parsed.syntaxes(),
+                        None => match (&parsed, &members) {
+                            (Some(Ok(parsed)), _) => vec![parsed.syntax()],
+                            (_, Some(members)) => members.iter().collect(),
+                            _ => Vec::new(),
+                        },
+                    };
+                    if !syntaxes.is_empty() {
+                        let realized = grammar
+                            .enter(|| {
+                                engine.realize_equation_theorems(
+                                    &syntaxes,
+                                    &scope,
+                                    options,
+                                    limits.admission(),
+                                    Some(&file_base),
+                                )
+                            })
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                        match realized {
+                            Outcome::Complete(Some(admission)) => {
+                                scopes
+                                    .admitted_batch(
+                                        &admission,
+                                        admission.engine.environment(),
+                                        None,
+                                    )
+                                    .map_err(|error| {
+                                        error.into_command(command_index, original_offset)
+                                    })?;
+                                engine = admission.engine.clone();
+                                source_records::push_command_admission(
+                                    &mut source_admissions,
+                                    SourceCommandAdmission {
+                                        command_index,
+                                        admission,
+                                    },
+                                );
+                            }
+                            Outcome::Complete(None) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
+                }
+                let warn_sorry = scope
+                    .options
+                    .get_bool(&Name::from_components(["warn", "sorry"]), true);
+                warning_sites.insert(command_index, (original_offset, command_source, warn_sorry));
+                // A command this parse does not read is not linted; its own path reports it. A
+                // `mutual` block is linted member by member, each at its own offset in the block.
+                let (members, block) = match grammar
+                    .enter(|| fln_parse::parse_source_command(command_source))
+                {
+                    // The pin lints every command; a query's term (`#check`, `#eval`, `#reduce`)
+                    // binds variables as a declaration does.
+                    Ok(parsed)
+                        if ["declaration", "check", "eval", "evalBang"]
+                            .iter()
+                            .any(|kind| {
+                                parsed.syntax().kind()
+                                    == Some(&unused_variables::parser_kind(&["Command", kind]))
+                            })
+                            || unused_variables::is_reduce(parsed.syntax())
+                            || linters::has_missing_docs_handler(parsed.syntax()) =>
+                    {
+                        (vec![(fln_parse::BytePos(0), parsed.syntax().clone())], None)
+                    }
+                    _ => (
+                        grammar
+                            .enter(|| {
+                                fln_parse::command_scope::mutual::parse_with_offsets(command_source)
+                            })
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        fln_parse::command_scope::mutual::keyword_offset(command_source)
+                            .map(|at| fln_parse::BytePos(original_offset.0 + at.0)),
+                    ),
+                };
+                for (member, (at, syntax)) in members.into_iter().enumerate() {
+                    lint_sites.insert(
+                        (command_index, member),
+                        (
+                            fln_parse::BytePos(original_offset.0 + at.0),
+                            syntax,
+                            scope.options.clone(),
+                            block,
+                            // Documentation visibility is the lexical default, before this
+                            // declaration's explicit `public`/`private` modifier is applied.
+                            scopes.current.clone(),
+                        ),
+                    );
+                }
+                if block.is_none()
+                    && engine
+                        .environment()
+                        .find(&Name::from_components(["sorryAx"]))
+                        .is_some()
+                    && unused_variables::linter_value(&scope.options, &["linter", "unusedSimpArgs"])
+                {
+                    let sink = fln_elab::source::scope::simp::lint::SimpArgLintSink::new();
+                    scope.simp_arg_lint = Some(sink.clone());
+                    simp_arg_lint_sinks.insert(
+                        command_index,
+                        SimpArgLintSite {
+                            offset: original_offset,
+                            command_source,
+                            options: scope.options.clone(),
+                            source_site: scope.source_site.clone(),
+                            sink,
+                        },
+                    );
+                }
+                // Recovery for exported declarations must preserve both module worlds.
+                let guarded_error = guard_checks_expected_error(guards.last(), command_index);
+                if guarded_error && scope.exports_declaration() {
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: "`#guard_msgs` expecting an error or warning message",
+                        }),
+                        at: Some(original_offset),
+                    });
+                }
+                if scope.exports_declaration()
+                    && let Some(public) = public.as_deref_mut()
+                {
+                    // Native evaluation executes the complete checked command
+                    // world, including implementations behind public headers.
+                    // Logical elaboration still uses the selected public/private
+                    // scopes, and its resulting auxiliaries pass both checkers.
+                    let native_capture = (presentation == EvaluationPresentation::Lean
+                        && isolate_stderr)
+                        .then(|| {
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                false,
+                            )
+                        });
+                    let is_theorem = grammar.enter(|| match expanded.as_ref() {
+                        Some(ProgramCommandSyntax::Single(parsed)) => {
+                            fln_elab::source::is_theorem(parsed.syntax())
+                        }
+                        Some(_) => false,
+                        None => fln_parse::parse_source_command(command_source)
+                            .is_ok_and(|parsed| fln_elab::source::is_theorem(parsed.syntax())),
+                    });
+                    let is_async_theorem = is_theorem
+                        && scope.options.get_bool(
+                            &Name::from_components(["Elab", "async"]),
+                            options.get_bool(&Name::from_components(["Elab", "async"]), true),
+                        );
+                    let public_scope =
+                        native_scope(&scope, &engine, options, limits, native_capture.clone());
+                    let mut private_scope = native_scope(
+                        &scopes.current,
+                        &engine,
+                        options,
+                        limits,
+                        native_capture.clone(),
+                    );
+                    private_scope.simp_arg_lint = scope.simp_arg_lint.clone();
+                    let (mut next, mut admission) = match grammar
+                        .enter(|| match expanded.take() {
+                            Some(parsed) => public.admit_command_syntax(
+                                &engine,
+                                command_source,
+                                parsed.into_scoped()?,
+                                options,
+                                limits.admission(),
+                                &public_scope,
+                                &private_scope,
+                            ),
+                            None => public.admit_command(
+                                &engine,
+                                command_source,
+                                options,
+                                limits.admission(),
+                                &public_scope,
+                                &private_scope,
+                            ),
+                        })
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                        Outcome::Complete(result) => result,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    flush_native_capture(
+                        native_capture.as_ref(),
+                        &mut evaluation_output_bytes,
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        command_index,
+                        original_offset,
+                        !is_async_theorem,
+                    )?;
+                    let noncomputable = check_compilation(
+                        next.environment(),
+                        &admission,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    if !noncomputable.is_empty() {
+                        // Preserve the checked public/private split. Publish
+                        // only the new compiler-effect metadata into both
+                        // worlds; never replay the public axiom over a private
+                        // implementation or duplicate a private registration.
+                        let mut tagged_public = public.engine().clone();
+                        for &declaration in &noncomputable {
+                            tagged_public.environment = source_records::tag_noncomputable(
+                                &tagged_public,
+                                &admission.admissions[declaration].declaration,
+                                &Name::anonymous(),
+                                &scope,
+                            )
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                        }
+                        next = match public.publish(
+                            &next,
+                            tagged_public,
+                            Vec::new(),
+                            &scope,
+                            options,
+                        )? {
+                            Outcome::Complete(engine) => engine,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        retain_noncomputable(
+                            &mut admission,
+                            &noncomputable,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
+                    }
+                    engine = next;
+                    scopes
+                        .admitted_batch(
+                            &admission,
+                            engine.environment(),
+                            Some(public.engine().environment()),
+                        )
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission,
+                        },
+                    );
+                    continue;
+                }
+                let admission_batch = match &expanded {
+                    Some(ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_)) => {
+                        true
+                    }
+                    Some(ProgramCommandSyntax::Single(_)) => false,
+                    None => grammar
+                        .enter(|| fln_parse::command_scope::mutual::parse(command_source))
+                        .map_err(|error| error.with_original_offset(original_offset))
+                        .map_err(DefinitionFrontendError::Parse)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::Frontend(error)),
+                            at: Some(original_offset),
+                        })?
+                        .is_some(),
+                };
+                if admission_batch {
+                    // Keep complete mutual and standalone deriving groups on the existing two-checker
+                    // admission path. Never publish members sequentially or treat
+                    // declarations as VM executions merely to advance the stream.
+                    let mut admission = match grammar
+                        .enter(|| match expanded.take() {
+                            Some(parsed) => engine.admit_scoped_command_syntax_with_base(
+                                command_source,
+                                parsed.into_scoped()?,
+                                options,
+                                limits.admission(),
+                                &scope,
+                                Some(&file_base),
+                            ),
+                            None => engine.admit_source_command_in_scope(
+                                command_source,
+                                options,
+                                limits.admission(),
+                                &scope,
+                            ),
+                        })
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    let noncomputable = check_compilation(
+                        admission.engine.environment(),
+                        &admission,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    retain_noncomputable(
+                        &mut admission,
+                        &noncomputable,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    scopes
+                        .admitted_batch(&admission, admission.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    engine = admission.engine.clone();
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission,
+                        },
+                    );
+                    continue;
+                }
+                let parsed = match expanded.take() {
+                    Some(ProgramCommandSyntax::Single(parsed)) => *parsed,
+                    Some(ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_)) => {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "an expanded declaration group escaped batch admission",
+                        });
+                    }
+                    None => grammar
+                        .enter(|| {
+                            fln_parse::parse_source_command(command_source).and_then(|parsed| {
+                                grammar.expand_command(
+                                    parsed,
+                                    source_check::grammar::resolver(engine.environment(), &scope),
+                                )
+                            })
+                        })
+                        .map_err(|error| error.with_original_offset(original_offset))
+                        .map_err(DefinitionFrontendError::Parse)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::Frontend(error)),
+                            at: Some(original_offset),
+                        })?,
+                };
+                // An inline `@[simp]` is registered (or, on an example, refused) only by the
+                // admission path `check_source_files` uses; the paths below would drop it.
+                let has_inline_simp =
+                    matches!(
+                        parsed.kind(),
+                        SourceCommandKind::Definition | SourceCommandKind::Example
+                    ) && (fln_elab::source::scope::simp::registration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some()
+                        || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty()
+                        || fln_elab::source::scope::simp::reducibility(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some());
+                let has_inline_default =
+                    matches!(
+                        parsed.kind(),
+                        SourceCommandKind::Definition | SourceCommandKind::Example
+                    ) && !fln_elab::source::default_instance_registration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_empty();
+                let has_deriving = parsed.kind() == SourceCommandKind::Definition
+                    && fln_elab::source::deriving::prepare(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some_and(|request| !request.handlers.is_empty());
+                // The pin keeps a definition whose code generation fails: `addAndCompile` logs
+                // "failed to compile definition, …" (or that a root `main` has a type the compiler
+                // does not run) after kernel admission and the file goes on.
+                // Under a guard expecting an error, such a definition is admitted uncompiled, as a
+                // `noncomputable section` admits it, and that message is logged for the guard.
+                let mut guarded_compile_error = None;
+                if guarded_error
+                    && parsed.kind() == SourceCommandKind::Definition
+                    && !(has_inline_simp || has_inline_default)
+                    && let Err(error) = grammar.enter(|| {
+                        fln_elab::elaborate_definition_in_scope_with_budget(
+                            parsed.syntax(),
+                            engine.environment(),
+                            limits.kernel,
+                            &scope,
+                        )
+                    })
+                {
+                    use fln_elab::source::{SourceInferenceError, scope::ScopeError};
+                    match &error {
+                        fln_elab::NatDefinitionElabError::Inference(
+                            SourceInferenceError::NameScope(
+                                ScopeError::AuxiliaryDeclared(_) | ScopeError::ReservedName(_),
+                            ),
+                        ) => {
+                            // The pin's `checkNotAlreadyDeclared` stops before the body. A
+                            // conflict detected by `ensureEqnReservedNamesAvailable` can follow
+                            // earlier body diagnostics or admission of an async statement.
+                            guarded_errors.push(SourceWarning {
+                                command_index,
+                                at: original_offset,
+                                message: error.to_string(),
+                                severity: SourceSeverity::Error,
+                                follows_output: false,
+                            });
+                            continue;
+                        }
+                        fln_elab::NatDefinitionElabError::Inference(
+                            SourceInferenceError::NoncomputableDependency(_)
+                            | SourceInferenceError::InvalidMainType { .. },
+                        ) if !scope.noncomputable_section => {
+                            guarded_compile_error = Some(error.to_string());
+                            scope.noncomputable_section = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let guarded_recovery_definition = guarded_error
+                    && scope.private_module.is_none()
+                    && !scope.noncomputable_section
+                    && fln_elab::source::is_guarded_recovery_definition(parsed.syntax());
+                if guarded_error
+                    && guarded_compile_error.is_none()
+                    && !guarded_recovery_definition
+                    && !(matches!(
+                        parsed.kind(),
+                        SourceCommandKind::Check | SourceCommandKind::Example
+                    ) && !(has_inline_simp || has_inline_default))
+                {
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: "`#guard_msgs` expecting an error or warning message",
+                        }),
+                        at: Some(original_offset),
+                    });
+                }
+                if fln_elab::source::is_theorem(parsed.syntax())
+                    && (macros.is_some()
+                        || source_records::may_name_equation_theorems(command_source))
+                    && let Some(public) = public.as_deref_mut()
+                {
+                    // Generate eligible public equations before the private proof,
+                    // but commit both worlds only after that whole proof succeeds.
+                    let observed =
+                        fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                            .then_some(&parsed);
+                    let result = match grammar
+                        .enter(|| {
+                            if macros.is_some() {
+                                public.admit_private_command_syntax(
+                                    &engine,
+                                    command_source,
+                                    imported_macros::source::scoped_command(parsed.clone())?,
+                                    options,
+                                    limits.admission(),
+                                    &scope,
+                                    &file_base,
+                                )
+                            } else {
+                                public.admit_private_command(
+                                    &engine,
+                                    command_source,
+                                    options,
+                                    limits.admission(),
+                                    &scope,
+                                    &file_base,
+                                    observed,
+                                )
+                            }
+                        })
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                        Outcome::Complete(result) => result,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    source_records::traces::append(
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        result.traces,
+                        &parsed,
+                        result.engine.environment(),
+                        command_index,
+                        original_offset,
+                        Some(&grammar.notations()),
+                    )?;
+                    scopes
+                        .admitted_batch(
+                            &result.admission,
+                            result.engine.environment(),
+                            Some(public.engine().environment()),
+                        )
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    engine = result.engine;
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission: result.admission,
+                        },
+                    );
+                    continue;
+                }
+                if matches!(
+                    parsed.kind(),
+                    SourceCommandKind::Check | SourceCommandKind::Example
+                ) && !(has_inline_simp || has_inline_default)
+                {
+                    let is_example = parsed.kind() == SourceCommandKind::Example;
+                    if !allow_checks && !is_example {
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::StandaloneCheckRequired),
+                            at: Some(original_offset),
+                        });
+                    }
+                    let native_capture = (presentation == EvaluationPresentation::Lean
+                        && isolate_stderr)
+                        .then(|| {
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                !is_example,
+                            )
+                        });
+                    let observed = if is_example
+                        && fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                    {
+                        let scope =
+                            native_scope(&scope, &engine, options, limits, native_capture.clone());
+                        engine.check_observed_source_example(
+                            parsed,
+                            options,
+                            limits.admission(),
+                            command_index,
+                            &scope,
+                        )
+                    } else {
+                        // Both commands admit native decision axioms into their scratch successor.
+                        let scope =
+                            native_scope(&scope, &engine, options, limits, native_capture.clone());
+                        engine
+                            .check_parsed_source_command_in_scope(
+                                parsed,
+                                options,
+                                limits.admission(),
+                                command_index,
+                                &scope,
+                            )
+                            .map(|outcome| outcome.map_complete(|check| (check, Vec::new())))
+                    };
+                    let (mut checked, traces) = match observed {
+                        Ok(Outcome::Complete(checked)) => checked,
+                        Ok(Outcome::Inconclusive(reason)) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Ok(Outcome::InternalFault(fault)) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                        Err(error) => {
+                            // Under a `#guard_msgs` that checks errors, an `example` or `#check`
+                            // that fails to elaborate logs its error, which the guard judges as
+                            // the pin's message, and declares nothing. A resource stop, an
+                            // inconclusive check or a kernel answer still ends the batch.
+                            if let Some(message) = guarded_elaboration_error(
+                                guards.last(),
+                                command_index,
+                                &error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            ) {
+                                flush_native_capture(
+                                    native_capture.as_ref(),
+                                    &mut evaluation_output_bytes,
+                                    &mut trace_messages,
+                                    &mut trace_bytes,
+                                    command_index,
+                                    original_offset,
+                                    true,
+                                )?;
+                                guarded_errors.push(SourceWarning {
+                                    command_index,
+                                    at: original_offset,
+                                    message,
+                                    severity: SourceSeverity::Error,
+                                    follows_output: false,
+                                });
+                                continue;
+                            }
+                            return Err(batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            ));
+                        }
+                    };
+                    flush_native_capture(
+                        native_capture.as_ref(),
+                        &mut evaluation_output_bytes,
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        command_index,
+                        original_offset,
+                        true,
+                    )?;
+                    source_records::traces::append(
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        traces,
+                        &checked.parsed,
+                        engine.environment(),
+                        command_index,
+                        original_offset,
+                        Some(&grammar.notations()),
+                    )?;
+                    // A `#check` line prints through the notations active at its command.
+                    if !is_example {
+                        checked.notations = grammar.notations();
+                    }
+                    let check_index = checks.len();
+                    checks.push(checked);
+                    outputs.push(if is_example {
+                        SourceCommandOutput::Example {
+                            command_index,
+                            check_index,
+                        }
+                    } else {
+                        SourceCommandOutput::Check {
+                            command_index,
+                            check_index,
+                        }
+                    });
+                    continue;
+                }
+
+                let is_instance = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && fln_elab::source::instance_registration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some();
+                // A noncomputable declaration is checked, never compiled (the pin's `noncomputableExt`).
+                let is_noncomputable = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && fln_elab::source::noncomputable_registration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some();
+                // A `@[macro_inline]` tag is recorded only by the admission path below.
+                let has_macro_inline = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && fln_elab::source::scope::simp::macro_inline(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?;
+                let has_executable = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && !fln_elab::source::scope::executable::registrations(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_empty();
+                if fln_elab::source::is_record(parsed.syntax())
+                    || fln_elab::source::is_inductive(parsed.syntax())
+                    || fln_elab::source::partial::is_partial(parsed.syntax())
+                    || is_instance
+                    || has_inline_simp
+                    || has_inline_default
+                    || has_deriving
+                    || has_macro_inline
+                    || has_executable
+                    || is_noncomputable
+                    || (scope.noncomputable_section
+                        && parsed.kind() == fln_parse::SourceCommandKind::Definition)
+                {
+                    let (mut admission, traces) = match grammar
+                        .enter(|| {
+                            if fln_elab::source::trace::contains_trace(parsed.syntax())
+                                || (fln_elab::source::trace::may_emit_trace(
+                                    parsed.syntax(),
+                                    &scope.options,
+                                ) && !fln_elab::source::is_record(parsed.syntax())
+                                    && !fln_elab::source::is_inductive(parsed.syntax())
+                                    && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                            {
+                                engine
+                                    .admit_observed_source_definition(
+                                        &parsed,
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                    )
+                                    .map(|outcome| {
+                                        outcome.map_complete(|observed| {
+                                            (observed.admission, observed.traces)
+                                        })
+                                    })
+                            } else if macros.is_some() {
+                                engine
+                                    .admit_scoped_command_syntax_with_base(
+                                        command_source,
+                                        imported_macros::source::scoped_command(parsed.clone())?,
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                        Some(&file_base),
+                                    )
+                                    .map(|outcome| {
+                                        outcome.map_complete(|admission| (admission, Vec::new()))
+                                    })
+                            } else {
+                                engine
+                                    .admit_source_command_in_scope(
+                                        command_source,
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                    )
+                                    .map(|outcome| {
+                                        outcome.map_complete(|admission| (admission, Vec::new()))
+                                    })
+                            }
+                        })
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    source_records::traces::append(
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        traces,
+                        &parsed,
+                        engine.environment(),
+                        command_index,
+                        original_offset,
+                        Some(&grammar.notations()),
+                    )?;
+                    let noncomputable = check_compilation(
+                        admission.engine.environment(),
+                        &admission,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    retain_noncomputable(
+                        &mut admission,
+                        &noncomputable,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    scopes
+                        .admitted_batch(&admission, admission.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    engine = admission.engine.clone();
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission,
+                        },
+                    );
+                    if let Some(message) = guarded_compile_error.take() {
+                        guarded_errors.push(SourceWarning {
+                            command_index,
+                            at: original_offset,
+                            message,
+                            severity: SourceSeverity::Error,
+                            follows_output: false,
+                        });
+                    }
+                    continue;
+                }
+
+                let is_evaluation = parsed.kind() == fln_parse::SourceCommandKind::Evaluation;
+                // `#guard` is syntax `Init/Guard.lean` declares (`Lean.Parser.Command.guardCmd`). A
+                // world built from `.olean`s that does not reach it reads the command as an unknown
+                // token, as the pin does ("expected token"); the seed stands for the implicit `Init`,
+                // which declares it. The same rule as `#guard_msgs`'s, above.
+                let guard_command =
+                    Name::from_components(["Lean", "Parser", "Command", "guardCmd"]);
+                if is_evaluation
+                    && parsed.syntax().kind() == Some(&guard_command)
+                    && !engine.imported_modules.is_empty()
+                    && !engine.environment().contains(&guard_command)
+                {
+                    let keyword = command_source
+                        .windows(b"#guard".len())
+                        .position(|window| window == b"#guard")
+                        .unwrap_or(0);
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::Frontend(
+                            DefinitionFrontendError::Parse(
+                                fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
+                                    at: fln_parse::BytePos(original_offset.0 + keyword),
+                                    expected:
+                                        fln_parse::NatDefinitionExpectation::DefinitionKeyword,
+                                },
+                            ),
+                        )),
+                        at: Some(original_offset),
+                    });
+                }
+                let mut traces = Vec::new();
+                let mut native_capture = None;
+                let mut guarded_body_error = None;
+                let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
+                    && scope.options.get_bool(
+                        &Name::from_components(["Elab", "async"]),
+                        options.get_bool(&Name::from_components(["Elab", "async"]), true),
+                    );
+                let declaration = if is_evaluation {
+                    let name = fresh_generated_command_name(engine.environment(), command_index)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?;
+                    source_evaluation::elaborate(
+                        &engine,
+                        parsed.syntax(),
+                        name,
+                        &scope,
+                        options,
+                        limits,
+                        presentation,
+                    )
+                    .map(|outcome| {
+                        outcome.map_complete(|evaluation| {
+                            (
+                                fln_elab::source::ElaboratedDeclaration {
+                                    declaration: evaluation.declaration,
+                                    auxiliary_declarations: Vec::new(),
+                                    auxiliary_visibility: Default::default(),
+                                    equation_info: None,
+                                    local_functions: Vec::new(),
+                                    irreducible: false,
+                                    noncomputable: false,
+                                },
+                                evaluation.presentation,
+                                evaluation.deriving,
+                            )
+                        })
+                    })
+                } else if fln_elab::source::trace::contains_trace(parsed.syntax())
+                    || (fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                        && !fln_elab::source::is_record(parsed.syntax())
+                        && !fln_elab::source::is_inductive(parsed.syntax())
+                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                {
+                    let capture = (presentation == EvaluationPresentation::Lean && isolate_stderr)
+                        .then(|| {
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                false,
+                            )
+                        });
+                    native_capture = capture.clone();
+                    let scope = native_scope(&scope, &engine, options, limits, capture);
+                    source_records::elaboration_outcome(
+                        fln_elab::source::trace::elaborate_definition(
+                            parsed.syntax(),
+                            engine.environment(),
+                            limits.kernel,
+                            &scope,
+                        ),
+                    )
+                    .map(|outcome| {
+                        outcome.map_complete(|observed| {
+                            traces = observed.traces;
+                            (observed.candidate, None, None)
+                        })
+                    })
+                } else {
+                    source_records::elaboration_outcome(match parsed.kind() {
+                        // This route admits the axioms `native_decide` adds before the declaration
+                        // (below), so the command's engine is its evaluator.
+                        fln_parse::SourceCommandKind::Definition => {
+                            let capture = (presentation == EvaluationPresentation::Lean
+                                && isolate_stderr)
+                                .then(|| {
+                                    source_execution::NativeCaptureBuffer::new(
+                                        evaluation_output_bytes,
+                                        false,
+                                    )
+                                });
+                            native_capture = capture.clone();
+                            let scope = native_scope(&scope, &engine, options, limits, capture);
+                            if guarded_recovery_definition {
+                                fln_elab::source::elaborate_guarded_recovery_definition(
+                                    parsed.syntax(),
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scope,
+                                )
+                                .map(|(declaration, error)| {
+                                    guarded_body_error = error;
+                                    declaration
+                                })
+                            } else {
+                                fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                                    parsed.syntax(),
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scope,
+                                )
+                            }
+                        }
+                        fln_parse::SourceCommandKind::Check
+                        | fln_parse::SourceCommandKind::Example
+                        | fln_parse::SourceCommandKind::Evaluation => {
+                            return Err(EngineExecutionError::UnexpectedPublication {
+                                detail: "source check escaped its scratch-only command branch",
+                            });
+                        }
+                    })
+                    .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
+                }
+                .map_err(|error| {
+                    let error =
+                        if guarded_recovery_definition && source_check::classify(&error).2 == 1 {
+                            // A different elaboration error cannot stand in for the
+                            // diagnostic that the guarded body recovered.
+                            EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` expecting an error or warning message",
+                            }
+                        } else {
+                            error
+                        };
+                    batch_command_error(
+                        command_index,
+                        original_offset,
+                        error,
+                        engine.environment(),
+                        &scope,
+                        Some(&grammar.notations()),
+                    )
+                })?;
+                let (elaborated, evaluation_presentation, evaluation_deriving) = match declaration {
+                    Outcome::Complete(declaration) => declaration,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                if let Some(error) = guarded_body_error {
+                    if matches!(
+                        &error,
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_)
+                        )
+                    ) {
+                        recovered_instance_commands.insert(command_index);
+                    }
+                    let error =
+                        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
+                    let mut diagnostic_scope = scope.clone();
+                    if let Some(name) = source_records::declared_name(&elaborated.declaration) {
+                        // The body elaborates in the namespace of its qualified declaration.
+                        diagnostic_scope.namespace =
+                            scope.user_name(name).erase_macro_scopes().parent();
+                    }
+                    let message = guarded_elaboration_error(
+                        guards.last(),
+                        command_index,
+                        &error,
+                        engine.environment(),
+                        &diagnostic_scope,
+                        Some(&grammar.notations()),
+                    )
+                    .ok_or_else(|| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        at: Some(original_offset),
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: "rendering a guarded theorem's decision error",
+                        }),
+                    })?;
+                    guarded_errors.push(SourceWarning {
+                        command_index,
+                        at: original_offset,
+                        message,
+                        severity: SourceSeverity::Error,
+                        follows_output: false,
+                    });
+                    // The pin suppresses the synthetic sorry warning after logging the error.
+                    if let Some((_, _, warn_sorry)) = warning_sites.get_mut(&command_index) {
+                        *warn_sorry = false;
+                    }
+                }
+                flush_native_capture(
+                    native_capture.as_ref(),
+                    &mut evaluation_output_bytes,
+                    &mut trace_messages,
+                    &mut trace_bytes,
+                    command_index,
+                    original_offset,
+                    !is_async_theorem,
+                )?;
+                source_records::traces::append(
+                    &mut trace_messages,
+                    &mut trace_bytes,
+                    traces,
+                    &parsed,
+                    engine.environment(),
+                    command_index,
+                    original_offset,
+                    Some(&grammar.notations()),
+                )?;
+                let fln_elab::source::ElaboratedDeclaration {
+                    declaration,
+                    auxiliary_declarations,
+                    auxiliary_visibility: _,
+                    equation_info,
+                    local_functions,
+                    irreducible,
+                    noncomputable,
+                } = elaborated;
+                if noncomputable {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "a noncomputable section declaration escaped its admission-only route",
+                    });
+                }
+                // Header types may refer to checked auxiliary data. Stage the
+                // actual dual-admitted predecessor before classifying the owner
+                // or compiling it; retain its receipts only after success.
+                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
+                    match engine
+                        .admit_declarations(&auxiliary_declarations, options, limits.admission())
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error.into()),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(admission) => Some(admission),
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let source_predecessor = source_auxiliaries
+                    .as_ref()
+                    .map_or(&engine, |batch| &batch.engine);
+                let evaluation_base = evaluation_deriving
+                    .as_ref()
+                    .map_or(&engine, |deriving| &deriving.engine);
+                // `#eval` refuses an expression that depends on `sorry` before compiling or running it.
+                // `#eval!` explicitly opts out of that check, retaining the same execution pipeline.
+                // `#guard` evaluates through `evalExpr`, which has no such check
+                // (vendored `Lean/Meta/Eval.lean`).
+                if is_evaluation
+                    && parsed.syntax().kind()
+                        != Some(&Name::from_components([
+                            "Lean", "Parser", "Command", "evalBang",
+                        ]))
+                    && !matches!(
+                        evaluation_presentation,
+                        Some(EvaluationResultPresentation::Guard)
+                    )
+                    && source_execution::evaluation_depends_on_sorry(
+                        evaluation_base,
+                        std::iter::once(&declaration).chain(&local_functions),
+                    )?
+                {
+                    // Under a `#guard_msgs` expecting an error, an `#eval` was refused before here.
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::EvaluationDependsOnSorry),
+                        at: Some(original_offset),
+                    });
+                }
+                // A `protected` declaration is tagged once admitted, as the admitted route tags it, so
+                // a later command's atomic name does not reach it through its namespace, an `open` or
+                // an `export` alias (the pin's `resolveQualifiedName` and `getAliases`).
+                let protected = if !is_evaluation
+                    && fln_elab::source::protected_registration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some()
+                {
+                    match &declaration {
+                        Declaration::Defn(value) => Some(value.base.name.clone()),
+                        Declaration::Thm(value) => Some(value.base.name.clone()),
+                        Declaration::Opaque(value) => Some(value.base.name.clone()),
+                        Declaration::Axiom(value) => Some(value.base.name.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if presentation != EvaluationPresentation::Lean
+                    && matches!(
+                        evaluation_presentation,
+                        Some(
+                            EvaluationResultPresentation::IoFormat { .. }
+                                | EvaluationResultPresentation::IoUnit
+                        )
+                    )
+                    && guards
+                        .last()
+                        .is_some_and(|guard| guard.command_index == command_index)
+                {
+                    // Only the `lean` presentation isolates an action's stdout into its messages.
+                    // Elsewhere refuse before executing the action, never after its stdout or
+                    // filesystem effects have already escaped the guard.
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: "`#guard_msgs` over an IO action",
+                        }),
+                        at: Some(original_offset),
+                    });
+                }
+                // Parametric definitions are checked templates, not standalone VM
+                // entry points. Compile concrete uses on demand; never use a failed
+                // compilation as a reason to silently admit an executable command.
+                let is_template = match &declaration {
+                    Declaration::Defn(definition) if !is_evaluation => {
+                        runtime::is_template(definition)
+                            || runtime::is_record_template(
+                                source_predecessor.environment(),
+                                definition,
+                                limits.ingress,
+                            )
+                            .map_err(|error| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(EngineExecutionError::Ingress(error)),
+                                    at: Some(original_offset),
+                                }
+                            })?
+                    }
+                    _ => false,
+                };
+                // A named proof definition has no runtime result. Classify its
+                // closed header before compilation, then retain its original
+                // definition and the ordinary dual-admission evidence below.
+                let is_proof_definition = match &declaration {
+                    Declaration::Defn(definition) if !is_evaluation && !is_template => {
+                        match source_records::declaration_is_proposition(
+                            source_predecessor.environment(),
+                            &definition.base,
+                            definition.safety == DefinitionSafety::Unsafe,
+                            limits.kernel,
+                        )
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                            Outcome::Complete(proof) => proof,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                // A definition that uses `sorry` is admitted with its warning and never run: the pin
+                // compiles it and fails only when it is evaluated.
+                let uses_sorry = !is_evaluation
+                    && source_execution::uses_sorry(&declaration).map_err(|error| {
+                        EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        }
+                    })?;
+                // A theorem, an opaque constant and an axiom have no body to execute here; they
+                // are admitted, as a template or a proof definition is. Under the `lean`
+                // presentation, ordinary `def` commands are also admitted without running them on
+                // the VM at declaration time (matching the pin's `addAndCompile`, so a 0-arity
+                // `def u : Nat := unreachable!` or `dbg_trace` fires only when `#eval` or `--run`
+                // evaluates it).
+                if matches!(
+                    declaration,
+                    Declaration::Thm(_) | Declaration::Opaque(_) | Declaration::Axiom(_)
+                ) || is_template
+                    || is_proof_definition
+                    || uses_sorry
+                    || (!is_evaluation && presentation == EvaluationPresentation::Lean)
+                {
+                    // Ordered auxiliary declarations cross both checkers before
+                    // the owner that cites them; no receipt is inferred or merged.
+                    let auxiliaries =
+                        if source_auxiliaries.is_some() || auxiliary_declarations.is_empty() {
+                            source_auxiliaries
+                        } else {
+                            match engine
+                                .admit_declarations(
+                                    &auxiliary_declarations,
+                                    options,
+                                    limits.admission(),
+                                )
+                                .map_err(|error| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error.into()),
+                                    at: Some(original_offset),
+                                })? {
+                                Outcome::Complete(admission) => Some(admission),
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            }
+                        };
+                    let base = auxiliaries.as_ref().map_or(&engine, |batch| &batch.engine);
+                    let mut admission = match base
+                        .admit_declarations(&[declaration], options, limits.admission())
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error.into()),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    source_records::apply_batch_effects(
+                        &mut admission,
+                        is_instance,
+                        irreducible,
+                        equation_info.as_ref(),
+                        options,
+                    )
+                    .map_err(|error| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(error),
+                        at: Some(original_offset),
+                    })?;
+                    if let Some(name) = &protected {
+                        admission.engine.environment =
+                            source_records::tag_protected(&admission.engine, name).map_err(
+                                |error| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                },
+                            )?;
+                        admission.result_logical_root = admission.engine.logical_root(options);
+                    }
+                    if let Some(declared) = admission
+                        .admissions
+                        .first()
+                        .and_then(|admitted| source_records::declared_name(&admitted.declaration))
+                        .cloned()
+                        && let Some(environment) = source_records::tag_deprecated(
+                            &admission.engine,
+                            parsed.syntax(),
+                            &declared,
+                            &scope,
+                            limits.kernel,
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })?
+                    {
+                        admission.engine.environment = environment;
+                        admission.result_logical_root = admission.engine.logical_root(options);
+                    }
+                    let mut admission = match engine.finish_local_function_batch(
+                        admission,
+                        &local_functions,
+                        options,
+                        limits.admission(),
+                    )? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    let equation_scope = scope
+                        .for_declaration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?;
+                    admission = match engine.finish_source_simp_batch(
+                        admission,
+                        None,
+                        &[],
+                        &equation_scope,
+                        options,
+                        limits.admission(),
+                    )? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    // One command, one transition, retaining every auxiliary receipt.
+                    if let Some(auxiliaries) = auxiliaries {
+                        admission.base_logical_root = auxiliaries.base_logical_root;
+                        admission.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    let noncomputable = check_compilation(
+                        admission.engine.environment(),
+                        &admission,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    retain_noncomputable(
+                        &mut admission,
+                        &noncomputable,
+                        command_index,
+                        original_offset,
+                        &scope,
+                    )?;
+                    scopes
+                        .admitted_batch(&admission, admission.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    engine = admission.engine.clone();
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission,
+                        },
+                    );
+                    continue;
+                }
+                if is_evaluation && !auxiliary_declarations.is_empty() {
+                    // Scratch evaluations do not retain source-declaration
+                    // predecessor receipts in the published command stream.
+                    return Err(EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: if auxiliary_declarations
+                                .iter()
+                                .any(|declaration| matches!(declaration, Declaration::Axiom(_)))
+                            {
+                                "`native_decide` in a definition this engine compiles"
+                            } else {
+                                "auxiliary theorems in a definition this engine compiles"
+                            },
+                        }),
+                        at: Some(original_offset),
+                    });
+                }
+                let entry = if is_evaluation {
+                    source_evaluation::Entry::Evaluation
+                } else {
+                    source_evaluation::Entry::Value
+                };
+                // Golem reads its options at command entry (`maxHeartbeats`). An option `set_option`
+                // set and the table honored in this scope overrides the batch's value.
+                let scoped_options = (!scope.options.is_empty()).then(|| {
+                    let mut merged = options.clone();
+                    for (name, value) in scope.options.entries() {
+                        merged.insert(name.clone(), value.clone());
+                    }
+                    merged
+                });
+                let remaining = limits
+                    .max_evaluation_output_bytes
+                    .saturating_sub(evaluation_output_bytes);
+                // The pin's `#eval` collects stdout and stderr, including native
+                // panic and trace diagnostics, and accounts escaped JSON bytes.
+                // Other non-raw evaluations isolate raw bytes and can leave stderr
+                // on the process stream when `stderrAsMessages` is false.
+                let lean_pin_capture = presentation == EvaluationPresentation::Lean
+                    && matches!(
+                        evaluation_presentation,
+                        Some(
+                            EvaluationResultPresentation::Format { .. }
+                                | EvaluationResultPresentation::IoFormat { .. }
+                                | EvaluationResultPresentation::IoUnit
+                        )
+                    );
+                let isolate_non_raw = is_evaluation && presentation != EvaluationPresentation::Raw;
+                if isolate_non_raw {
+                    let local_stderr_capture = scoped_options
+                        .as_ref()
+                        .unwrap_or(options)
+                        .get_bool(&Name::from_components(["stderrAsMessages"]), true);
+                    if isolate_stderr != local_stderr_capture
+                        && guards
+                            .iter()
+                            .any(|guard| guard.command_index == command_index)
+                    {
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: "nested scoped stderr capture outside a message guard",
+                            }),
+                            at: Some(original_offset),
+                        });
+                    }
+                }
+                let capture = if lean_pin_capture && isolate_stderr {
+                    let allowance = remaining.min(LEAN_EVALUATION_STDOUT_LIMIT);
+                    match StdoutCapture::begin_evaluation(allowance) {
+                        Ok(capture) => Some(capture),
+                        Err(error) => return Ok(source_evaluation::capture_failure(error)),
+                    }
+                } else if lean_pin_capture || isolate_non_raw {
+                    match StdoutCapture::begin_isolated(remaining, isolate_stderr) {
+                        Ok(capture) => Some(capture),
+                        Err(error) => return Ok(source_evaluation::capture_failure(error)),
+                    }
+                } else {
+                    None
+                };
+                let execution_base = source_auxiliaries
+                    .as_ref()
+                    .map_or(evaluation_base, |batch| &batch.engine);
+                let invoked = execution_base.execute_definition_entry_with_helpers(
+                    declaration,
+                    &local_functions,
+                    scoped_options.as_ref().unwrap_or(options),
+                    limits,
+                    entry,
+                );
+                let captured = capture.map(StdoutCapture::finish);
+                if let Some(error) = captured.as_ref().and_then(|captured| captured.error) {
+                    return Ok(source_evaluation::capture_failure(error));
+                }
+                let mut execution = match invoked {
+                    Ok(Outcome::Complete(execution)) => execution,
+                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
                     Ok(Outcome::InternalFault(fault)) => {
                         return Ok(Outcome::InternalFault(fault));
                     }
@@ -3081,100 +5678,730 @@ impl Engine {
                         });
                     }
                 };
-                let check_index = checks.len();
-                checks.push(checked);
-                outputs.push(SourceCommandOutput::Check {
-                    command_index,
-                    check_index,
-                });
-                continue;
-            }
-
-            let is_evaluation = parsed.kind() == fln_parse::SourceCommandKind::Evaluation;
-            let declaration = match parsed.kind() {
-                fln_parse::SourceCommandKind::Evaluation => {
-                    let name = fresh_generated_command_name(engine.environment(), command_index)
+                if let Some(deriving) = evaluation_deriving {
+                    execution.evaluation_auxiliaries = deriving.admissions;
+                }
+                if let Some(finished) = captured {
+                    evaluation_output_bytes = evaluation_output_bytes
+                        .checked_add(finished.bytes.len())
+                        .ok_or(EngineExecutionError::UnexpectedPublication {
+                            detail: "evaluation output accounting overflow",
+                        })?;
+                    let bytes = finished.bytes;
+                    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                        EngineExecutionError::UnexpectedPublication {
+                            detail: "evaluation capture violated its UTF-8 contract",
+                        }
+                    })?;
+                    execution.evaluation_output = Some(text);
+                    execution.io_stdout = Some(bytes);
+                }
+                source_records::apply_execution_effects(
+                    &mut execution,
+                    is_instance,
+                    irreducible,
+                    equation_info.as_ref(),
+                    scoped_options.as_ref().unwrap_or(options),
+                )
+                .map_err(|error| {
+                    batch_command_error(
+                        command_index,
+                        original_offset,
+                        error,
+                        engine.environment(),
+                        &scope,
+                        Some(&grammar.notations()),
+                    )
+                })?;
+                if !is_evaluation {
+                    let equation_scope = scope
+                        .for_declaration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
                         .map_err(|error| EngineExecutionError::BatchCommand {
                             index: command_index,
                             error: Box::new(error),
                             at: Some(original_offset),
                         })?;
-                    fln_elab::elaborate_evaluation_in_with_budget(
+                    execution.engine = match execution
+                        .engine
+                        .freeze_source_equation_policy(
+                            &execution.declaration,
+                            &equation_scope,
+                            options,
+                            limits.kernel,
+                        )
+                        .map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                error,
+                                engine.environment(),
+                                &scope,
+                                Some(&grammar.notations()),
+                            )
+                        })? {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    execution.result_logical_root = execution
+                        .engine
+                        .logical_root(scoped_options.as_ref().unwrap_or(options));
+                }
+                if let Some(name) = &protected {
+                    execution.engine.environment =
+                        source_records::tag_protected(&execution.engine, name).map_err(
+                            |error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            },
+                        )?;
+                    execution.result_logical_root = execution
+                        .engine
+                        .logical_root(scoped_options.as_ref().unwrap_or(options));
+                }
+                if !is_evaluation
+                    && let Some(declared) =
+                        source_records::declared_name(&execution.declaration).cloned()
+                    && let Some(environment) = source_records::tag_deprecated(
+                        &execution.engine,
                         parsed.syntax(),
-                        name,
-                        engine.environment(),
+                        &declared,
+                        &scope,
                         limits.kernel,
                     )
-                    .map_err(DefinitionFrontendError::Elaborate)
-                    .map_err(EngineExecutionError::Frontend)
                     .map_err(|error| EngineExecutionError::BatchCommand {
                         index: command_index,
                         error: Box::new(error),
                         at: Some(original_offset),
                     })?
+                {
+                    execution.engine.environment = environment;
+                    execution.result_logical_root = execution
+                        .engine
+                        .logical_root(scoped_options.as_ref().unwrap_or(options));
                 }
-                fln_parse::SourceCommandKind::Definition => {
-                    fln_elab::elaborate_definition_in_with_budget(
-                        parsed.syntax(),
-                        engine.environment(),
-                        limits.kernel,
+                if let Some(auxiliaries) = source_auxiliaries {
+                    scopes
+                        .admitted_batch(&auxiliaries, auxiliaries.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission: auxiliaries,
+                        },
+                    );
+                }
+                if !is_evaluation {
+                    scopes.admitted(&execution.declaration);
+                }
+                execution.evaluation_presentation = evaluation_presentation;
+                if !is_evaluation {
+                    for helper in &execution.local_functions {
+                        scopes.admitted(&helper.declaration);
+                    }
+                }
+                let execution_index = executions.len();
+                // Printer candidates retain their checked successor in the
+                // execution evidence, but never become source declarations.
+                // Raw evaluation and silent Unit actions keep their established
+                // transitions unless a module artifact is being captured.
+                // That path keeps every query candidate and its metadata only
+                // in execution evidence, preserving the source environment.
+                if (!is_evaluation || retain_evaluation_candidates)
+                    && !matches!(
+                        evaluation_presentation,
+                        Some(
+                            EvaluationResultPresentation::Format { .. }
+                                | EvaluationResultPresentation::IoFormat { .. }
+                                | EvaluationResultPresentation::IoUnit
+                                | EvaluationResultPresentation::Guard
+                        )
                     )
-                    .map_err(DefinitionFrontendError::Elaborate)
-                    .map_err(EngineExecutionError::Frontend)
-                    .map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(error),
-                        at: Some(original_offset),
-                    })?
+                {
+                    engine = execution.engine.clone();
                 }
-                fln_parse::SourceCommandKind::Check => {
-                    return Err(EngineExecutionError::UnexpectedPublication {
-                        detail: "source check escaped its scratch-only command branch",
+                executions.push(execution);
+                execution_command_indices.push(command_index);
+                if is_evaluation {
+                    evaluation_indices.push(execution_index);
+                    outputs.push(SourceCommandOutput::Evaluation {
+                        command_index,
+                        execution_index,
                     });
                 }
-            };
-            let execution = match engine.execute_definition(declaration, options, limits) {
-                Ok(Outcome::Complete(execution)) => execution,
-                Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-                Ok(Outcome::InternalFault(fault)) => {
-                    return Ok(Outcome::InternalFault(fault));
+            }
+
+            if let Some((index, offset)) = elaborated_command.take() {
+                deprecations.extend(deprecation_warnings(
+                    deprecation_sink.take(),
+                    index,
+                    offset,
+                    engine.environment(),
+                    &scopes.current,
+                    limits.kernel,
+                )?);
+            }
+            Ok(Outcome::Complete(()))
+        })();
+        let mut prefix_warning_error = None;
+        let mut terminal = match stream_result {
+            Ok(Outcome::Complete(())) => None,
+            stopped if observe.is_none() => {
+                return match stopped {
+                    Err(error) => Err(error),
+                    Ok(Outcome::Inconclusive(reason)) => Ok(Outcome::Inconclusive(reason)),
+                    Ok(Outcome::InternalFault(fault)) => Ok(Outcome::InternalFault(fault)),
+                    Ok(Outcome::Complete(())) => unreachable!(),
+                };
+            }
+            stopped => {
+                let (end, saved_engine, saved_scope, saved_base) =
+                    prefix.expect("an observed stream retains its initial boundary");
+                command_count = end;
+                engine = saved_engine;
+                scopes.current = saved_scope;
+                file_base = saved_base;
+                // A boundary cancellation precedes the ordinary next-step
+                // drain. Preserve that completed command's deprecation uses
+                // without changing the original cancellation disposition.
+                if let Some((index, offset)) = elaborated_command.take()
+                    && index < end
+                {
+                    match deprecation_warnings(
+                        deprecation_sink.take(),
+                        index,
+                        offset,
+                        engine.environment(),
+                        &scopes.current,
+                        limits.kernel,
+                    ) {
+                        Ok(warnings) => deprecations.extend(warnings),
+                        Err(error) => prefix_warning_error = Some(error),
+                    }
                 }
-                Err(error) => {
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(error),
-                        at: Some(original_offset),
-                    });
+                let retained_executions =
+                    execution_command_indices.partition_point(|index| *index < end);
+                executions.truncate(retained_executions);
+                execution_command_indices.truncate(retained_executions);
+                evaluation_indices.retain(|index| *index < retained_executions);
+                outputs.retain(|output| output.command_index() < end);
+                let retained_checks = outputs
+                    .iter()
+                    .filter(|output| {
+                        matches!(
+                            output,
+                            SourceCommandOutput::Check { .. } | SourceCommandOutput::Example { .. }
+                        )
+                    })
+                    .count();
+                checks.truncate(retained_checks);
+                source_admissions.retain(|row| row.command_index < end);
+                guards.retain(|guard| guard.command_index < end);
+                guarded_errors.retain(|warning| warning.command_index < end);
+                trace_messages.retain(|trace| trace.command_index < end);
+                deprecations.retain(|warning| warning.command_index < end);
+                instance_attribute_warnings.retain(|warning| warning.command_index < end);
+                macro_pattern_warnings.retain(|warning| warning.command_index < end);
+                syntax_documentation_warnings.retain(|warning| warning.command_index < end);
+                warning_sites.retain(|command, _| *command < end);
+                lint_sites.retain(|(command, _), _| *command < end);
+                simp_arg_lint_sinks.retain(|command, _| *command < end);
+                exit_warning = exit_warning.filter(|warning| warning.command_index < end);
+                Some(stopped)
+            }
+        };
+        drop(deprecation_sink);
+        if terminal.is_none() && source_module.is_some() {
+            if let Some(public) = public.as_deref_mut() {
+                match public.publish_grammar(&engine, &grammar)? {
+                    Outcome::Complete(next) => engine = next,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 }
-            };
-            let execution_index = executions.len();
-            engine = execution.engine.clone();
-            executions.push(execution);
-            execution_command_indices.push(command_index);
-            if is_evaluation {
-                evaluation_indices.push(execution_index);
-                outputs.push(SourceCommandOutput::Evaluation {
-                    command_index,
-                    execution_index,
-                });
+            } else {
+                engine.environment = grammar.record(engine.environment())?;
             }
         }
-
-        let result_logical_root = engine.logical_root(options);
-        Ok(Outcome::Complete(SourceCommandBatchExecution {
-            batch: DefinitionBatchExecution {
-                engine,
-                base_logical_root,
-                result_logical_root,
-                executions,
-                source_module_order: Vec::new(),
-                source_evaluation_indices: evaluation_indices,
-            },
-            command_count,
-            execution_command_indices,
-            outputs,
-            checks,
-        }))
+        // Finalize the same warning/linter evidence for the retained prefix.
+        // A presentation-only failure here cannot replace the original typed
+        // source failure. The ordinary path still reports its exact error.
+        let finalized: Result<SourceCommandBatchExecution, EngineExecutionError> = (|| {
+            if let Some(error) = prefix_warning_error {
+                return Err(error);
+            }
+            let mut execution_indices = Vec::new();
+            execution_indices
+                .try_reserve_exact(execution_command_indices.len())
+                .map_err(|_| EngineExecutionError::AllocationFailure {
+                    resource: "retained source execution index table",
+                    requested: execution_command_indices.len(),
+                })?;
+            execution_indices.extend_from_slice(&execution_command_indices);
+            let result_logical_root = engine.logical_root(options);
+            if terminal.is_none()
+                && let Some(public) = public
+            {
+                public.retain_scope(scopes.public_scope());
+            }
+            // The pin's `warnIfUsesSorry` runs on every declaration a command adds, an `example`'s
+            // included; a definition with `sorry` is admitted above, never executed.
+            let declarations: Vec<(usize, &Declaration)> = source_admissions
+                .iter()
+                .flat_map(|row| {
+                    row.admission
+                        .admissions
+                        .iter()
+                        .map(move |admitted| (row.command_index, &admitted.declaration))
+                })
+                .chain(outputs.iter().filter_map(|output| {
+                    match output {
+                        SourceCommandOutput::Example {
+                            command_index,
+                            check_index,
+                        } => checks
+                            .get(*check_index)
+                            .map(|check| (*command_index, &check.declaration)),
+                        _ => None,
+                    }
+                }))
+                .collect();
+            // A seed world (no `sorryAx`) is this engine's own, not the pin's, and its renderings
+            // admit no warning but `sorry`'s.
+            let pin_world = engine
+                .environment()
+                .find(&Name::from_components(["sorryAx"]))
+                .is_some();
+            let (sorry_commands, sorry_warnings) = sorry_warnings_for_declarations(
+                &declarations,
+                &warning_sites,
+                &lint_sites,
+                engine.environment(),
+                pin_world,
+            )?;
+            // A definition the stream compiled and published is an execution, not an admission
+            // row; an evaluation's execution declares nothing the user wrote.
+            let evaluated: BTreeSet<usize> = evaluation_indices.iter().copied().collect();
+            let linted: Vec<(usize, &Declaration)> = declarations
+                .iter()
+                .copied()
+                .chain(
+                    executions
+                        .iter()
+                        .zip(&execution_command_indices)
+                        .enumerate()
+                        .filter(|(index, _)| !evaluated.contains(index))
+                        .map(|(_, (execution, &command))| (command, &execution.declaration)),
+                )
+                .collect();
+            // The pin's reducibility warnings are logged while a command elaborates, ahead of its
+            // `sorry` warning (reported with the kernel's check) and its linters.
+            // Deprecation warnings are logged while a command elaborates, ahead of its attributes'.
+            let mut warnings: Vec<SourceWarning> = deprecations;
+            // A recovered dictionary diagnostic is logged by term elaboration,
+            // before the enclosing class declaration's reducibility warning.
+            warnings.extend(
+                guarded_errors
+                    .iter()
+                    .filter(|warning| recovered_instance_commands.contains(&warning.command_index))
+                    .cloned(),
+            );
+            if pin_world {
+                warnings.extend(instance_attribute_warnings);
+                warnings.extend(declaration_reducibility_warnings(
+                    &lint_sites,
+                    &linted,
+                    engine.environment(),
+                ));
+                // The deprecated assignment note is an elaboration warning, before both
+                // `sorry` and the command's documentation/unused-variable linters.
+                for (&(command, _), (offset, syntax, options, _, _)) in &lint_sites {
+                    warnings.extend(
+                        linters::deprecated_assignment_syntax(syntax, options)
+                            .into_iter()
+                            .map(|lint| SourceWarning {
+                                command_index: command,
+                                at: fln_parse::BytePos(offset.0 + lint.at),
+                                message: lint.message,
+                                severity: SourceSeverity::Warning,
+                                follows_output: false,
+                            }),
+                    );
+                }
+            }
+            warnings.extend(sorry_warnings);
+            // MissingDocs precedes the default-on linters, including across every member of
+            // a mutual block. It also runs in the source seed and on declarations using sorry.
+            warnings.extend(syntax_documentation_warnings);
+            let mut documentation = linters::MissingDocs::new(engine.environment());
+            for (&(command, _), (offset, syntax, options, _, scope)) in &lint_sites {
+                if guarded_errors
+                    .iter()
+                    .any(|error| error.command_index == command)
+                {
+                    continue;
+                }
+                let lints = documentation
+                    .lint(syntax, options, scope)
+                    .map_err(|feature| EngineExecutionError::BatchCommand {
+                        index: command,
+                        error: Box::new(EngineExecutionError::NotImplemented { feature }),
+                        at: Some(*offset),
+                    })?;
+                for lint in lints {
+                    let at = scope
+                        .source_site
+                        .as_ref()
+                        .and_then(|site| {
+                            site.view
+                                .from_original(*offset)
+                                .or_else(|| {
+                                    site.view.from_original(fln_parse::BytePos(offset.0 + 1))
+                                })
+                                .map(|start| {
+                                    site.view.to_original(fln_parse::BytePos(start.0 + lint.at))
+                                })
+                        })
+                        .unwrap_or(fln_parse::BytePos(offset.0 + lint.at));
+                    warnings.push(SourceWarning {
+                        command_index: command,
+                        at,
+                        message: lint.message,
+                        severity: SourceSeverity::Warning,
+                        follows_output: true,
+                    });
+                }
+            }
+            // The pin's `linter.unusedVariables` runs after each command that logged no error and
+            // contains no `sorry`.
+            if pin_world {
+                warnings.extend(macro_pattern_warnings);
+                // Every constructor spelling, for telling a pattern variable from a constructor, and
+                // the indexed families' constructors with the fields a pattern leaves unread.
+                let spelling = |name: &Name| match name.leaf_view() {
+                    fln_core::name::LeafView::Str(text) => Some(text.to_owned()),
+                    _ => None,
+                };
+                let environment = engine.environment();
+                // A constant this source declared is absent from the imported environment.
+                let local = |name: &Name| {
+                    engine
+                        .imported_environment()
+                        .is_none_or(|imported| !imported.contains(name))
+                };
+                let spellings: std::collections::HashSet<String> = environment
+                    .constants()
+                    .filter(|(_, info)| matches!(info, ConstantInfo::Ctor(_)))
+                    .filter_map(|(name, _)| spelling(name))
+                    .collect();
+                let mut constructors = unused_variables::Constructors {
+                    names: std::collections::HashSet::new(),
+                    local: environment
+                        .constants()
+                        .filter(|(name, info)| matches!(info, ConstantInfo::Ctor(_)) && local(name))
+                        .filter_map(|(name, _)| spelling(name))
+                        .collect(),
+                    indexed: environment
+                        .constants()
+                        .filter_map(|(name, info)| match info {
+                            ConstantInfo::Ctor(ctor) => match environment.find(&ctor.induct) {
+                                Some(ConstantInfo::Induct(family)) if family.num_indices > 0 => {
+                                    Some(unused_variables::IndexedConstructor::new(
+                                        name.clone(),
+                                        local(name),
+                                        ctor.induct.clone(),
+                                        &ctor.base.type_,
+                                        ctor.num_params,
+                                        family.num_indices,
+                                    ))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect(),
+                    families: environment
+                        .constants()
+                        .filter_map(|(name, info)| match info {
+                            ConstantInfo::Induct(family) if family.num_indices > 0 => Some((
+                                name.clone(),
+                                (family.num_params as usize, family.num_indices as usize),
+                            )),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                // Which of a command's atomic identifiers name a constructor where it is, by the pin's
+                // `resolveGlobalName`. Without the alias or protected tables every constructor
+                // spelling is kept, which only withholds warnings.
+                let resolution = fln_elab::aliases::AliasTable::read(environment)
+                    .ok()
+                    .zip(fln_elab::protected_names::ProtectedNames::read(environment).ok());
+                let is_constructor =
+                    |name: &Name| matches!(environment.find(name), Some(ConstantInfo::Ctor(_)));
+                for (&(command, _), (offset, syntax, options, _, scope)) in &lint_sites {
+                    constructors.names = match &resolution {
+                        Some((aliases, protected)) => unused_variables::atomic_spellings(syntax)
+                            .into_iter()
+                            .filter(|text| {
+                                constructors.local.contains(text)
+                                    || spellings.contains(text)
+                                        && match scope.resolve_with_aliases(
+                                            &Name::from_components([text.as_str()]),
+                                            |declaration| environment.contains(declaration),
+                                            aliases,
+                                            protected,
+                                        ) {
+                                            Ok(found) => {
+                                                found.is_some_and(|name| is_constructor(&name))
+                                            }
+                                            Err(
+                                                fln_elab::source::scope::ScopeError::Ambiguous(
+                                                    _,
+                                                    candidates,
+                                                ),
+                                            ) => candidates.iter().any(is_constructor),
+                                            Err(_) => true,
+                                        }
+                            })
+                            .collect(),
+                        None => spellings.clone(),
+                    };
+                    // The documentation linter ran above, before these default-on linters.
+                    let declared = linted_declaration(syntax, &linted, command);
+                    let mut lints: Vec<linters::Lint> = Vec::new();
+                    // The pin runs no linter after a command that logged an error.
+                    let errored = guarded_errors
+                        .iter()
+                        .any(|error| error.command_index == command);
+                    if !errored
+                        && !sorry_commands.contains(&command)
+                        && !unused_variables::has_sorry(syntax)
+                    {
+                        // A field filled by its tactic ran one inside the body, so the pin reads
+                        // the body's binders only through its elaborated term.
+                        let body_ran_tactics = declared.is_some_and(|(_, _, value, _)| {
+                            unused_variables::omits_tactic_field(
+                                syntax,
+                                value,
+                                engine.environment(),
+                            )
+                        });
+                        // A command compiled by well-founded recursion proves its decreasing goals
+                        // with tactics after its body, whose metavariable assignments the pin reads
+                        // for the body's binders' uses.
+                        let well_founded = linted
+                            .iter()
+                            .filter(|(index, _)| *index == command)
+                            .any(|(_, declaration)| match declaration {
+                                Declaration::Defn(value) => {
+                                    unused_variables::applies_well_founded_fixpoint(&value.value)
+                                }
+                                Declaration::Thm(value) => {
+                                    unused_variables::applies_well_founded_fixpoint(&value.value)
+                                }
+                                Declaration::Opaque(value) => {
+                                    unused_variables::applies_well_founded_fixpoint(&value.value)
+                                }
+                                Declaration::Mutual(values) => values.iter().any(|value| {
+                                    unused_variables::applies_well_founded_fixpoint(&value.value)
+                                }),
+                                _ => false,
+                            });
+                        let mut unused = Vec::new();
+                        if !body_ran_tactics {
+                            // An equation's or alternative's pattern variables are bound once the
+                            // body is elaborated, over no pending metavariable, so the pin still
+                            // warns about them in a well-founded command (upstream
+                            // `elab/issue2925`, a mutual block, warns about its unused `m`).
+                            unused.extend(unused_variables::unused_pattern_variables(
+                                syntax,
+                                options,
+                                &constructors,
+                                declared.map(|(_, type_, _, _)| type_),
+                            ));
+                        }
+                        if !body_ran_tactics && !well_founded {
+                            unused.extend(unused_variables::unused_fun_binders(
+                                syntax,
+                                options,
+                                &constructors,
+                            ));
+                            unused.extend(unused_variables::unused_type_binders(syntax, options));
+                        }
+                        if let Some((_, type_, value, _)) = declared {
+                            unused.extend(unused_variables::unused_signature_binders(
+                                syntax, type_, value, options,
+                            ));
+                        }
+                        unused.sort_by_key(|unused| unused.at);
+                        lints.extend(unused.into_iter().map(|unused| linters::Lint {
+                            at: unused.at,
+                            message: unused_variables::message(&unused.name),
+                        }));
+                    }
+                    // `linter.checkUnivs`, after the unused-variables warnings and before
+                    // `linter.defProp`, as the pin runs them; like every linter, not after an error.
+                    if !errored {
+                        for (_, declaration) in linted.iter().filter(|(index, _)| *index == command)
+                        {
+                            for (name, type_) in universe_linted(declaration) {
+                                match linters::universes_only_together(syntax, name, type_, options)
+                                {
+                                    Ok(lint) => lints.extend(lint),
+                                    Err(feature) => {
+                                        return Err(EngineExecutionError::BatchCommand {
+                                            index: command,
+                                            error: Box::new(EngineExecutionError::NotImplemented {
+                                                feature,
+                                            }),
+                                            at: Some(fln_parse::BytePos(offset.0)),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((name, type_, _, abbreviation)) = declared {
+                        lints.extend(linters::definition_is_proposition(
+                            syntax,
+                            name,
+                            type_,
+                            abbreviation,
+                            engine.environment(),
+                            options,
+                        ));
+                    }
+                    for lint in lints {
+                        warnings.push(SourceWarning {
+                            command_index: command,
+                            at: fln_parse::BytePos(offset.0 + lint.at),
+                            message: lint.message,
+                            severity: SourceSeverity::Warning,
+                            follows_output: true,
+                        });
+                    }
+                }
+                // `linter.unusedSimpArgs` runs after `unusedVariables`, `checkUnivs`, and
+                // `defProp` (vendored `Lean/Linter.lean`), on every command that logged no error.
+                for (
+                    command,
+                    SimpArgLintSite {
+                        offset,
+                        command_source,
+                        options,
+                        source_site,
+                        sink,
+                    },
+                ) in simp_arg_lint_sinks
+                {
+                    if guarded_errors
+                        .iter()
+                        .any(|error| error.command_index == command)
+                    {
+                        continue;
+                    }
+                    let calls = sink.take();
+                    if calls.is_empty() {
+                        continue;
+                    }
+                    let normalized_storage;
+                    let normalized_command = if let Some(site) = source_site.as_ref()
+                        && let Some(norm_start) = site
+                            .view
+                            .from_original(offset)
+                            .or_else(|| site.view.from_original(fln_parse::BytePos(offset.0 + 1)))
+                        && let Some(slice) = site.view.normalized().as_str().get(norm_start.0..)
+                    {
+                        slice
+                    } else if let Ok(text) = std::str::from_utf8(command_source) {
+                        normalized_storage = text.replace("\r\n", "\n");
+                        normalized_storage.as_str()
+                    } else {
+                        continue;
+                    };
+                    for lint in linters::unused_simp_args::unused_simp_args(
+                        normalized_command,
+                        &calls,
+                        &options,
+                    ) {
+                        let at = source_site
+                            .as_ref()
+                            .and_then(|site| {
+                                site.view
+                                    .from_original(offset)
+                                    .or_else(|| {
+                                        site.view.from_original(fln_parse::BytePos(offset.0 + 1))
+                                    })
+                                    .map(|start| {
+                                        site.view.to_original(fln_parse::BytePos(start.0 + lint.at))
+                                    })
+                            })
+                            .unwrap_or(fln_parse::BytePos(offset.0 + lint.at));
+                        warnings.push(SourceWarning {
+                            command_index: command,
+                            at,
+                            message: lint.message,
+                            severity: SourceSeverity::Warning,
+                            follows_output: true,
+                        });
+                    }
+                }
+                // A command's lint warnings follow its other warnings, in source order.
+                warnings.sort_by_key(|warning| warning.command_index);
+            }
+            // A guarded command's error follows its traces and precedes later commands' warnings.
+            warnings.extend(
+                guarded_errors.into_iter().filter(|warning| {
+                    !recovered_instance_commands.contains(&warning.command_index)
+                }),
+            );
+            warnings.sort_by_key(|warning| warning.command_index);
+            // The last command, so the order by command stays.
+            warnings.extend(exit_warning);
+            Ok(SourceCommandBatchExecution {
+                scope: scopes.current,
+                batch: DefinitionBatchExecution {
+                    engine,
+                    base_logical_root,
+                    result_logical_root,
+                    executions,
+                    source_module_order: Vec::new(),
+                    source_evaluation_indices: evaluation_indices,
+                    source_admissions,
+                    source_execution_command_indices: execution_indices,
+                },
+                command_count,
+                execution_command_indices,
+                outputs,
+                checks,
+                guards,
+                warnings,
+                traces: trace_messages,
+                final_file_base: file_base,
+            })
+        })();
+        if terminal.is_none()
+            && finalized.is_ok()
+            && let Some(reason) = macros.as_deref().and_then(|session| session.cancelled())
+        {
+            terminal = Some(Ok(Outcome::Inconclusive(reason)));
+        }
+        if let (Some(observe), Ok(completed)) = (observe.as_mut(), finalized.as_ref()) {
+            let mut observations = completed.observation();
+            observations.complete = terminal.is_none();
+            observe(observations);
+        }
+        match terminal {
+            None => finalized.map(Outcome::Complete),
+            Some(Err(error)) => Err(error),
+            Some(Ok(Outcome::Inconclusive(reason))) => Ok(Outcome::Inconclusive(reason)),
+            Some(Ok(Outcome::InternalFault(fault))) => Ok(Outcome::InternalFault(fault)),
+            Some(Ok(Outcome::Complete(()))) => unreachable!(),
+        }
     }
 
     /// Execute a definition-only prefix, then dual-check one terminal `#check`.
@@ -3190,7 +6417,9 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<TerminalSourceCheck>, EngineExecutionError> {
-        let mut commands = fln_parse::partition_definition_commands(source)
+        let grammar = source_check::grammar::SourceGrammar::for_engine(self, None, false)?;
+        let mut commands = grammar
+            .enter(|| fln_parse::partition_definition_commands(source))
             .map_err(DefinitionFrontendError::Parse)
             .map_err(EngineExecutionError::Frontend)?;
         let terminal_index =
@@ -3206,7 +6435,8 @@ impl Engine {
                 .ok_or(EngineExecutionError::UnexpectedPublication {
                     detail: "source command partition lost its terminal command",
                 })?;
-        let terminal = fln_parse::parse_source_command(terminal_source)
+        let terminal = grammar
+            .enter(|| fln_parse::parse_source_command(terminal_source))
             .map_err(|error| error.with_original_offset(terminal_offset))
             .map_err(DefinitionFrontendError::Parse)
             .map_err(|error| EngineExecutionError::BatchCommand {
@@ -3218,7 +6448,8 @@ impl Engine {
             return Err(EngineExecutionError::TerminalCheckRequired);
         }
         for (index, (original_offset, command_source)) in commands.iter().enumerate() {
-            let parsed = fln_parse::parse_source_command(command_source)
+            let parsed = grammar
+                .enter(|| fln_parse::parse_source_command(command_source))
                 .map_err(|error| error.with_original_offset(*original_offset))
                 .map_err(DefinitionFrontendError::Parse)
                 .map_err(|error| EngineExecutionError::BatchCommand {
@@ -3226,7 +6457,10 @@ impl Engine {
                     error: Box::new(EngineExecutionError::Frontend(error)),
                     at: Some(*original_offset),
                 })?;
-            if parsed.kind() != fln_parse::SourceCommandKind::Definition {
+            if !matches!(
+                parsed.kind(),
+                SourceCommandKind::Definition | SourceCommandKind::Example
+            ) {
                 return Err(EngineExecutionError::TerminalCheckDefinitionPrefix { index });
             }
         }
@@ -3234,7 +6468,7 @@ impl Engine {
         let definition_prefix = if commands.is_empty() {
             None
         } else {
-            match self.execute_source_commands(commands, options, limits)? {
+            match self.execute_source_commands(commands, options, limits, &[], &[(source, None)])? {
                 Outcome::Complete(completed) => Some(completed),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -3243,8 +6477,26 @@ impl Engine {
         let query_engine = definition_prefix
             .as_ref()
             .map_or(self, |completed| &completed.engine);
-        let checked = query_engine
-            .check_source_command(terminal_source, options, limits.admission())
+        let mut query_scope = query_engine.base_source_scope();
+        query_scope.source_site =
+            Some(source_check::source_site(source)?.at_offset(terminal_offset));
+        let checked = grammar
+            .enter(|| {
+                let terminal = grammar
+                    .expand_command(
+                        terminal,
+                        source_check::grammar::resolver(query_engine.environment(), &query_scope),
+                    )
+                    .map_err(DefinitionFrontendError::Parse)
+                    .map_err(EngineExecutionError::Frontend)?;
+                query_engine.check_parsed_source_command_in_scope(
+                    terminal,
+                    options,
+                    limits.admission(),
+                    0,
+                    &query_scope,
+                )
+            })
             .map_err(|error| EngineExecutionError::BatchCommand {
                 index: terminal_index,
                 error: Box::new(error),
@@ -3335,7 +6587,7 @@ impl Engine {
                 if terminal.kind() != fln_parse::SourceCommandKind::Check {
                     return Err(EngineExecutionError::TerminalCheckRequired);
                 }
-                query_source = Some(terminal_source);
+                query_source = Some((terminal_offset, terminal, module.source));
                 terminal_index
             } else {
                 partitioned.commands.len()
@@ -3351,7 +6603,10 @@ impl Engine {
                         error: Box::new(EngineExecutionError::Frontend(error)),
                         at: Some(*original_offset),
                     })?;
-                if parsed.kind() != fln_parse::SourceCommandKind::Definition {
+                if !matches!(
+                    parsed.kind(),
+                    SourceCommandKind::Definition | SourceCommandKind::Example
+                ) {
                     return Err(EngineExecutionError::TerminalCheckModuleDefinitionPrefix {
                         module: module.name.clone(),
                         index,
@@ -3377,7 +6632,8 @@ impl Engine {
                 source,
             });
         }
-        let query_source = query_source.ok_or(EngineExecutionError::TerminalCheckRequired)?;
+        let (query_offset, query, original_source) =
+            query_source.ok_or(EngineExecutionError::TerminalCheckRequired)?;
         let completed = match self.execute_source_modules_internal(
             &rewritten,
             entry,
@@ -3389,24 +6645,35 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let query_index = completed.executions.len();
+        let query_index = completed.executions.len() + completed.source_admissions.len();
+        let mut query_scope = completed.engine.base_source_scope();
+        query_scope.source_module = Some(entry.clone());
+        query_scope.source_site =
+            Some(source_check::source_site(original_source)?.at_offset(query_offset));
         let checked = completed
             .engine
-            .check_source_command(query_source, options, limits.admission())
+            .check_parsed_source_command_in_scope(
+                query,
+                options,
+                limits.admission(),
+                0,
+                &query_scope,
+            )
             .map_err(|error| EngineExecutionError::BatchCommand {
                 index: query_index,
                 error: Box::new(error),
-                at: None,
+                at: Some(query_offset),
             })?;
         Ok(match checked {
             Outcome::Complete(check) => {
                 let mut completed = completed;
                 let source_module_order = std::mem::take(&mut completed.source_module_order);
-                let definition_prefix = if completed.executions.is_empty() {
-                    None
-                } else {
-                    Some(completed)
-                };
+                let definition_prefix =
+                    if completed.executions.is_empty() && completed.source_admissions.is_empty() {
+                        None
+                    } else {
+                        Some(completed)
+                    };
                 Outcome::Complete(TerminalSourceCheck {
                     definition_prefix,
                     source_module_order,
@@ -3526,6 +6793,23 @@ impl Engine {
                 entry_commands,
                 options,
                 limits,
+                true,
+                &[],
+                None,
+                None,
+                None,
+                EvaluationPresentation::Raw,
+                &[(
+                    modules
+                        .iter()
+                        .find(|module| module.name == entry)
+                        .expect("validated entry module")
+                        .source,
+                    Some(entry),
+                )],
+                None,
+                None,
+                true,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -3533,7 +6817,9 @@ impl Engine {
             }
         };
         let source_module_order = std::mem::take(&mut dependency_prefix.source_module_order);
-        let dependency_prefix = if dependency_prefix.executions.is_empty() {
+        let dependency_prefix = if dependency_prefix.executions.is_empty()
+            && dependency_prefix.source_admissions.is_empty()
+        {
             None
         } else {
             Some(dependency_prefix)
@@ -3553,14 +6839,107 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        let declaration = fln_elab::elaborate_definition_in_with_budget(
-            parsed.syntax(),
-            self.environment(),
-            limits.kernel,
+        let mut scope = self.base_source_scope();
+        scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
+        if fln_elab::source::scope::simp::registration(parsed.syntax())
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_some()
+            || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            || fln_elab::source::scope::simp::reducibility(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_some()
+            || fln_elab::source::scope::simp::macro_inline(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+            || !fln_elab::source::scope::executable::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+        {
+            return Err(EngineExecutionError::Frontend(
+                DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "an executable definition; use check-source for declaration attributes",
+                    },
+                ),
+            ));
+        }
+        if fln_elab::source::instance_registration(parsed.syntax())
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_some()
+            || !fln_elab::source::default_instance_registration(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+        {
+            return Err(EngineExecutionError::Frontend(
+                DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "an executable definition; use check-source for instance attributes",
+                    },
+                ),
+            ));
+        }
+        let elaborated = match source_records::elaboration_outcome(
+            fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                parsed.syntax(),
+                self.environment(),
+                limits.kernel,
+                &scope,
+            ),
+        )? {
+            Outcome::Complete(declaration) => declaration,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if !elaborated.auxiliary_declarations.is_empty() {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "auxiliary declarations in a direct executable source definition",
+            });
+        }
+        Ok(
+            match self.execute_definition_entry_with_helpers(
+                elaborated.declaration,
+                &elaborated.local_functions,
+                options,
+                limits,
+                source_evaluation::Entry::Value,
+            )? {
+                Outcome::Complete(mut execution) => {
+                    source_records::apply_execution_effects(
+                        &mut execution,
+                        false,
+                        elaborated.irreducible,
+                        elaborated.equation_info.as_ref(),
+                        options,
+                    )?;
+                    let scope = scope
+                        .for_declaration(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)?;
+                    execution.engine = match execution.engine.freeze_source_equation_policy(
+                        &execution.declaration,
+                        &scope,
+                        options,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    execution.result_logical_root = execution.engine.logical_root(options);
+                    Outcome::Complete(execution)
+                }
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            },
         )
-        .map_err(DefinitionFrontendError::Elaborate)
-        .map_err(EngineExecutionError::Frontend)?;
-        self.execute_definition(declaration, options, limits)
     }
 
     /// Execute the bounded Nat definitions in a nonempty sequence of source
@@ -3606,12 +6985,43 @@ impl Engine {
             commands.extend(partitioned);
         }
         self.execute_batch(commands.len(), options, |engine, index| {
+            use fln_syntax::tree::Syntax;
+
             let (original_offset, source) = commands[index];
-            let parsed = fln_parse::parse_nat_definition(source)
-                .map_err(|error| error.with_original_offset(original_offset))
-                .map_err(NatDefinitionFrontendError::Parse)
-                .map_err(EngineExecutionError::Frontend)?;
-            engine.execute_parsed_nat_definition(parsed, options, limits)
+            let parsed = match fln_parse::parse_nat_definition(source) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return (
+                        Some(original_offset),
+                        Err(EngineExecutionError::Frontend(
+                            NatDefinitionFrontendError::Parse(
+                                error.with_original_offset(original_offset),
+                            ),
+                        )),
+                    );
+                }
+            };
+            // The Nat grammar's canonical declaration carries its keyword's
+            // position; the partition slice itself may start with comments.
+            let keyword = match parsed.syntax() {
+                Syntax::Node { args, .. } => {
+                    args.get(1).and_then(|declaration| match declaration {
+                        Syntax::Node { args, .. } => args.first(),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let command_offset = keyword
+                .and_then(|keyword| keyword.info().pos(true))
+                .map(|at| {
+                    fln_parse::BytePos(original_offset.0 + parsed.source_view().to_original(at).0)
+                })
+                .unwrap_or(original_offset);
+            (
+                Some(command_offset),
+                engine.execute_parsed_nat_definition(parsed, options, limits),
+            )
         })
     }
 
@@ -3625,16 +7035,25 @@ impl Engine {
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionBatchExecution>, EngineExecutionError> {
         let mut commands = Vec::new();
+        let mut source_files = Vec::new();
+        let mut file_starts = Vec::new();
+        file_starts.try_reserve_exact(sources.len()).map_err(|_| {
+            EngineExecutionError::AllocationFailure {
+                resource: "source file boundary table",
+                requested: sources.len(),
+            }
+        })?;
+        let grammar = source_check::grammar::SourceGrammar::for_engine(self, None, false)?;
         for source in sources {
-            let partitioned = fln_parse::partition_source_module(source).map_err(|error| {
-                EngineExecutionError::BatchCommand {
+            let partitioned = grammar
+                .enter(|| fln_parse::partition_source_module(source))
+                .map_err(|error| EngineExecutionError::BatchCommand {
                     index: commands.len(),
                     error: Box::new(EngineExecutionError::Frontend(
                         DefinitionFrontendError::Parse(error),
                     )),
                     at: None,
-                }
-            })?;
+                })?;
             if !partitioned.imports.is_empty() {
                 return Err(EngineExecutionError::ImportsRequireResolver {
                     imports: partitioned.imports,
@@ -3653,9 +7072,15 @@ impl Engine {
                     resource: "definition command table",
                     requested,
                 })?;
+            if !commands.is_empty() && !partitioned.commands.is_empty() {
+                file_starts.push(commands.len());
+            }
+            if !partitioned.commands.is_empty() {
+                source_files.push((*source, None));
+            }
             commands.extend(partitioned.commands);
         }
-        self.execute_source_commands(commands, options, limits)
+        self.execute_source_commands(commands, options, limits, &file_starts, &source_files)
     }
 
     /// Execute an exact, caller-named closed source-module import graph.
@@ -3875,7 +7300,17 @@ impl Engine {
                 resource: "source command ownership table",
                 requested: command_count,
             })?;
+        let mut file_starts = Vec::new();
+        file_starts.try_reserve_exact(order.len()).map_err(|_| {
+            EngineExecutionError::AllocationFailure {
+                resource: "source module boundary table",
+                requested: order.len(),
+            }
+        })?;
         for &index in &order {
+            if !commands.is_empty() && !parsed[index].commands.is_empty() {
+                file_starts.push(commands.len());
+            }
             commands.extend(parsed[index].commands.iter().copied());
             command_owners.extend(std::iter::repeat_n(index, parsed[index].commands.len()));
         }
@@ -3889,13 +7324,33 @@ impl Engine {
                     executions: Vec::new(),
                     source_module_order: module_order,
                     source_evaluation_indices: Vec::new(),
+                    source_admissions: Vec::new(),
+                    source_execution_command_indices: Vec::new(),
                 },
                 command_count,
                 execution_command_indices: policy.allow_scratch_checks().then(Vec::new),
             }));
         }
-        if policy.allow_scratch_checks() {
-            let mixed = match self.execute_source_command_stream(commands, options, limits)? {
+        {
+            let mixed = match self.execute_source_command_stream(
+                commands,
+                options,
+                limits,
+                policy.allow_scratch_checks(),
+                &file_starts,
+                None,
+                None,
+                None,
+                EvaluationPresentation::Raw,
+                &order
+                    .iter()
+                    .filter(|index| !parsed[**index].commands.is_empty())
+                    .map(|index| (modules[*index].source, Some(modules[*index].name)))
+                    .collect::<Vec<_>>(),
+                None,
+                None,
+                true,
+            )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(inconclusive) => {
                     return Ok(Outcome::Inconclusive(inconclusive));
@@ -3927,10 +7382,14 @@ impl Engine {
                 })?;
             check_owners.resize(mixed.checks.len(), usize::MAX);
             for output in &mixed.outputs {
-                let SourceCommandOutput::Check {
+                let (SourceCommandOutput::Check {
                     command_index,
                     check_index,
-                } = output
+                }
+                | SourceCommandOutput::Example {
+                    command_index,
+                    check_index,
+                }) = output
                 else {
                     continue;
                 };
@@ -3962,48 +7421,55 @@ impl Engine {
                 &order,
                 SourceModuleVisibilitySubjects {
                     execution_owners: &execution_owners,
+                    command_owners: &command_owners,
                     completed: &mixed.batch,
                     check_owners: &check_owners,
                     checks: &mixed.checks,
                 },
                 limits.source_modules.max_dependency_presentations,
             )?;
+            // This presentation has no guard judge: refuse rather than print the guarded
+            // command's output as if no `#guard_msgs` were there.
+            if let Some(guard) = mixed.guards.first() {
+                return Err(EngineExecutionError::BatchCommand {
+                    index: guard.command_index,
+                    error: Box::new(EngineExecutionError::NotImplemented {
+                        feature: "`#guard_msgs` in a source module build",
+                    }),
+                    at: None,
+                });
+            }
+            if !mixed.traces.is_empty() {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "raw tactic traces in a source module build without a message channel",
+                });
+            }
             let SourceCommandBatchExecution {
                 mut batch,
                 command_count,
                 execution_command_indices,
+                final_file_base,
                 ..
             } = mixed;
+            if parsed[entry_index].commands.is_empty() {
+                batch.engine.environment =
+                    fln_elab::source::scope::simp::export::export_source_module(
+                        &final_file_base,
+                        &batch.engine.environment,
+                    )
+                    .map_err(|error| {
+                        EngineExecutionError::ScopeTransition {
+                            message: error.to_string(),
+                        }
+                    })?;
+                batch.result_logical_root = batch.engine.logical_root(options);
+            }
             batch.source_module_order = module_order;
-            return Ok(Outcome::Complete(PlannedSourceModuleExecution {
+            Ok(Outcome::Complete(PlannedSourceModuleExecution {
                 batch,
                 command_count,
                 execution_command_indices: Some(execution_command_indices),
-            }));
-        }
-        match self.execute_source_commands(commands, options, limits)? {
-            Outcome::Complete(mut completed) => {
-                verify_source_module_visibility(
-                    modules,
-                    &dependencies,
-                    &order,
-                    SourceModuleVisibilitySubjects {
-                        execution_owners: &command_owners,
-                        completed: &completed,
-                        check_owners: &[],
-                        checks: &[],
-                    },
-                    limits.source_modules.max_dependency_presentations,
-                )?;
-                completed.source_module_order = module_order;
-                Ok(Outcome::Complete(PlannedSourceModuleExecution {
-                    batch: completed,
-                    command_count,
-                    execution_command_indices: None,
-                }))
-            }
-            Outcome::Inconclusive(inconclusive) => Ok(Outcome::Inconclusive(inconclusive)),
-            Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
+            }))
         }
     }
 
@@ -4012,63 +7478,48 @@ impl Engine {
         commands: Vec<(fln_parse::BytePos, &[u8])>,
         options: &KVMap,
         limits: EngineExecutionLimits,
+        file_starts: &[usize],
+        source_files: &[(&[u8], Option<&Name>)],
     ) -> Result<Outcome<DefinitionBatchExecution>, EngineExecutionError> {
-        let command_count = commands.len();
-        let mut evaluation_indices = Vec::new();
-        let outcome = self.execute_batch(command_count, options, |engine, index| {
-            let (original_offset, source) = commands[index];
-            let parsed = fln_parse::parse_source_command(source)
-                .map_err(|error| error.with_original_offset(original_offset))
-                .map_err(DefinitionFrontendError::Parse)
-                .map_err(EngineExecutionError::Frontend)?;
-            let declaration = match parsed.kind() {
-                fln_parse::SourceCommandKind::Evaluation => {
-                    let requested = evaluation_indices.len().checked_add(1).ok_or(
-                        EngineExecutionError::AllocationFailure {
-                            resource: "source evaluation command index table",
-                            requested: usize::MAX,
-                        },
-                    )?;
-                    evaluation_indices.try_reserve(1).map_err(|_| {
-                        EngineExecutionError::AllocationFailure {
-                            resource: "source evaluation command index table",
-                            requested,
-                        }
-                    })?;
-                    evaluation_indices.push(index);
-                    let name = fresh_generated_command_name(engine.environment(), index)?;
-                    fln_elab::elaborate_evaluation_in_with_budget(
-                        parsed.syntax(),
-                        name,
-                        engine.environment(),
-                        limits.kernel,
-                    )
-                    .map_err(DefinitionFrontendError::Elaborate)
-                    .map_err(EngineExecutionError::Frontend)?
-                }
-                fln_parse::SourceCommandKind::Definition => {
-                    fln_elab::elaborate_definition_in_with_budget(
-                        parsed.syntax(),
-                        engine.environment(),
-                        limits.kernel,
-                    )
-                    .map_err(DefinitionFrontendError::Elaborate)
-                    .map_err(EngineExecutionError::Frontend)?
-                }
-                fln_parse::SourceCommandKind::Check => {
-                    return Err(EngineExecutionError::StandaloneCheckRequired);
-                }
-            };
-            engine.execute_definition(declaration, options, limits)
-        })?;
-        Ok(match outcome {
-            Outcome::Complete(mut completed) => {
-                completed.source_evaluation_indices = evaluation_indices;
-                Outcome::Complete(completed)
-            }
-            Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
-            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
-        })
+        Ok(
+            match self.execute_source_command_stream(
+                commands,
+                options,
+                limits,
+                false,
+                file_starts,
+                None,
+                None,
+                None,
+                EvaluationPresentation::Raw,
+                source_files,
+                None,
+                None,
+                true,
+            )? {
+                // This door returns no per-command outputs, so nothing could judge a guard:
+                // refuse rather than run the guarded command unjudged.
+                Outcome::Complete(completed) => match completed.guards.first() {
+                    Some(guard) => {
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: guard.command_index,
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` outside the `lean` front door",
+                            }),
+                            at: None,
+                        });
+                    }
+                    None if completed.traces.is_empty() => Outcome::Complete(completed.batch),
+                    None => {
+                        return Err(EngineExecutionError::NotImplemented {
+                            feature: "raw tactic traces without a command output channel",
+                        });
+                    }
+                },
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            },
+        )
     }
 
     /// Execute a nonempty sequence of already-elaborated definitions atomically.
@@ -4085,7 +7536,10 @@ impl Engine {
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionBatchExecution>, EngineExecutionError> {
         self.execute_batch(declarations.len(), options, |engine, index| {
-            engine.execute_definition(declarations[index].clone(), options, limits)
+            (
+                None,
+                engine.execute_definition(declarations[index].clone(), options, limits),
+            )
         })
     }
 
@@ -4096,7 +7550,13 @@ impl Engine {
         mut execute: F,
     ) -> Result<Outcome<DefinitionBatchExecution>, EngineExecutionError>
     where
-        F: FnMut(&Engine, usize) -> Result<Outcome<DefinitionExecution>, EngineExecutionError>,
+        F: FnMut(
+            &Engine,
+            usize,
+        ) -> (
+            Option<fln_parse::BytePos>,
+            Result<Outcome<DefinitionExecution>, EngineExecutionError>,
+        ),
     {
         if command_count == 0 {
             return Err(EngineExecutionError::EmptyBatch);
@@ -4111,7 +7571,8 @@ impl Engine {
         let base_logical_root = self.logical_root(options);
         let mut engine = self.clone();
         for index in 0..command_count {
-            let execution = match execute(&engine, index) {
+            let (source_offset, result) = execute(&engine, index);
+            let execution = match result {
                 Ok(Outcome::Complete(execution)) => execution,
                 Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
                 Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
@@ -4119,7 +7580,7 @@ impl Engine {
                     return Err(EngineExecutionError::BatchCommand {
                         index,
                         error: Box::new(error),
-                        at: None,
+                        at: source_offset,
                     });
                 }
             };
@@ -4134,6 +7595,8 @@ impl Engine {
             executions,
             source_module_order: Vec::new(),
             source_evaluation_indices: Vec::new(),
+            source_admissions: Vec::new(),
+            source_execution_command_indices: Vec::new(),
         }))
     }
 
@@ -4165,8 +7628,105 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        let expression = match &declaration {
-            Declaration::Defn(definition) => definition.value.clone(),
+        self.execute_definition_entry(
+            declaration,
+            options,
+            limits,
+            source_evaluation::Entry::Value,
+        )
+    }
+
+    fn execute_definition_entry(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        entry: source_evaluation::Entry,
+    ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
+        self.execute_definition_entry_with_helpers(declaration, &[], options, limits, entry)
+    }
+
+    fn execute_definition_entry_with_helpers(
+        &self,
+        declaration: Declaration,
+        helpers: &[Declaration],
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        entry: source_evaluation::Entry,
+    ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
+        let prepared = match self.prepare_definition_entry_with_helpers(
+            declaration,
+            helpers,
+            options,
+            limits,
+            entry,
+        )? {
+            Outcome::Complete(prepared) => prepared,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let PreparedDefinition {
+            admission,
+            runtime_type,
+            io_result_types,
+            fir,
+            runtime_root,
+            computed_family: _,
+        } = prepared;
+        // Optimization may change cost, never whether the program lowers.
+        let lowered = fln_comp::fir::optimize(&fir, limits.ingress.fir)
+            .ok()
+            .and_then(|optimized| fln_comp::fir::lower_to_flbc(&optimized).ok())
+            .map_or_else(|| fln_comp::fir::lower_to_flbc(&fir), Ok)
+            .map_err(EngineExecutionError::Lowering)?;
+        let lowered = fln_comp::flbc::insert_ownership(&lowered, limits.ownership)
+            .map_err(LoweringError::OwnershipInsertion)
+            .map_err(EngineExecutionError::Lowering)?
+            .into_program();
+        let flbc_artifact = fln_comp::flbc::encode_canonical(&lowered, limits.flbc_codec)
+            .map_err(EngineExecutionError::Codec)?;
+        let executable = fln_comp::flbc::decode_canonical(&flbc_artifact, limits.flbc_codec)
+            .map_err(EngineExecutionError::Codec)?;
+        let cache_context = ExecutionCacheContext::new(
+            ContentRoot::new(runtime_root.0.0),
+            source_run_build_profile().0,
+            self.mode,
+        );
+        let exit = match execute_golem_cached(&executable, options, limits.vm, cache_context) {
+            Outcome::Complete(exit) => exit,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        Ok(Outcome::Complete(DefinitionExecution {
+            engine: admission.engine,
+            declaration: admission.declaration,
+            runtime_type,
+            io_result_types,
+            evaluation_presentation: None,
+            evaluation_output: None,
+            io_stdout: None,
+            base_logical_root: admission.base_logical_root,
+            result_logical_root: admission.result_logical_root,
+            flbc_artifact,
+            exit,
+            checker: admission.checker,
+            evaluation_auxiliaries: Vec::new(),
+            local_functions: admission.admissions.into_iter().skip(1).collect(),
+        }))
+    }
+
+    fn prepare_definition_entry_with_helpers(
+        &self,
+        declaration: Declaration,
+        helpers: &[Declaration],
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+        entry: source_evaluation::Entry,
+    ) -> Result<Outcome<PreparedDefinition>, EngineExecutionError> {
+        let (expression, declared_type) = match &declaration {
+            Declaration::Defn(definition) => {
+                (definition.value.clone(), definition.base.type_.clone())
+            }
             Declaration::Axiom(_) => {
                 return Err(EngineExecutionError::UnsupportedDeclaration { kind: "axiom" });
             }
@@ -4201,42 +7761,190 @@ impl Engine {
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
 
-        let catalog = executable_dependencies(&self.environment, &expression, limits.ingress)
-            .map_err(EngineExecutionError::Ingress)?;
-        let local_lambda = executable_lambda(&admission.declaration, limits.ingress)
-            .map_err(EngineExecutionError::Ingress)?;
-        let lambdas = local_lambda.as_slice();
-        let ingress = fln_comp::ingress::lower_closed_expr_with_scalar_constructors_and_lambdas(
-            &expression,
-            &catalog.scalar_constructors,
-            &catalog.intrinsics,
-            &[],
-            &catalog.functions,
-            lambdas,
-            limits.ingress,
-        )
-        .map_err(EngineExecutionError::Ingress)?;
-        let lowered =
-            fln_comp::fir::lower_to_flbc(ingress.fir()).map_err(EngineExecutionError::Lowering)?;
-        let flbc_artifact = fln_comp::flbc::encode_canonical(&lowered, limits.flbc_codec)
-            .map_err(EngineExecutionError::Codec)?;
-        let executable = fln_comp::flbc::decode_canonical(&flbc_artifact, limits.flbc_codec)
-            .map_err(EngineExecutionError::Codec)?;
-        let exit = match execute_golem_with_options(&executable, options, limits.vm) {
-            Outcome::Complete(exit) => exit,
+        // Check every generated helper BEFORE running any body. A bad helper
+        // cannot turn a rejected source command into observable IO effects.
+        let admission = match self.finish_local_function_admission(
+            admission,
+            helpers,
+            options,
+            limits.admission(),
+        )? {
+            Outcome::Complete(admission) => admission,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        Ok(Outcome::Complete(DefinitionExecution {
-            engine: admission.engine,
-            declaration: admission.declaration,
-            base_logical_root: admission.base_logical_root,
-            result_logical_root: admission.result_logical_root,
-            flbc_artifact,
-            exit,
-            checker: admission.checker,
+        // Structural and well-founded definitions carry their executable
+        // companions as helpers. The pin compiles the pre-definition,
+        // `f._unsafe_rec`, rather than the logical recursor or fixpoint.
+        // Compile that separately checked companion body instead.
+        let companion = match &admission.declaration {
+            Declaration::Defn(definition) if definition.safety == DefinitionSafety::Safe => {
+                let name = Name::str(definition.base.name.clone(), "_unsafe_rec");
+                helpers.iter().find_map(|helper| match helper {
+                    Declaration::Mutual(members)
+                        if members.len() == 1
+                            && members[0].base.name == name
+                            && members[0].safety == DefinitionSafety::Partial
+                            && members[0].base.type_ == definition.base.type_ =>
+                    {
+                        Some(members[0].value.clone())
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        let expression = companion.clone().unwrap_or(expression);
+        // An unsafe recursive definition is its own executable body. Its
+        // recursive constant exists only in the checked successor, unlike a
+        // safe source definition's already-admitted executable companion.
+        // Never use an unchecked header to make the compiler accept the call.
+        // A companion body names itself, so it is compiled where both checkers
+        // have admitted it.
+        let executable_engine = if companion.is_some()
+            || matches!(&admission.declaration,
+            Declaration::Defn(definition) if definition.safety == DefinitionSafety::Unsafe)
+        {
+            &admission.engine
+        } else {
+            self
+        };
+        let runtime = executable_engine
+            .runtime_environment(limits.ingress)
+            .map_err(EngineExecutionError::Ingress)?;
+        let executable_environment = &runtime.environment;
+        // Ordinary safe entries compile against the predecessor, so their
+        // newly admitted name is not part of the overlay above. It still must
+        // not replace a private imported implementation that source lookup
+        // deliberately cannot see. Successor-based entries are checked by the
+        // overlay itself before reaching this point.
+        if let Declaration::Defn(definition) = &admission.declaration
+            && !executable_engine
+                .environment()
+                .contains(&definition.base.name)
+            && executable_environment.contains(&definition.base.name)
+        {
+            return Err(EngineExecutionError::Ingress(
+                IngressError::UnsupportedNode {
+                    kind: "local declaration collides with a private runtime import",
+                },
+            ));
+        }
+        let runtime_root = executable_environment.logical_root(options);
+        let mut preparation = runtime::Preparation::new(executable_environment, limits.ingress)
+            .with_kernel_budget(limits.kernel)
+            .with_executable_opaques(&runtime.executable_opaques)
+            .with_runtime_initializers(&runtime.runtime_initializers);
+        let evaluated = match entry {
+            source_evaluation::Entry::Value | source_evaluation::Entry::SourceValue => None,
+            source_evaluation::Entry::Evaluation => preparation
+                .evaluation_entry(&expression, &declared_type)
+                .map_err(EngineExecutionError::Ingress)?,
+        };
+        let (expression, declared_type, io_result_types) = match evaluated {
+            Some((expression, type_, types)) => (expression, type_, Some(types)),
+            None => (expression, declared_type, None),
+        };
+        // This view belongs only to the source IR compiler. Ordinary value/IO
+        // preparation retains static motive and record-type metadata. Proofs
+        // are classified in the original admitted contexts before this view
+        // changes any type-valued source parameter to an inert runtime slot.
+        let source_view = if matches!(entry, source_evaluation::Entry::SourceValue) {
+            preparation
+                .source_value_view(&expression, &declared_type)
+                .map_err(EngineExecutionError::Ingress)?
+        } else {
+            None
+        };
+        // Closure signature preparation must inspect the same executable body
+        // as expression preparation. Even without static type slots, a checked
+        // companion can replace a logical fixpoint that has no executable body.
+        // This private view never changes the admitted logical declaration.
+        let source_declaration = (companion.is_some() || source_view.is_some()).then(|| {
+            let (value, type_) = source_view
+                .as_ref()
+                .map_or((&expression, &declared_type), |(value, type_)| {
+                    (value, type_)
+                });
+            let mut declaration = admission.declaration.clone();
+            if let Declaration::Defn(definition) = &mut declaration {
+                definition.base.type_ = type_.clone();
+                definition.value = value.clone();
+            }
+            declaration
+        });
+        let (expression, declared_type) = source_view.unwrap_or((expression, declared_type));
+        let runtime_type = preparation
+            .normalize_type(&declared_type)
+            .map_err(EngineExecutionError::Ingress)?;
+        let computed_family = if matches!(entry, source_evaluation::Entry::SourceValue) {
+            preparation
+                .track_source_abi_computed_fields(&runtime_type)
+                .map_err(EngineExecutionError::Ingress)?
+        } else {
+            None
+        };
+        let root_result = preparation.root_result(&runtime_type);
+        let expression = preparation
+            .expression_at_type(&expression, Some(declared_type.clone()))
+            .map_err(EngineExecutionError::Ingress)?;
+        let mut catalog = executable_dependencies(
+            executable_environment,
+            &expression,
+            limits.ingress,
+            &mut preparation,
+        )
+        .map_err(EngineExecutionError::Ingress)?;
+        let local_lambda = executable_lambda(
+            source_declaration
+                .as_ref()
+                .unwrap_or(&admission.declaration),
+            &expression,
+            &mut preparation,
+        )
+        .map_err(EngineExecutionError::Ingress)?;
+        if let Some(lambda) = local_lambda {
+            preparation.lambdas.push(lambda);
+        }
+        preparation
+            .refine_expression_captures(&expression)
+            .map_err(EngineExecutionError::Ingress)?;
+        let interfaces = preparation
+            .finalize_callables(&mut catalog.functions, &mut catalog.intrinsics)
+            .map_err(EngineExecutionError::Ingress)?;
+        let ingress = fln_comp::ingress::lower_closed_expr_at_result(
+            &expression,
+            &catalog.scalar_constructors,
+            &catalog.intrinsics,
+            &preparation.constructors,
+            preparation.callables(&catalog.functions),
+            &interfaces,
+            root_result,
+            limits.ingress,
+        )
+        .map_err(EngineExecutionError::Ingress)?;
+        Ok(Outcome::Complete(PreparedDefinition {
+            admission,
+            runtime_type,
+            io_result_types,
+            fir: ingress.into_fir(),
+            runtime_root,
+            computed_family,
         }))
     }
+}
+
+struct PreparedDefinition {
+    admission: SourceDeclarationAdmission,
+    runtime_type: Expr,
+    io_result_types: Option<source_evaluation::IoResultTypes>,
+    fir: fln_comp::fir::ValidatedProgram,
+    runtime_root: LogicalRoot,
+    /// A validated computed representation reached by the source ABI itself.
+    /// Private cached values use the compiler's ordinary boxed data layouts;
+    /// their logical or physical representation must not cross this interface.
+    /// Boxed value execution does not use this source-export capability guard.
+    computed_family: Option<Name>,
 }
 
 /// Execute a validated FLBC program on the Golem VM with the given option map
@@ -4262,666 +7970,42 @@ pub fn execute_golem_with_options(
     )
 }
 
-fn declaration_kind(declaration: &Declaration) -> &'static str {
-    match declaration {
-        Declaration::Axiom(_) => "axiom",
-        Declaration::Defn(_) => "definition",
-        Declaration::Thm(_) => "theorem",
-        Declaration::Opaque(_) => "opaque",
-        Declaration::Mutual(_) => "mutual block",
-        Declaration::Inductive(_) => "inductive block",
-        Declaration::Quotient(_) => "quotient initialization",
-    }
-}
+/// Dispatch-cache slots for one engine-compiled program run.
+///
+/// The cache is direct-mapped by call site and holds only immutable validation
+/// metadata, so this bounds its memory, not what can execute.
+const ENGINE_INLINE_CACHE_SLOTS: usize = 4096;
 
-#[derive(Debug)]
-struct CheckerReview {
-    council: Council,
-    agreement: Option<CheckerAgreement>,
-    successor_environment: Option<CheckerConstantEnvironment>,
-}
+/// What one `#eval` action may write under the `lean` presentation, which holds the bytes
+/// until the door prints them at the command's position: that door's own output bound.
+const LEAN_EVALUATION_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
-impl CheckerReview {
-    fn from_seat(
-        verdict: SeatVerdict,
-        agreement: Option<CheckerAgreement>,
-        successor_environment: Option<CheckerConstantEnvironment>,
-    ) -> Self {
-        Self {
-            council: Council::of(vec![Seat::new(
-                "fln-checker",
-                SeatOrigin::IndependentImplementation,
-                SeatBounds::not_established(
-                    "fln-checker uses an independent structural budget taxonomy",
-                ),
-                verdict,
-            )]),
-            agreement,
-            successor_environment,
-        }
-    }
-
-    fn no_answer(reason: String) -> Self {
-        Self::from_seat(SeatVerdict::NoAnswer { reason }, None, None)
-    }
-}
-
-fn decode_checker_name(name: &Name, budget: CheckerDecodeBudget) -> Result<CheckerName, String> {
-    match checker_decode_name(&name.to_canonical_bytes(), budget) {
-        CheckerDecodeOutcome::Complete(Ok(name)) => Ok(name),
-        CheckerDecodeOutcome::Complete(Err(malformed)) => {
-            Err(format!("canonical name decode failed: {malformed:?}"))
-        }
-        CheckerDecodeOutcome::Inconclusive(stop) => {
-            Err(format!("canonical name decode did not finish: {stop:?}"))
-        }
-    }
-}
-
-fn decode_checker_expr(
-    expression: &Expr,
-    budget: CheckerDecodeBudget,
-) -> Result<CheckerExpr, String> {
-    match checker_decode_expr(&expression.to_canonical_bytes(), budget) {
-        CheckerDecodeOutcome::Complete(Ok(expression)) => Ok(expression),
-        CheckerDecodeOutcome::Complete(Err(malformed)) => {
-            Err(format!("canonical expression decode failed: {malformed:?}"))
-        }
-        CheckerDecodeOutcome::Inconclusive(stop) => Err(format!(
-            "canonical expression decode did not finish: {stop:?}"
-        )),
-    }
-}
-
-fn decode_checker_names(
-    names: &[Name],
-    budget: CheckerDecodeBudget,
-) -> Result<Vec<CheckerName>, String> {
-    let mut decoded = Vec::new();
-    decoded
-        .try_reserve_exact(names.len())
-        .map_err(|_| format!("could not reserve {} checker names", names.len()))?;
-    for name in names {
-        decoded.push(decode_checker_name(name, budget)?);
-    }
-    Ok(decoded)
-}
-
-fn checker_constant_safety(is_unsafe: bool) -> CheckerConstantSafety {
-    if is_unsafe {
-        CheckerConstantSafety::Unsafe
-    } else {
-        CheckerConstantSafety::Safe
-    }
-}
-
-fn checker_entry(
-    info: &ConstantInfo,
-    budget: CheckerDecodeBudget,
-) -> Result<CheckerConstantEntry, String> {
-    let base = info.constant_val();
-    let name = decode_checker_name(&base.name, budget)?;
-    let level_parameters = decode_checker_names(&base.level_params, budget)?;
-    let type_ = decode_checker_expr(&base.type_, budget)?;
-    let declaration = match info {
-        ConstantInfo::Axiom(value) => CheckerConstantDeclaration::header(
-            level_parameters,
-            type_,
-            CheckerConstantKind::Axiom,
-            checker_constant_safety(value.is_unsafe),
-        ),
-        ConstantInfo::Defn(value) => {
-            let hint = match value.hints {
-                ReducibilityHints::Opaque => CheckerReducibilityHint::Opaque,
-                ReducibilityHints::Abbrev => CheckerReducibilityHint::Abbrev,
-                ReducibilityHints::Regular(height) => CheckerReducibilityHint::Regular(height),
-            };
-            let safety = match value.safety {
-                DefinitionSafety::Unsafe => CheckerDefinitionSafety::Unsafe,
-                DefinitionSafety::Safe => CheckerDefinitionSafety::Safe,
-                DefinitionSafety::Partial => CheckerDefinitionSafety::Partial,
-            };
-            let body = CheckerDefinitionBody::new(
-                decode_checker_expr(&value.value, budget)?,
-                hint,
-                safety,
-                decode_checker_names(&value.all, budget)?,
-            );
-            CheckerConstantDeclaration::definition(
-                level_parameters,
-                type_,
-                checker_constant_safety(matches!(value.safety, DefinitionSafety::Unsafe)),
-                body,
-            )
-        }
-        ConstantInfo::Thm(value) => CheckerConstantDeclaration::theorem(
-            level_parameters,
-            type_,
-            decode_checker_expr(&value.value, budget)?,
-            decode_checker_names(&value.all, budget)?,
-        ),
-        ConstantInfo::Opaque(value) => CheckerConstantDeclaration::opaque(
-            level_parameters,
-            type_,
-            checker_constant_safety(value.is_unsafe),
-            decode_checker_expr(&value.value, budget)?,
-            decode_checker_names(&value.all, budget)?,
-        ),
-        ConstantInfo::Quot(value) => {
-            let kind = match value.kind {
-                QuotKind::Type => CheckerQuotientKind::Type,
-                QuotKind::Ctor => CheckerQuotientKind::Constructor,
-                QuotKind::Lift => CheckerQuotientKind::Lift,
-                QuotKind::Ind => CheckerQuotientKind::Induction,
-            };
-            CheckerConstantDeclaration::quotient(level_parameters, type_, kind)
-        }
-        ConstantInfo::Induct(value) => CheckerConstantDeclaration::inductive(
-            level_parameters,
-            type_,
-            checker_constant_safety(value.is_unsafe),
-            CheckerInductiveDeclaration::new(
-                value.num_params,
-                value.num_indices,
-                decode_checker_names(&value.all, budget)?,
-                decode_checker_names(&value.ctors, budget)?,
-                value.num_nested,
-                value.is_rec,
-                value.is_reflexive,
-            ),
-        ),
-        ConstantInfo::Ctor(value) => CheckerConstantDeclaration::constructor(
-            level_parameters,
-            type_,
-            checker_constant_safety(value.is_unsafe),
-            CheckerConstructorDeclaration::new(
-                decode_checker_name(&value.induct, budget)?,
-                value.cidx,
-                value.num_params,
-                value.num_fields,
-            ),
-        ),
-        ConstantInfo::Rec(value) => {
-            let mut rules = Vec::new();
-            rules.try_reserve_exact(value.rules.len()).map_err(|_| {
-                format!(
-                    "could not reserve {} checker recursor rules",
-                    value.rules.len()
-                )
-            })?;
-            for rule in &value.rules {
-                rules.push(CheckerRecursorRule::new(
-                    decode_checker_name(&rule.ctor, budget)?,
-                    rule.nfields,
-                    decode_checker_expr(&rule.rhs, budget)?,
-                ));
-            }
-            CheckerConstantDeclaration::recursor(
-                level_parameters,
-                type_,
-                checker_constant_safety(value.is_unsafe),
-                CheckerRecursorDeclaration::new(
-                    decode_checker_names(&value.all, budget)?,
-                    value.num_params,
-                    value.num_indices,
-                    value.num_motives,
-                    value.num_minors,
-                    rules,
-                    value.k,
-                ),
-            )
-        }
+/// Execute an engine-compiled program through Golem's inline caches.
+///
+/// [`execute_golem_with_options`] is the uncached semantic path. Without a
+/// cache every intrinsic call scans the whole generated extern census for its
+/// row and parses that row's ownership contract again; the cache resolves each
+/// call site once. The cache lives for this one run and is keyed by the
+/// program, the environment it was admitted in, the build profile and the mode,
+/// so it can only change how fast the VM answers, never what it answers. If
+/// the cache cannot be allocated the run proceeds uncached.
+fn execute_golem_cached(
+    executable: &ValidatedProgram,
+    options: &KVMap,
+    limits: VmExecutionLimits,
+    cache_context: ExecutionCacheContext,
+) -> Outcome<VmExit> {
+    let Ok(mut caches) = InlineCaches::try_new(ENGINE_INLINE_CACHE_SLOTS) else {
+        return execute_golem_with_options(executable, options, limits);
     };
-    Ok(CheckerConstantEntry::new(name, declaration))
-}
-
-fn checker_environment(
-    environment: &Environment,
-    limits: CheckerExecutionLimits,
-) -> Result<CheckerConstantEnvironment, String> {
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(environment.len())
-        .map_err(|_| format!("could not reserve {} checker constants", environment.len()))?;
-    for (_, info) in environment.constants() {
-        entries.push(checker_entry(info, limits.decode)?);
-    }
-    match CheckerConstantEnvironment::build(entries, limits.environment) {
-        CheckerEnvironmentOutcome::Complete { environment, .. } => Ok(environment),
-        CheckerEnvironmentOutcome::Refused { refusal, .. } => Err(format!(
-            "checker environment refused its projection: {refusal:?}"
-        )),
-        CheckerEnvironmentOutcome::Inconclusive(stop) => Err(format!(
-            "checker environment projection did not finish: {stop:?}"
-        )),
-        CheckerEnvironmentOutcome::InternalFault { fault, .. } => Err(format!(
-            "checker environment projection hit an internal fault: {fault:?}"
-        )),
-    }
-}
-
-fn review_mutual_with_independent_checker(
-    environment: &Environment,
-    retained_environment: Option<&CheckerConstantEnvironment>,
-    definitions: &[DefinitionVal],
-    limits: CheckerExecutionLimits,
-) -> CheckerReview {
-    let mut candidates = Vec::new();
-    if candidates.try_reserve_exact(definitions.len()).is_err() {
-        return CheckerReview::no_answer(format!(
-            "could not reserve {} checker mutual-block members",
-            definitions.len()
-        ));
-    }
-    for (index, definition) in definitions.iter().enumerate() {
-        match checker_entry(&ConstantInfo::Defn(definition.clone()), limits.decode) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "mutual-block member {index} projection into fln-checker failed: {detail}"
-                ));
-            }
-        }
-    }
-
-    let environment = match retained_environment {
-        Some(environment) => environment.clone(),
-        None => match checker_environment(environment, limits) {
-            Ok(environment) => environment,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ));
-            }
-        },
-    };
-
-    match fln_checker::admit::admit_block(&environment, &candidates, limits.admission) {
-        CheckerBlockVerdict::Admitted(admission) => {
-            let agreement = CheckerAgreement {
-                schema: admission.schema(),
-                ground: admission.ground(),
-            };
-            let mut successor = environment;
-            for candidate in candidates {
-                let member = candidate.name().clone();
-                match successor.extend(candidate, limits.environment) {
-                    CheckerEnvironmentOutcome::Complete {
-                        environment: extended,
-                        ..
-                    } => successor = extended,
-                    CheckerEnvironmentOutcome::Refused { refusal, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker refused mutual member {member:?} retention: {refusal:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::Inconclusive(stop) => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker could not retain mutual member {member:?}: {stop:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::InternalFault { fault, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker hit an internal fault while retaining mutual member \
-                             {member:?}: {fault:?}"
-                        ));
-                    }
-                }
-            }
-            CheckerReview::from_seat(SeatVerdict::Agrees, Some(agreement), Some(successor))
-        }
-        CheckerBlockVerdict::Rejected(rejection) => CheckerReview::from_seat(
-            SeatVerdict::Disagrees {
-                detail: format!("fln-checker rejected the mutual block: {rejection:?}"),
-            },
-            None,
-            None,
-        ),
-        CheckerBlockVerdict::MemberRejected { member, rejection } => CheckerReview::from_seat(
-            SeatVerdict::Disagrees {
-                detail: format!("fln-checker rejected mutual member {member:?}: {rejection:?}"),
-            },
-            None,
-            None,
-        ),
-        CheckerBlockVerdict::MemberDeferred { member, deferred } => CheckerReview::no_answer(
-            format!("fln-checker deferred mutual member {member:?}: {deferred:?}"),
-        ),
-        CheckerBlockVerdict::MemberInconclusive { member, stop } => CheckerReview::no_answer(
-            format!("fln-checker exhausted or was cancelled on mutual member {member:?}: {stop:?}"),
-        ),
-        CheckerBlockVerdict::MemberFault { member, fault } => CheckerReview::no_answer(format!(
-            "fln-checker hit an internal fault on mutual member {member:?}: {fault:?}"
-        )),
-    }
-}
-
-fn review_quotient_with_independent_checker(
-    environment: &Environment,
-    retained_environment: Option<&CheckerConstantEnvironment>,
-    declarations: &[QuotVal],
-    limits: CheckerExecutionLimits,
-) -> CheckerReview {
-    let mut candidates = Vec::new();
-    if candidates.try_reserve_exact(declarations.len()).is_err() {
-        return CheckerReview::no_answer(format!(
-            "could not reserve {} checker quotient members",
-            declarations.len()
-        ));
-    }
-    for (index, declaration) in declarations.iter().enumerate() {
-        match checker_entry(&ConstantInfo::Quot(declaration.clone()), limits.decode) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "quotient member {index} projection into fln-checker failed: {detail}"
-                ));
-            }
-        }
-    }
-
-    let environment = match retained_environment {
-        Some(environment) => environment.clone(),
-        None => match checker_environment(environment, limits) {
-            Ok(environment) => environment,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ));
-            }
-        },
-    };
-
-    match fln_checker::admit::admit_quotient(&environment, &candidates, limits.admission) {
-        CheckerQuotientVerdict::Admitted(admission) => {
-            let agreement = CheckerAgreement {
-                schema: admission.schema(),
-                ground: admission.ground(),
-            };
-            let mut successor = environment;
-            for candidate in candidates {
-                let member = candidate.name().clone();
-                match successor.extend(candidate, limits.environment) {
-                    CheckerEnvironmentOutcome::Complete {
-                        environment: extended,
-                        ..
-                    } => successor = extended,
-                    CheckerEnvironmentOutcome::Refused { refusal, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker refused quotient member {member:?} retention: {refusal:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::Inconclusive(stop) => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker could not retain quotient member {member:?}: {stop:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::InternalFault { fault, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker faulted while retaining quotient member {member:?}: \
-                             {fault:?}"
-                        ));
-                    }
-                }
-            }
-            CheckerReview::from_seat(SeatVerdict::Agrees, Some(agreement), Some(successor))
-        }
-        CheckerQuotientVerdict::Rejected(rejection) => CheckerReview::from_seat(
-            SeatVerdict::Disagrees {
-                detail: format!("fln-checker rejected quotient initialization: {rejection:?}"),
-            },
-            None,
-            None,
-        ),
-        CheckerQuotientVerdict::Inconclusive(stop) => CheckerReview::no_answer(format!(
-            "fln-checker exhausted or was cancelled during quotient initialization: {stop:?}"
-        )),
-        CheckerQuotientVerdict::InternalFault(fault) => CheckerReview::no_answer(format!(
-            "fln-checker faulted during quotient initialization: {fault:?}"
-        )),
-    }
-}
-
-fn review_inductive_with_independent_checker(
-    environment: &Environment,
-    retained_environment: Option<&CheckerConstantEnvironment>,
-    block: &fln_kernel::InductiveBlock,
-    limits: CheckerExecutionLimits,
-) -> CheckerReview {
-    let member_count = block
-        .types
-        .len()
-        .saturating_add(block.ctors.len())
-        .saturating_add(block.recursors.len());
-    let mut candidates = Vec::new();
-    if candidates.try_reserve_exact(member_count).is_err() {
-        return CheckerReview::no_answer(format!(
-            "could not reserve {member_count} checker inductive-block members"
-        ));
-    }
-    for declaration in &block.types {
-        match checker_entry(&ConstantInfo::Induct(declaration.clone()), limits.decode) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "inductive type projection into fln-checker failed: {detail}"
-                ));
-            }
-        }
-    }
-    for declaration in &block.ctors {
-        match checker_entry(&ConstantInfo::Ctor(declaration.clone()), limits.decode) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "constructor projection into fln-checker failed: {detail}"
-                ));
-            }
-        }
-    }
-    for declaration in &block.recursors {
-        match checker_entry(&ConstantInfo::Rec(declaration.clone()), limits.decode) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "recursor projection into fln-checker failed: {detail}"
-                ));
-            }
-        }
-    }
-
-    let environment = match retained_environment {
-        Some(environment) => environment.clone(),
-        None => match checker_environment(environment, limits) {
-            Ok(environment) => environment,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ));
-            }
-        },
-    };
-
-    match fln_checker::admit::admit_inductive(
-        &environment,
-        &candidates,
-        limits.admission,
-        limits.environment,
-    ) {
-        CheckerInductiveVerdict::Admitted(admission) => {
-            let agreement = CheckerAgreement {
-                schema: admission.schema(),
-                ground: admission.ground(),
-            };
-            let mut successor = environment;
-            for candidate in candidates {
-                let member = candidate.name().clone();
-                match successor.extend(candidate, limits.environment) {
-                    CheckerEnvironmentOutcome::Complete {
-                        environment: extended,
-                        ..
-                    } => successor = extended,
-                    CheckerEnvironmentOutcome::Refused { refusal, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker refused inductive member {member:?} retention: {refusal:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::Inconclusive(stop) => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker could not retain inductive member {member:?}: {stop:?}"
-                        ));
-                    }
-                    CheckerEnvironmentOutcome::InternalFault { fault, .. } => {
-                        return CheckerReview::no_answer(format!(
-                            "fln-checker faulted while retaining inductive member {member:?}: \
-                             {fault:?}"
-                        ));
-                    }
-                }
-            }
-            CheckerReview::from_seat(SeatVerdict::Agrees, Some(agreement), Some(successor))
-        }
-        CheckerInductiveVerdict::Rejected(rejection) => CheckerReview::from_seat(
-            SeatVerdict::Disagrees {
-                detail: format!("fln-checker rejected the inductive block: {rejection:?}"),
-            },
-            None,
-            None,
-        ),
-        CheckerInductiveVerdict::Deferred(limit) => {
-            let names = block
-                .types
-                .iter()
-                .map(|inductive| inductive.base.name.to_display_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            CheckerReview::no_answer(format!(
-                "fln-checker does not yet decide this inductive shape of [{names}]: {limit:?}"
-            ))
-        }
-        CheckerInductiveVerdict::Inconclusive(stop) => CheckerReview::no_answer(format!(
-            "fln-checker exhausted or was cancelled during inductive admission: {stop:?}"
-        )),
-        CheckerInductiveVerdict::InternalFault(fault) => CheckerReview::no_answer(format!(
-            "fln-checker faulted during inductive admission: {fault:?}"
-        )),
-    }
-}
-
-fn review_with_independent_checker(
-    environment: &Environment,
-    retained_environment: Option<&CheckerConstantEnvironment>,
-    declaration: &Declaration,
-    limits: CheckerExecutionLimits,
-) -> CheckerReview {
-    if let Declaration::Mutual(definitions) = declaration {
-        return review_mutual_with_independent_checker(
-            environment,
-            retained_environment,
-            definitions,
-            limits,
-        );
-    }
-    if let Declaration::Quotient(declarations) = declaration {
-        return review_quotient_with_independent_checker(
-            environment,
-            retained_environment,
-            declarations,
-            limits,
-        );
-    }
-    if let Declaration::Inductive(block) = declaration {
-        return review_inductive_with_independent_checker(
-            environment,
-            retained_environment,
-            block,
-            limits,
-        );
-    }
-
-    let candidate = match declaration {
-        Declaration::Axiom(axiom) => {
-            checker_entry(&ConstantInfo::Axiom(axiom.clone()), limits.decode)
-        }
-        Declaration::Defn(definition) => {
-            checker_entry(&ConstantInfo::Defn(definition.clone()), limits.decode)
-        }
-        Declaration::Thm(theorem) => {
-            checker_entry(&ConstantInfo::Thm(theorem.clone()), limits.decode)
-        }
-        Declaration::Opaque(opaque) => {
-            checker_entry(&ConstantInfo::Opaque(opaque.clone()), limits.decode)
-        }
-        _ => {
-            return CheckerReview::no_answer(
-                "the facade asked the independent checker to review an unsupported declaration"
-                    .to_owned(),
-            );
-        }
-    };
-    let candidate = match candidate {
-        Ok(candidate) => candidate,
-        Err(detail) => {
-            return CheckerReview::no_answer(format!(
-                "candidate projection into fln-checker failed: {detail}"
-            ));
-        }
-    };
-    let environment = match retained_environment {
-        Some(environment) => environment.clone(),
-        None => match checker_environment(environment, limits) {
-            Ok(environment) => environment,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ));
-            }
-        },
-    };
-
-    match fln_checker::admit::admit(&environment, &candidate, limits.admission) {
-        CheckerVerdict::Admitted(admission) => {
-            let agreement = CheckerAgreement {
-                schema: admission.schema(),
-                ground: admission.ground(),
-            };
-            match environment.extend(candidate, limits.environment) {
-                CheckerEnvironmentOutcome::Complete {
-                    environment: successor,
-                    ..
-                } => {
-                    CheckerReview::from_seat(SeatVerdict::Agrees, Some(agreement), Some(successor))
-                }
-                CheckerEnvironmentOutcome::Refused { refusal, .. } => CheckerReview::no_answer(
-                    format!("fln-checker refused candidate retention: {refusal:?}"),
-                ),
-                CheckerEnvironmentOutcome::Inconclusive(stop) => CheckerReview::no_answer(format!(
-                    "fln-checker could not retain the candidate: {stop:?}"
-                )),
-                CheckerEnvironmentOutcome::InternalFault { fault, .. } => {
-                    CheckerReview::no_answer(format!(
-                        "fln-checker hit an internal fault while retaining the candidate: {fault:?}"
-                    ))
-                }
-            }
-        }
-        CheckerVerdict::Rejected(rejection) => CheckerReview::from_seat(
-            SeatVerdict::Disagrees {
-                detail: format!("fln-checker rejected the declaration: {rejection:?}"),
-            },
-            None,
-            None,
-        ),
-        CheckerVerdict::Deferred(requirement) => CheckerReview::no_answer(format!(
-            "fln-checker deferred the declaration: {requirement:?}"
-        )),
-        CheckerVerdict::Inconclusive(stop) => {
-            CheckerReview::no_answer(format!("fln-checker exhausted or was cancelled: {stop:?}"))
-        }
-        CheckerVerdict::InternalFault(fault) => {
-            CheckerReview::no_answer(format!("fln-checker hit an internal fault: {fault:?}"))
-        }
-    }
+    fln_vm::interpreter::execute_cached_with_context(
+        executable,
+        limits,
+        CommandExecutionContext::from_options(options),
+        None,
+        cache_context,
+        &mut caches,
+    )
 }
 
 /// Derive the compiler catalog from declarations that already passed K1.
@@ -4941,15 +8025,52 @@ struct ExecutableValueTypes {
     nat: Expr,
     string: Expr,
     bool_: Expr,
+    float: Expr,
+    float32: Expr,
+    uint32: Option<Expr>,
+    uint64: Option<Expr>,
+    /// Set only after admitting an erased type-field representation and
+    /// checking that its private name is absent from the logical environment.
+    boxed: Option<Expr>,
+    /// Private runtime carriers registered only after checking their complete
+    /// admitted source contracts and ruling out logical-name collisions.
+    native: std::collections::HashMap<Expr, (ValueType, CallableResultOwnership)>,
+    records: std::collections::HashSet<Expr>,
+    closures: std::collections::HashMap<Expr, ValueType>,
 }
 
 impl ExecutableValueTypes {
-    fn bounded_source() -> Self {
+    fn bounded_source(environment: &Environment) -> Self {
         Self {
             nat: Expr::const_(Name::from_components(["Nat"]), Vec::new()),
             string: Expr::const_(Name::from_components(["String"]), Vec::new()),
             bool_: Expr::const_(Name::from_components(["Bool"]), Vec::new()),
+            float: Expr::const_(Name::from_components(["Float"]), Vec::new()),
+            float32: Expr::const_(Name::from_components(["Float32"]), Vec::new()),
+            uint32: native_word_type(environment, "UInt32"),
+            uint64: native_word_type(environment, "UInt64"),
+            boxed: None,
+            native: std::collections::HashMap::new(),
+            records: std::collections::HashSet::new(),
+            closures: std::collections::HashMap::new(),
         }
+    }
+}
+
+/// The bounded source seed models words as opaque native scalars. Imported
+/// word structures retain their admitted record layouts until their complete
+/// logical models have a native ABI contract; a familiar name is insufficient.
+fn native_word_type(environment: &Environment, label: &str) -> Option<Expr> {
+    let name = Name::from_components([label]);
+    match environment.find(&name) {
+        Some(ConstantInfo::Axiom(value))
+            if !value.is_unsafe
+                && value.base.level_params.is_empty()
+                && value.base.type_ == Expr::sort(Level::one()) =>
+        {
+            Some(Expr::const_(name, vec![]))
+        }
+        _ => None,
     }
 }
 
@@ -4957,19 +8078,46 @@ fn executable_dependencies(
     environment: &Environment,
     source: &Expr,
     limits: IngressLimits,
+    preparation: &mut runtime::Preparation<'_>,
 ) -> Result<ExecutableCatalog, IngressError> {
-    let value_types = ExecutableValueTypes::bounded_source();
     let mut pending = BTreeSet::new();
     let mut resolved = BTreeSet::new();
     let mut visited_nodes = 0usize;
     collect_executable_constants(source, &mut pending, &mut visited_nodes, limits)?;
+    // A noncomputable declaration has no runtime binding, so code that depends on it is refused
+    // as a constant outside the runtime catalogs (the pin: "failed to compile definition ...
+    // because it depends on 'a', which is 'noncomputable'").
+    let noncomputable =
+        fln_elab::noncomputable::read(environment).map_err(|_| IngressError::UnsupportedNode {
+            kind: "malformed noncomputable journal",
+        })?;
 
     let maximum_functions = limits.fir.max_functions.saturating_sub(1);
     let mut scalar_constructors = Vec::new();
     let mut intrinsics = Vec::new();
     let mut functions = Vec::new();
-    while let Some(name) = pending.pop_first() {
-        if !resolved.insert(name.clone()) {
+    let mut scanned_lambdas = 0;
+    loop {
+        // A mutual closure group's peers live in the callable catalog, not
+        // necessarily in the selected member's expression. They may introduce
+        // otherwise invisible intrinsics or checked function dependencies.
+        // Scan each newly prepared body exactly once, including peers created
+        // while resolving a dependency, before deciding the worklist is empty.
+        while let Some(lambda) = preparation.lambdas.get(scanned_lambdas) {
+            if matches!(lambda.recursion, LambdaRecursion::MutualMember { .. }) {
+                collect_executable_constants(
+                    &lambda.lambda,
+                    &mut pending,
+                    &mut visited_nodes,
+                    limits,
+                )?;
+            }
+            scanned_lambdas += 1;
+        }
+        let Some(name) = pending.pop_first() else {
+            break;
+        };
+        if !resolved.insert(name.clone()) || noncomputable.contains(&name) {
             continue;
         }
         if let Some(binding) = source_scalar_constructor_binding(environment, &name) {
@@ -4982,7 +8130,37 @@ fn executable_dependencies(
             scalar_constructors.push(binding);
             continue;
         }
-        if let Some(binding) = source_intrinsic_binding(environment, &name) {
+        let intrinsic = match preparation
+            .nat_primitive_intrinsic_binding(&name)
+            .or_else(|| preparation.array_intrinsic_binding(&name))
+            .or_else(|| preparation.st_intrinsic_binding(&name))
+            .or_else(|| preparation.thunk_intrinsic_binding(&name))
+            .or_else(|| preparation.task_intrinsic_binding(&name))
+            .or_else(|| preparation.io_intrinsic_binding(&name))
+            .or_else(|| preparation.fs_intrinsic_binding(&name))
+            .or_else(|| preparation.float_intrinsic_binding(&name))
+            .or_else(|| preparation.stdout_intrinsic_binding(&name))
+            .or_else(|| preparation.string_push_intrinsic_binding(&name))
+            .or_else(|| preparation.text_equality_intrinsic_binding(&name))
+            .or_else(|| preparation.string_bootstrap_intrinsic_binding(&name))
+            .or_else(|| preparation.string_bytes_intrinsic_binding(&name))
+        {
+            Some(binding) => Some(binding),
+            None => {
+                preparation.catalog_native_intrinsic_binding(&name, &mut visited_nodes, limits)?
+            }
+        };
+        if let Some(binding) = intrinsic {
+            if preparation.nat_primitive_intrinsic_alias(&binding, &intrinsics, &mut functions)?
+                || preparation.array_intrinsic_alias(&binding, &mut intrinsics, &mut functions)?
+                || preparation.string_bytes_intrinsic_alias(
+                    &binding,
+                    &intrinsics,
+                    &mut functions,
+                )?
+            {
+                continue;
+            }
             intrinsics
                 .try_reserve(1)
                 .map_err(|_| IngressError::AllocationFailure {
@@ -4992,14 +8170,29 @@ fn executable_dependencies(
             intrinsics.push(binding);
             continue;
         }
-        let Some(ConstantInfo::Defn(definition)) = environment.find(&name) else {
-            continue;
+        let private_signature = match preparation.array_function_signature(&name)? {
+            Some(signature) => Some(signature),
+            None => match preparation.thunk_function_signature(&name)? {
+                Some(signature) => Some(signature),
+                None => match preparation.task_function_signature(&name)? {
+                    Some(signature) => Some(signature),
+                    None => preparation.partial_stage_signature(&name)?,
+                },
+            },
         };
-        let Some(signature) =
-            executable_signature(definition, &value_types, &mut visited_nodes, limits, true)?
-        else {
-            continue;
+        let mut signature = match private_signature {
+            Some(signature) => signature,
+            None => {
+                let Some(definition) = preparation.executable_definition(&name)? else {
+                    continue;
+                };
+                let Some(signature) = preparation.signature(&definition, true)? else {
+                    return Err(IngressError::UnsupportedCallableSignature { name });
+                };
+                signature
+            }
         };
+        signature.body = preparation.expression(&signature.body)?;
         let observed = functions.len().saturating_add(1);
         if observed > maximum_functions {
             return Err(IngressError::ResourceLimit {
@@ -5073,27 +8266,105 @@ pub fn source_scalar_constructor_binding(
     })
 }
 
+#[cfg(test)]
+fn executable_intrinsic_binding(
+    environment: &Environment,
+    name: &Name,
+    visited_nodes: &mut usize,
+    limits: IngressLimits,
+) -> Result<Option<IntrinsicBinding>, IngressError> {
+    executable_intrinsic_binding_cached(environment, name, visited_nodes, limits, &mut None)
+}
+
+fn executable_intrinsic_binding_cached(
+    environment: &Environment,
+    name: &Name,
+    visited_nodes: &mut usize,
+    limits: IngressLimits,
+    externs: &mut Option<fln_elab::externs::ExternTable>,
+) -> Result<Option<IntrinsicBinding>, IngressError> {
+    let binding = if name == &Name::from_components(["Nat", "add"]) {
+        source_intrinsics::nat_add_matches(environment, visited_nodes, limits)?
+            .then(|| generated_source_intrinsic_binding(name))
+            .flatten()
+    } else if let Some(binding) = source_intrinsic_binding(environment, name) {
+        Some(binding)
+    } else if source_intrinsics::imported_string_internal_matches(
+        environment,
+        name,
+        externs,
+        visited_nodes,
+        limits,
+    )? || source_intrinsics::imported_string_append_matches(
+        environment,
+        name,
+        externs,
+        visited_nodes,
+        limits,
+    )? || source_intrinsics::imported_string_length_matches(
+        environment,
+        name,
+        externs,
+        visited_nodes,
+        limits,
+    )? {
+        // Imported string models already require their explicit extern contracts.
+        return Ok(generated_source_intrinsic_binding(name));
+    } else {
+        source_intrinsics::imported_nat_matches(environment, name, visited_nodes, limits)?
+            .then(|| generated_source_intrinsic_binding(name))
+            .flatten()
+    };
+    if binding.is_some() {
+        source_intrinsics::check_selected_extern_attribute(
+            environment,
+            name,
+            externs,
+            visited_nodes,
+            limits,
+        )?;
+    }
+    Ok(binding)
+}
+
 fn source_intrinsic_binding(environment: &Environment, name: &Name) -> Option<IntrinsicBinding> {
     let info = environment.find(name)?;
-    let ConstantInfo::Axiom(actual) = info else {
-        return None;
+    let expected = fln_elab::seed::source_intrinsic_seed_declaration(name)
+        .or_else(|| fln_elab::seed::float_intrinsic_seed_declaration(name))?;
+    let expected = match expected {
+        Declaration::Axiom(value) => ConstantInfo::Axiom(value),
+        Declaration::Defn(value) => ConstantInfo::Defn(value),
+        _ => return None,
     };
-    let Declaration::Axiom(expected) = fln_elab::seed::source_intrinsic_seed_declaration(name)?
-    else {
-        return None;
-    };
-    if actual != &expected {
+    // A definition receives the intrinsic only when its entire checked body,
+    // safety and telescope match the source seed. A familiar name is not enough.
+    if info != &expected {
         return None;
     }
-    generated_source_intrinsic_binding(name)
+    if name == &Name::from_components(["Nat", "add"])
+        && !fln_elab::seed::has_nat_add_seed_dependencies(environment)
+    {
+        return None;
+    }
+    let binding = generated_source_intrinsic_binding(name)?;
+    // Native word operations cannot consume or produce the ordinary record
+    // representation of an imported or user-defined same-named family.
+    for value in binding
+        .arguments
+        .iter()
+        .chain(std::iter::once(&binding.result))
+    {
+        let label = match value {
+            ValueType::UInt32 => "UInt32",
+            ValueType::UInt64 => "UInt64",
+            _ => continue,
+        };
+        native_word_type(environment, label)?;
+    }
+    Some(binding)
 }
 
 fn generated_source_intrinsic_binding(name: &Name) -> Option<IntrinsicBinding> {
-    use fln_vm::extern_row::{
-        ArgumentOwnership as ContractArgumentOwnership, EffectClass as ContractEffectClass,
-        Ownership as ContractOwnership, ResultOwnership as ContractResultOwnership,
-    };
-
     let row_name = name.to_display_string();
     let (argument_types, result, type_family_anchor) = match row_name.as_str() {
         "Nat.add" | "Nat.sub" | "Nat.mul" | "Nat.div" | "Nat.gcd" | "Nat.land" | "Nat.lor"
@@ -5109,23 +8380,88 @@ fn generated_source_intrinsic_binding(name: &Name) -> Option<IntrinsicBinding> {
             Some("Nat.beq"),
         ),
         "Nat.decLe" | "Nat.decLt" => (vec![ValueType::Nat, ValueType::Nat], ValueType::Bool, None),
-        "String.append" => (
+        "String.append" | "String.Internal.append" => (
             vec![ValueType::String, ValueType::String],
             ValueType::String,
             None,
         ),
-        "String.length" | "String.utf8ByteSize" => (
+        "String.length" | "String.utf8ByteSize" | "String.Internal.length" => (
             vec![ValueType::String],
             ValueType::Nat,
             Some("String.length"),
         ),
-        "String.decEq" => (
+        "String.decEq" | "String.Internal.isPrefixOf" => (
             vec![ValueType::String, ValueType::String],
             ValueType::Bool,
             None,
         ),
-        _ => return None,
+        _ => {
+            let (family, operation) = row_name.split_once('.')?;
+            let scalar = match family {
+                "Float" => ValueType::Float,
+                "Float32" => ValueType::Float32,
+                "UInt32" => ValueType::UInt32,
+                "UInt64" => ValueType::UInt64,
+                _ => return None,
+            };
+            if let Some((arguments, result)) =
+                source_intrinsics::float::scalar_math_signature(family, operation)
+            {
+                return generated_runtime_intrinsic_binding(name, arguments.to_vec(), result, None);
+            }
+            let floating = matches!(scalar, ValueType::Float | ValueType::Float32);
+            match operation {
+                "add" | "sub" | "mul" | "div" if floating => (vec![scalar, scalar], scalar, None),
+                "neg" if floating => (vec![scalar], scalar, None),
+                "beq" | "decLt" | "decLe" if floating => {
+                    (vec![scalar, scalar], ValueType::Bool, None)
+                }
+                "toString" if floating => (vec![scalar], ValueType::String, None),
+                "toBits" if floating => (
+                    vec![scalar],
+                    if scalar == ValueType::Float {
+                        ValueType::UInt64
+                    } else {
+                        ValueType::UInt32
+                    },
+                    None,
+                ),
+                "ofBits" if floating => (
+                    vec![if scalar == ValueType::Float {
+                        ValueType::UInt64
+                    } else {
+                        ValueType::UInt32
+                    }],
+                    scalar,
+                    None,
+                ),
+                "toUInt64" if floating => (vec![scalar], ValueType::UInt64, None),
+                "toUInt32" if floating => (vec![scalar], ValueType::UInt32, None),
+                "toFloat" => (vec![scalar], ValueType::Float, None),
+                "toFloat32" => (vec![scalar], ValueType::Float32, None),
+                "ofNat" if !floating => (vec![ValueType::Nat], scalar, None),
+                "toNat" if !floating => (vec![scalar], ValueType::Nat, None),
+                _ => return None,
+            }
+        }
     };
+    generated_runtime_intrinsic_binding(name, argument_types, result, type_family_anchor)
+}
+
+/// Bind an already recognized runtime representation to the generated ABI row.
+/// Recognition and proof erasure remain the caller's responsibility.
+fn generated_runtime_intrinsic_binding(
+    name: &Name,
+    argument_types: Vec<ValueType>,
+    result: ValueType,
+    type_family_anchor: Option<&str>,
+) -> Option<IntrinsicBinding> {
+    use fln_vm::extern_row::{
+        ArgumentOwnership as ContractArgumentOwnership, EffectClass as ContractEffectClass,
+        Ownership as ContractOwnership, ResultOwnership as ContractResultOwnership,
+    };
+
+    let row_name = name.to_display_string();
     let arity = u32::try_from(argument_types.len()).ok()?;
     let row = fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()
@@ -5177,33 +8513,29 @@ fn generated_source_intrinsic_binding(name: &Name) -> Option<IntrinsicBinding> {
 /// execute the function value itself and expose the checked successor snapshot.
 fn executable_lambda(
     declaration: &Declaration,
-    limits: IngressLimits,
+    prepared: &Expr,
+    preparation: &mut runtime::Preparation<'_>,
 ) -> Result<Option<LambdaBinding>, IngressError> {
     let Declaration::Defn(definition) = declaration else {
         return Ok(None);
     };
-    let value_types = ExecutableValueTypes::bounded_source();
-    let mut visited_nodes = 0usize;
-    let Some(signature) =
-        executable_signature(definition, &value_types, &mut visited_nodes, limits, false)?
-    else {
+    // Projection lowering can expose an alias's actual function value. Bind
+    // that prepared lambda using its checked declaration's interface. A
+    // residual Const/App alias is still not a local closure: catalog eta alone
+    // must not turn it into a zero-argument executable function.
+    if !matches!(prepared.node(), fln_core::expr::ExprNode::Lam { .. }) {
+        return Ok(None);
+    }
+    let Some(mut signature) = preparation.signature(definition, false)? else {
         return Ok(None);
     };
     if signature.parameters.is_empty() {
         return Ok(None);
     }
-    // Catalog eta can give a Const/App alias a first-order signature. Only a
-    // real lambda spine is a publishable local closure; executing `copy` as a
-    // zero-argument program is an arity error.
-    if !matches!(
-        definition.value.node(),
-        fln_core::expr::ExprNode::Lam { .. }
-    ) {
-        return Ok(None);
-    }
+    preparation.refine_local_result(&mut signature, prepared)?;
     let parameter_ownership = borrowed_runtime_parameters(signature.parameters.len())?;
     Ok(Some(LambdaBinding {
-        lambda: definition.value.clone(),
+        lambda: prepared.clone(),
         parameters: signature.parameters,
         parameter_ownership,
         result: signature.result,
@@ -5235,11 +8567,13 @@ struct ExecutableSignature {
 
 /// Bind one checked definition to the compiler's exact first-order runtime ABI.
 ///
-/// Pi binders and lambda binders must match structurally and in count. K1 has
-/// already proved the declaration well typed, but the runtime bridge accepts a
-/// deliberately narrower representation than definitional equality so it
-/// never invents an erasure rule. The returned body has its top-level lambdas
-/// removed, as required by [`FunctionBinding`].
+/// Every real lambda binder must match its Pi binder structurally. A local
+/// lambda may end its spine with a represented callback result: its strict body
+/// runs when that prefix is applied, not when the returned callback is called.
+/// Global definitions keep their existing flat ABI and eta-expansion policy.
+/// K1 has already proved the declaration well typed, but this bridge still
+/// requires exact runtime representations. The returned body has its real
+/// top-level lambdas removed, as required by [`FunctionBinding`].
 fn executable_signature(
     definition: &DefinitionVal,
     value_types: &ExecutableValueTypes,
@@ -5281,6 +8615,18 @@ fn executable_signature(
                     // Local-closure execution must not eta: it binds the
                     // source lambda spine, whose binder count would then
                     // disagree with the expanded signature.
+                    if !eta_expand
+                        && !parameters.is_empty()
+                        && matches!(
+                            executable_value_type(declared_type, value_types),
+                            Some((ValueType::Closure(_), _))
+                        )
+                    {
+                        // This is a real stage boundary, not missing lambdas.
+                        // FIR owns and returns the suffix closure. Do not move
+                        // the strict prefix body beneath invented binders.
+                        break;
+                    }
                     if eta_expand {
                         return eta_expand_signature(
                             body,
@@ -5421,12 +8767,28 @@ fn executable_value_type(
     source: &Expr,
     value_types: &ExecutableValueTypes,
 ) -> Option<(ValueType, CallableResultOwnership)> {
-    if source == &value_types.nat {
+    if let Some(value) = value_types.native.get(source) {
+        Some(*value)
+    } else if value_types.boxed.as_ref() == Some(source) {
+        Some((ValueType::Abi, CallableResultOwnership::Erased))
+    } else if source == &value_types.nat {
         Some((ValueType::Nat, CallableResultOwnership::OwnedOrScalar))
     } else if source == &value_types.string {
         Some((ValueType::String, CallableResultOwnership::Owned))
     } else if source == &value_types.bool_ {
         Some((ValueType::Bool, CallableResultOwnership::Scalar))
+    } else if source == &value_types.float {
+        Some((ValueType::Float, CallableResultOwnership::Owned))
+    } else if source == &value_types.float32 {
+        Some((ValueType::Float32, CallableResultOwnership::Owned))
+    } else if value_types.uint32.as_ref() == Some(source) {
+        Some((ValueType::UInt32, CallableResultOwnership::Scalar))
+    } else if value_types.uint64.as_ref() == Some(source) {
+        Some((ValueType::UInt64, CallableResultOwnership::Owned))
+    } else if let Some(value) = value_types.closures.get(source) {
+        Some((*value, CallableResultOwnership::Owned))
+    } else if value_types.records.contains(source) {
+        Some((ValueType::Constructor, CallableResultOwnership::Owned))
     } else {
         None
     }
@@ -5459,6 +8821,7 @@ fn collect_executable_constants(
     use fln_core::expr::ExprNode;
 
     let mut pending = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     pending
         .try_reserve(1)
         .map_err(|_| IngressError::AllocationFailure {
@@ -5468,6 +8831,21 @@ fn collect_executable_constants(
     pending.push(source);
     while let Some(expression) = pending.pop() {
         charge_catalog_node(visited_nodes, limits)?;
+        // The borrowed root keeps every allocation alive for this walk. This
+        // set is local, has no ordering role, and never enters an artifact.
+        // Repeated pending edges still cost one inspection; only revisiting
+        // their already-discovered descendants is avoided.
+        let identity = expression.allocation_identity();
+        if visited.contains(&identity) {
+            continue;
+        }
+        visited
+            .try_reserve(1)
+            .map_err(|_| IngressError::AllocationFailure {
+                resource: IngressResource::ProgramTables,
+                requested: visited.len().saturating_add(1),
+            })?;
+        visited.insert(identity);
         match expression.node() {
             ExprNode::Const { name, .. } => {
                 names.insert(name.clone());
@@ -5520,63 +8898,8 @@ fn collect_executable_constants(
     Ok(())
 }
 
-/// Independent checker bounds for one facade execution.
-///
-/// These defaults are finite and deliberately separate from K1's calibrated
-/// stack budget. Callers may tighten or expand them explicitly without making a
-/// checker non-answer count as agreement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckerExecutionLimits {
-    pub decode: CheckerDecodeBudget,
-    pub environment: CheckerEnvironmentBudget,
-    pub admission: CheckerAdmissionBudget,
-}
-
-impl Default for CheckerExecutionLimits {
-    fn default() -> Self {
-        let term = fln_checker::term::TermBudget::new(1_000_000, 10_000_000)
-            .with_max_arena_nodes(1_000_000);
-        let whnf = fln_checker::whnf::WhnfBudget::new(1_000_000, 1_000_000, term);
-        let inference = fln_checker::infer::InferenceBudget::new(1_000_000, 1_000_000, term, term)
-            .with_whnf(whnf);
-        Self {
-            decode: CheckerDecodeBudget::new(16 * 1024 * 1024, 1_000_000),
-            environment: CheckerEnvironmentBudget::new(
-                10_000_000,
-                100_000,
-                100_000,
-                100_000,
-                10_000_000,
-                100_000_000,
-            ),
-            admission: CheckerAdmissionBudget::new(inference, whnf, inference.defeq),
-        }
-    }
-}
-
-/// Caller-supplied bounds for admission and immutable environment publication.
-///
-/// There is deliberately no `Default`: as with [`EngineExecutionLimits`], the
-/// kernel budget must be calibrated to the native stack on which it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngineAdmissionLimits {
-    pub kernel: Budget,
-    pub checker: CheckerExecutionLimits,
-    pub declaration: DeclarationBudget,
-    pub collisions: CollisionBudget,
-}
-
-impl EngineAdmissionLimits {
-    /// Use subsystem defaults around an explicitly calibrated kernel budget.
-    pub fn new(kernel: Budget) -> Self {
-        Self {
-            kernel,
-            checker: CheckerExecutionLimits::default(),
-            declaration: DeclarationBudget::default(),
-            collisions: CollisionBudget::default(),
-        }
-    }
-}
+#[cfg(test)]
+mod executable_dependency_tests;
 
 /// Independent caller-supplied bounds for every bounded stage of one execution.
 ///
@@ -5590,9 +8913,14 @@ pub struct EngineExecutionLimits {
     pub declaration: DeclarationBudget,
     pub collisions: CollisionBudget,
     pub ingress: IngressLimits,
+    /// Bounded last-use transfer, eager release, and independent validation.
+    pub ownership: fln_comp::flbc::OwnershipLimits,
     pub flbc_codec: CodecLimits,
     pub vm: VmExecutionLimits,
     pub source_modules: SourceModuleLimits,
+    /// Aggregate raw UTF-8 bytes retained per presented source command batch.
+    /// Raw evaluation APIs keep their direct effects and do not use this cap.
+    pub max_evaluation_output_bytes: usize,
 }
 
 impl EngineExecutionLimits {
@@ -5604,10 +8932,30 @@ impl EngineExecutionLimits {
             declaration: DeclarationBudget::default(),
             collisions: CollisionBudget::default(),
             ingress: IngressLimits::default(),
+            ownership: fln_comp::flbc::OwnershipLimits::default(),
             flbc_codec: CodecLimits::default(),
             vm: VmExecutionLimits::default(),
             source_modules: SourceModuleLimits::default(),
+            max_evaluation_output_bytes: 16 * 1024 * 1024,
         }
+    }
+
+    /// The limits a front door applies to a user's own program.
+    ///
+    /// Identical to [`EngineExecutionLimits::new`] except for the VM, which
+    /// takes [`VmExecutionLimits::user_program`]: no instruction ceiling and a
+    /// frame ceiling sized for real recursion. `new` keeps the small probe
+    /// budget that internal checks and tests rely on.
+    pub fn for_user_program(kernel: Budget) -> Self {
+        Self {
+            vm: VmExecutionLimits::user_program(),
+            ..Self::new(kernel)
+        }
+    }
+
+    /// Calibrate execution limits to the specified thread stack size in bytes.
+    pub fn for_stack_bytes(bytes: usize) -> Self {
+        Self::new(Budget::for_stack_bytes(bytes))
     }
 
     /// The exact admission subset used before compiler ingress and Golem.
@@ -5617,6 +8965,8 @@ impl EngineExecutionLimits {
             checker: self.checker,
             declaration: self.declaration,
             collisions: self.collisions,
+            policy: VerificationPolicy::Release,
+            high_risk_k1_steps: DEFAULT_HIGH_RISK_K1_STEPS,
         }
     }
 }
@@ -5643,28 +8993,6 @@ impl Default for SourceModuleLimits {
     }
 }
 
-/// The independent checker's exact completed admission observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckerAgreement {
-    pub schema: &'static str,
-    pub ground: CheckerAdmissionGround,
-}
-
-/// The authoritative outputs of one completed admission-only transition.
-#[derive(Debug)]
-pub struct DeclarationAdmission {
-    /// The immutable snapshot containing the newly published declaration.
-    pub engine: Engine,
-    /// The exact declaration admitted by K1 and independently reviewed.
-    pub declaration: Declaration,
-    /// The exact base-environment identity under the caller's options.
-    pub base_logical_root: LogicalRoot,
-    /// The exact successor-environment identity under the same options.
-    pub result_logical_root: LogicalRoot,
-    /// The independent checker observation that allowed the council to agree.
-    pub checker: CheckerAgreement,
-}
-
 /// The authoritative result of one atomic nonempty admission batch.
 #[derive(Debug)]
 pub struct DeclarationBatchAdmission {
@@ -5676,6 +9004,15 @@ pub struct DeclarationBatchAdmission {
     pub result_logical_root: LogicalRoot,
     /// Every completed admission in input order, including root transitions.
     pub admissions: Vec<DeclarationAdmission>,
+    /// A checked source instance to select only in the caller's current lexical
+    /// scope. Its declaration and reducibility are in `engine`, but its local
+    /// registration is never part of a persistent environment or module export.
+    pub local_instance: Option<(Name, u32)>,
+    /// Symmetry lemmas whose local registrations begin only after this whole
+    /// checked source batch succeeds. Never serialized into module metadata.
+    pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Checked named simp entries selected only until the enclosing scope ends.
+    pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
 }
 
 /// The authoritative outputs of one completed bounded engine run.
@@ -5685,6 +9022,23 @@ pub struct DefinitionExecution {
     pub engine: Engine,
     /// The exact declaration admitted by K1 and then published.
     pub declaration: Declaration,
+    /// The admitted type with safe aliases normalized by the same metered
+    /// runtime preparation that produced the bytecode. Presentation uses this
+    /// type, not the runtime object's tag, to distinguish Nat from Bool. The
+    /// exact checked declaration above remains unchanged.
+    pub runtime_type: Expr,
+    /// Present only when the source command explicitly requested IO evaluation.
+    /// The public projection validates the retained logical ST/EST result.
+    io_result_types: Option<source_evaluation::IoResultTypes>,
+    /// Set only by the opt-in source command adapter after executing a checked
+    /// printer or a checked silent Unit action. Raw APIs never set this marker.
+    evaluation_presentation: Option<EvaluationResultPresentation>,
+    /// Isolated stdout/stderr text for an explicitly presented source evaluation.
+    /// None keeps the raw API's ordinary native stream behavior.
+    evaluation_output: Option<String>,
+    /// The same capture's original bytes, including lean-presentation stderr and
+    /// native diagnostics. None means this execution did not install a capture.
+    io_stdout: Option<Vec<u8>>,
     /// The exact base-environment identity under the caller's options.
     pub base_logical_root: LogicalRoot,
     /// The exact successor-environment identity under the same options.
@@ -5695,14 +9049,22 @@ pub struct DefinitionExecution {
     pub exit: VmExit,
     /// The independent checker observation that allowed the council to agree.
     pub checker: CheckerAgreement,
+    /// Checked printer helpers and dictionaries admitted before an automatic
+    /// `#eval` Repr fallback. Their successor belongs only to this execution;
+    /// source commands and module replay retain the original predecessor.
+    pub evaluation_auxiliaries: Vec<DeclarationAdmission>,
+    /// Separate checked helper transitions, after the primary declaration.
+    /// Empty for raw declaration execution; source APIs retain these receipts
+    /// and the final engine only when the entire helper batch succeeds.
+    pub local_functions: Vec<DeclarationAdmission>,
 }
 
-/// One bounded `#check` query validated by both checker seats.
+/// One bounded `#check` query or anonymous example validated by both checker seats.
 ///
-/// The generated declaration is admitted only into a scratch successor. That
-/// successor is deliberately not retained here: a check query observes the
-/// current environment and cannot publish a source-visible or generated row.
-/// Its body is never compiled or executed.
+/// The generated declaration is admitted only into a scratch successor.
+/// Checked prerequisites can be retained privately for printing the query.
+/// The command stream keeps the queried environment. Tactics can run their own bounded native
+/// decisions during elaboration, but the query body itself is never compiled or executed.
 #[derive(Debug)]
 pub struct SourceCheck {
     /// The canonical parsed check command and its source-covered term.
@@ -5715,6 +9077,17 @@ pub struct SourceCheck {
     pub environment_root: LogicalRoot,
     /// The independent checker observation that allowed the council to agree.
     pub checker: CheckerAgreement,
+    /// The scope in force at the command (namespace, `open`s): its output names constants
+    /// the way they resolve there, as the pin's delaborator does.
+    pub scope: fln_elab::source::scope::SourceScope,
+    /// The section variables the candidate is closed over, as positions in the scope's
+    /// `variable` list, outermost first: `declaration`'s value and `checked_type` begin with
+    /// one binder for each. The pin prints the term with these variables free.
+    pub section_variables: Vec<usize>,
+    /// The notations active at the command: the pin's delaborator prints an application of a
+    /// notation's constant through the notation.
+    pub notations: fln_parse::extensions::Notations,
+    rendering_environment: Option<Box<Environment>>,
 }
 
 /// One completed definition-only source prefix followed by a terminal check.
@@ -5732,10 +9105,10 @@ pub struct TerminalSourceCheck {
     pub check: SourceCheck,
 }
 
-/// One user-visible output produced by an ordered import-free source stream.
+/// One query or anonymous-check event in an ordered import-free source stream.
 ///
 /// Definitions have no output row. Evaluation rows point into the retained
-/// execution batch; check rows point into the batch's scratch-only check table.
+/// execution batch; checks and silent examples point into the scratch-only table.
 #[derive(Debug)]
 pub enum SourceCommandOutput {
     Evaluation {
@@ -5743,6 +9116,12 @@ pub enum SourceCommandOutput {
         execution_index: usize,
     },
     Check {
+        command_index: usize,
+        check_index: usize,
+    },
+    /// A checked example has no textual output, but its dependencies remain
+    /// visible to the module-visibility validator until the batch is complete.
+    Example {
         command_index: usize,
         check_index: usize,
     },
@@ -5756,10 +9135,1152 @@ pub enum SourceCommandOutput {
 #[derive(Debug)]
 pub struct SourceCommandBatchExecution {
     pub batch: DefinitionBatchExecution,
+    /// Final source scope, including the module identity needed to present its
+    /// private declarations by their source names. This grants no authority.
+    pub scope: fln_elab::source::scope::SourceScope,
     pub command_count: usize,
     pub execution_command_indices: Vec<usize>,
     pub outputs: Vec<SourceCommandOutput>,
     pub checks: Vec<SourceCheck>,
+    /// Commands run under `#guard_msgs`, in command order, at most one per command.
+    pub guards: Vec<SourceGuard>,
+    /// Warnings the pin would log, in command order, at most one per command.
+    pub warnings: Vec<SourceWarning>,
+    /// Raw tactic messages, captured in execution order (including backtracked branches).
+    pub traces: Vec<SourceTraceMessage>,
+    pub(crate) final_file_base: Environment,
+}
+
+/// Read-only messages and evaluation evidence from a completed source prefix.
+///
+/// This view deliberately exposes neither the successor engine nor its
+/// environment. A caller may retain rendered messages, checked query candidates
+/// and runtime observations; it cannot obtain a partially accepted module from
+/// an unsuccessful source run. The private environment is used only for bounded
+/// printing and constant metadata queries.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceCommandObservation<'a> {
+    pub command_count: usize,
+    pub execution_command_indices: &'a [usize],
+    pub evaluation_indices: &'a [usize],
+    pub outputs: &'a [SourceCommandOutput],
+    pub checks: &'a [SourceCheck],
+    pub guards: &'a [SourceGuard],
+    pub warnings: &'a [SourceWarning],
+    pub traces: &'a [SourceTraceMessage],
+    executions: &'a [DefinitionExecution],
+    engine: &'a Engine,
+    complete: bool,
+}
+
+impl SourceCommandBatchExecution {
+    /// Borrow the completed batch's observation-only presentation surface.
+    pub fn observation(&self) -> SourceCommandObservation<'_> {
+        SourceCommandObservation {
+            command_count: self.command_count,
+            execution_command_indices: &self.execution_command_indices,
+            evaluation_indices: &self.batch.source_evaluation_indices,
+            outputs: &self.outputs,
+            checks: &self.checks,
+            guards: &self.guards,
+            warnings: &self.warnings,
+            traces: &self.traces,
+            executions: &self.batch.executions,
+            engine: &self.batch.engine,
+            complete: true,
+        }
+    }
+
+    /// Return the checked constants admitted by this file above its import base,
+    /// in deterministic display-name order. Read-only inspection view; grants no
+    /// authority.
+    pub fn newly_admitted_constants(&self) -> Vec<ConstantInfo> {
+        let mut constants: Vec<ConstantInfo> = self
+            .batch
+            .engine
+            .environment()
+            .constants()
+            .filter(|(name, _)| !self.final_file_base.contains(name))
+            .map(|(_, info)| info.clone())
+            .collect();
+        constants.sort_by(|a, b| {
+            a.name()
+                .to_display_string()
+                .cmp(&b.name().to_display_string())
+        });
+        constants
+    }
+
+    /// Return the normalized native attribute tags introduced by this file above
+    /// its import base. Read-only inspection view; grants no authority.
+    pub fn newly_admitted_attributes(
+        &self,
+    ) -> std::collections::BTreeMap<Name, std::collections::BTreeSet<String>> {
+        crate::source_check::modules::artifacts::extract_native_module_attributes(
+            &self.final_file_base,
+            self.batch.engine.environment(),
+        )
+    }
+}
+
+impl<'a> SourceCommandObservation<'a> {
+    /// Whether the source command stream finished. This flag supplies no
+    /// admission authority; the original typed result remains authoritative.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Executed definitions and evaluations, without their successor engines.
+    pub fn executions(&self) -> impl ExactSizeIterator<Item = SourceEvaluationObservation<'a>> {
+        self.executions
+            .iter()
+            .map(SourceEvaluationObservation::from)
+    }
+
+    pub fn execution(&self, index: usize) -> Option<SourceEvaluationObservation<'a>> {
+        self.executions
+            .get(index)
+            .map(SourceEvaluationObservation::from)
+    }
+
+    /// Only explicit evaluation commands, in source order.
+    pub fn evaluations(&self) -> impl Iterator<Item = SourceEvaluationObservation<'a>> {
+        self.evaluation_indices
+            .iter()
+            .filter_map(|index| self.execution(*index))
+    }
+
+    pub fn printer_for(&self, checked: &'a SourceCheck) -> pretty::Printer<'a> {
+        let environment = checked
+            .rendering_environment
+            .as_deref()
+            .unwrap_or_else(|| self.engine.environment());
+        pretty::Printer::in_scope(environment, &checked.scope).with_notations(&checked.notations)
+    }
+
+    pub fn constant_type(&self, name: &Name) -> Option<&'a Expr> {
+        self.engine
+            .environment()
+            .find(name)
+            .map(|info| &info.constant_val().type_)
+    }
+
+    pub fn is_local_constant(&self, name: &Name) -> bool {
+        match self.engine.imported_environment() {
+            Some(imported) => !imported.contains(name),
+            None => self.engine.imported_modules().is_empty(),
+        }
+    }
+
+    /// Restrict presentation to commands preceding a failed guard or VM exit.
+    /// No execution or elaboration is repeated, and no successor is published.
+    pub fn before_command(self, end: usize) -> Self {
+        let end = end.min(self.command_count);
+        let executions = self
+            .execution_command_indices
+            .partition_point(|index| *index < end);
+        let outputs = self
+            .outputs
+            .partition_point(|output| output.command_index() < end);
+        let checks = self.outputs[..outputs]
+            .iter()
+            .filter(|output| {
+                matches!(
+                    output,
+                    SourceCommandOutput::Check { .. } | SourceCommandOutput::Example { .. }
+                )
+            })
+            .count();
+        Self {
+            command_count: end,
+            execution_command_indices: &self.execution_command_indices[..executions],
+            evaluation_indices: &self.evaluation_indices[..self
+                .evaluation_indices
+                .partition_point(|index| *index < executions)],
+            outputs: &self.outputs[..outputs],
+            checks: &self.checks[..checks.min(self.checks.len())],
+            guards: &self.guards[..self
+                .guards
+                .partition_point(|guard| guard.command_index < end)],
+            warnings: &self.warnings[..self
+                .warnings
+                .partition_point(|warning| warning.command_index < end)],
+            traces: &self.traces[..self
+                .traces
+                .partition_point(|trace| trace.command_index < end)],
+            executions: &self.executions[..executions.min(self.executions.len())],
+            engine: self.engine,
+            complete: self.complete && end == self.command_count,
+        }
+    }
+}
+
+impl SourceCommandOutput {
+    pub fn command_index(&self) -> usize {
+        match self {
+            Self::Evaluation { command_index, .. }
+            | Self::Check { command_index, .. }
+            | Self::Example { command_index, .. } => *command_index,
+        }
+    }
+}
+
+/// A completed evaluation's presentation evidence, without its engine.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceEvaluationObservation<'a> {
+    execution: &'a DefinitionExecution,
+}
+
+impl<'a> From<&'a DefinitionExecution> for SourceEvaluationObservation<'a> {
+    fn from(execution: &'a DefinitionExecution) -> Self {
+        Self { execution }
+    }
+}
+
+impl<'a> SourceEvaluationObservation<'a> {
+    pub fn exit(&self) -> &'a VmExit {
+        &self.execution.exit
+    }
+
+    pub fn runtime_type(&self) -> &'a Expr {
+        &self.execution.runtime_type
+    }
+
+    pub fn constant(&self, name: &Name) -> Option<&'a ConstantInfo> {
+        self.execution.engine.environment().find(name)
+    }
+
+    pub fn evaluation_output(&self) -> Option<&'a str> {
+        self.execution.evaluation_output()
+    }
+
+    pub fn captured_stdout(&self) -> Option<&'a [u8]> {
+        self.execution.captured_stdout()
+    }
+
+    pub fn evaluation_presentation(&self) -> Option<EvaluationResultPresentation> {
+        self.execution.evaluation_presentation()
+    }
+
+    pub fn io_evaluation_outcome(
+        &self,
+    ) -> Result<Option<IoEvaluationOutcome>, IoEvaluationProjectionError> {
+        self.execution.io_evaluation_outcome()
+    }
+
+    /// Render an already-computed Format in the checked evaluation world.
+    /// This executes neither the action nor its printer again.
+    pub fn render_format(
+        &self,
+        runtime_type: &Expr,
+        exit: &VmExit,
+        width: usize,
+        limits: source_format::Limits,
+    ) -> Result<String, source_format::Error> {
+        source_format::render_vm(
+            self.execution.engine.environment(),
+            runtime_type,
+            exit,
+            width,
+            limits,
+        )
+    }
+}
+
+pub use source_records::traces::SourceTraceMessage;
+
+/// A warning a source command produced. The only one today is the pin's "declaration uses
+/// `sorry`" (`warnIfUsesSorry`, `Lean/AddDecl.lean`): a command whose admitted declarations
+/// mention `sorryAx`, while `warn.sorry` is true. `at` is the file offset the pin positions it
+/// at (`fln_parse::command_scope::declaration_warning_offset`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceWarning {
+    pub command_index: usize,
+    pub at: fln_parse::BytePos,
+    pub message: String,
+    pub severity: SourceSeverity,
+    /// Logged by a linter after the command ran, so after any output the command printed
+    /// (`withLogging` runs the linters once the command's elaboration logged its messages).
+    pub follows_output: bool,
+}
+
+/// The severity a [`SourceWarning`] is logged at. An error is logged only for a command
+/// whose `#guard_msgs` checks errors: the command is then judged by its message, as at the
+/// pin, instead of failing the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceSeverity {
+    Warning,
+    Error,
+}
+
+/// The pin's message for `error`, when `guard` is the `#guard_msgs` of `command_index`,
+/// checks errors, and expects one, and `error` is an elaboration refusal (not a resource
+/// stop, an inconclusive or kernel answer, or an internal fault).
+fn guarded_elaboration_error(
+    guard: Option<&SourceGuard>,
+    command_index: usize,
+    error: &EngineExecutionError,
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> Option<String> {
+    if !guard_checks_expected_error(guard, command_index)
+        || source_check::classify(error).0 != "elaboration"
+    {
+        return None;
+    }
+    match error {
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(error)) => {
+            if let fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
+            ) = error
+                && let Some(message) = instance_synthesis_message(env, scope, failure, notations)
+            {
+                return Some(message);
+            }
+            if let fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::InvalidFieldReceiver(refusal),
+            ) = error
+                && let Some(message) = field_receiver_message(env, scope, refusal, notations)
+            {
+                return Some(message);
+            }
+            // `elabNativeDecideCore` and `diagnose` print the proposition on
+            // separate indented lines (`Lean/Elab/Tactic/Decide.lean`).
+            use fln_elab::NatDefinitionElabError::Inference;
+            use fln_elab::source::SourceInferenceError::Tactic;
+            use fln_elab::source::TacticError;
+            let (tactic, verb, proposition) = match error {
+                Inference(Tactic(TacticError::NativeDecideFalse {
+                    tactic,
+                    proposition,
+                    ..
+                })) => (tactic.to_display_string(), "evaluated", proposition),
+                Inference(Tactic(TacticError::KernelDecideFalse { proposition, .. })) => {
+                    ("decide".to_owned(), "proved", proposition)
+                }
+                _ => return Some(error.to_string()),
+            };
+            decision_false_message(env, scope, notations, &tactic, verb, proposition)
+        }
+        _ => None,
+    }
+}
+
+fn decision_false_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+    tactic: &str,
+    verb: &str,
+    proposition: &Expr,
+) -> Option<String> {
+    let proposition =
+        pretty::goals::term_in_locals_with_notations(env, scope, &[], proposition, notations)
+            .ok()?;
+    Some(format!(
+        "Tactic `{tactic}` {verb} that the proposition\n  {}\nis false",
+        proposition.replace('\n', "\n  ")
+    ))
+}
+
+/// The pin's `lean.synthInstanceFailed` message body (vendored
+/// `Lean/Elab/Term/TermElabM.lean:1248-1261` and `Lean/Elab/BuiltinTerm.lean:229-248`).
+fn instance_synthesis_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    failure: &fln_elab::source::InstanceSynthesisFailure,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> Option<String> {
+    if let Some(existing) = &failure.lean_message {
+        return Some(existing.clone());
+    }
+    let locals = failure.locals.decls();
+    let goal =
+        pretty::goals::term_in_locals_with_notations(env, scope, locals, &failure.goal, notations)
+            .ok()?;
+    let mut message = format!(
+        "failed to synthesize instance of type class\n  {}",
+        goal.replace('\n', "\n  ")
+    );
+    if let Some((numeral, expected)) = &failure.numeral {
+        let expected =
+            pretty::goals::term_in_locals_with_notations(env, scope, locals, expected, notations)
+                .ok()?;
+        let digits = pretty::nat_decimal(numeral);
+        message.push_str(&format!(
+            "\nnumerals are polymorphic in Lean, but the numeral `{digits}` cannot be used in a \
+             context where the expected type is\n  {}\ndue to the absence of the instance above",
+            expected.replace('\n', "\n  ")
+        ));
+    }
+    message.push_str(
+        "\n\nHint: Type class instance resolution failures can be inspected with the \
+         `set_option trace.Meta.synthInstance true` command.",
+    );
+    Some(message)
+}
+
+pub(crate) fn attach_lean_elaboration_diagnostics(
+    error: &mut EngineExecutionError,
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+) {
+    attach_lean_elaboration_diagnostics_with_notations(error, env, scope, None);
+}
+
+pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
+    error: &mut EngineExecutionError,
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+) {
+    match error {
+        EngineExecutionError::BatchCommand { error, .. } => {
+            attach_lean_elaboration_diagnostics_with_notations(error, env, scope, notations);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
+            ),
+        )) if failure.lean_message.is_none() => {
+            failure.lean_message = instance_synthesis_message(env, scope, failure, notations);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::Tactic(
+                    fln_elab::source::TacticError::KernelDecideFalse {
+                        proposition,
+                        lean_message,
+                        ..
+                    },
+                ),
+            ),
+        )) if lean_message.is_none() => {
+            *lean_message =
+                decision_false_message(env, scope, notations, "decide", "proved", proposition);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::Tactic(
+                    fln_elab::source::TacticError::NativeDecideFalse {
+                        tactic,
+                        proposition,
+                        lean_message,
+                        ..
+                    },
+                ),
+            ),
+        )) if lean_message.is_none() => {
+            *lean_message = decision_false_message(
+                env,
+                scope,
+                notations,
+                &tactic.to_display_string(),
+                "evaluated",
+                proposition,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn batch_command_error(
+    index: usize,
+    at: fln_parse::BytePos,
+    mut error: EngineExecutionError,
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> EngineExecutionError {
+    attach_lean_elaboration_diagnostics_with_notations(&mut error, env, scope, notations);
+    EngineExecutionError::BatchCommand {
+        index,
+        error: Box::new(error),
+        at: Some(at),
+    }
+}
+
+/// The pin's refusal of a field-notation receiver (vendored
+/// `Lean/Elab/App.lean:1786-1796`, `Lean/Message.lean:782-792`): the selected
+/// function by name, the receiver's type head with ` ...` when that head takes
+/// arguments, and the receiver inline when its display is one line of at most
+/// thirty characters, otherwise indented on the next line. `None` when a part
+/// cannot be printed as the pin prints it.
+fn field_receiver_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    refusal: &fln_elab::source::FieldReceiverRefusal,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> Option<String> {
+    let locals = refusal.locals.decls();
+    let mut printer = pretty::Printer::in_scope(env, scope);
+    if let Some(notations) = notations {
+        printer = printer.with_notations(notations);
+    }
+    let function = match refusal.function.node() {
+        ExprNode::Const { name, .. } => printer.display_name(name),
+        _ => pretty::goals::term_in_locals_with_notations(
+            env,
+            scope,
+            locals,
+            &refusal.function,
+            notations,
+        )
+        .ok()?,
+    };
+    let takes_arguments = matches!(
+        env.find(&refusal.base)?.constant_val().type_.node(),
+        ExprNode::ForallE { .. }
+    );
+    let base = printer.display_name(&refusal.base);
+    let dots = if takes_arguments { " ..." } else { "" };
+    let receiver = pretty::goals::term_in_locals_with_notations(
+        env,
+        scope,
+        locals,
+        &refusal.receiver,
+        notations,
+    )
+    .ok()?;
+    let receiver = if receiver.chars().count() > 30 || receiver.contains('\n') {
+        format!("\n  {}", receiver.replace('\n', "\n  "))
+    } else {
+        format!(" `{receiver}`")
+    };
+    Some(format!(
+        "Invalid field notation: Function `{function}` does not have a usable parameter of \
+         type `{base}{dots}` for which to substitute{receiver}\n\nNote: Such a parameter \
+         must be explicit, or implicit with a unique name, to be used by field notation"
+    ))
+}
+
+/// Whether a `#guard_msgs` docstring line is a warning this engine prints with the pin's text, so
+/// the guard over it is judged rather than refused: "declaration uses `sorry`", the two
+/// reducibility warnings of [`linters`] (`warn.classDefReducibility`, vendored
+/// `Lean/Elab/MutualDef.lean:1246-1256`, and `addInstance`'s, `Lean/Meta/Instances.lean:281-289`),
+/// the old `:=` forms' notes (`Lean/Elab/Structure.lean:341`, `Lean/Elab/Inductive.lean:88`),
+/// `@[deprecated]`'s own two warnings (`Lean/Linter/Deprecated.lean:41-44`), and
+/// `Linter.checkDeprecated`'s for a constant `environment` records as deprecated
+/// ([`linters::deprecation_message`]). A deprecated option's warning has the same first line
+/// and is not reproduced: its name is no deprecated constant. `addInstance`'s `@[expose]`
+/// warning is not reproduced, and its text does not match here.
+fn reproduced_warning(line: &str, environment: &Environment) -> bool {
+    const CLASS_DEF_SEMIR: &str = "` of class type is semireducible. Most type class instances \
+        should be instance-reducible, so consider marking this";
+    const EXACT: [&str; 5] = [
+        "warning: `inductive ... :=` has been deprecated in favor of `inductive ... where`",
+        "warning: `structure ... :=` has been deprecated in favor of `structure ... where`.",
+        "warning: `class ... :=` has been deprecated in favor of `class ... where`.",
+        "warning: `[deprecated]` attribute should specify either a new name or a deprecation message",
+        "warning: `[deprecated]` attribute should specify the date or library version at which the deprecation was introduced, using `(since := \"...\")`",
+    ];
+    let deprecated_constant = || {
+        let Some((name, rest)) = line
+            .strip_prefix("warning: `")
+            .and_then(|rest| rest.split_once("` has been deprecated"))
+        else {
+            return false;
+        };
+        (rest.is_empty() || rest.starts_with(": "))
+            && !name.contains(['«', '»', '`'])
+            && fln_elab::deprecations::Deprecations::read(environment).is_ok_and(|entries| {
+                entries
+                    .get(&Name::from_components(name.split('.')))
+                    .is_some()
+            })
+    };
+    line == "warning: declaration uses `sorry`"
+        || line == "warning: This simp argument is unused:"
+        || line.starts_with("warning: missing doc string for ")
+        || line.starts_with("warning: empty doc string for ")
+        || EXACT.contains(&line)
+        || deprecated_constant()
+        || line
+            .strip_prefix("warning: Definition `")
+            .and_then(|rest| rest.strip_suffix(CLASS_DEF_SEMIR))
+            .is_some()
+}
+
+/// `scope` with the command's engine as `native_decide`'s evaluator (`fln_elab::native`), for a
+/// route that admits the axioms it adds before the declaration citing them. The evaluation reads
+/// the options `set_option` set in this scope over the batch's, as an `#eval` does.
+fn native_scope(
+    scope: &fln_elab::source::scope::SourceScope,
+    engine: &Engine,
+    options: &KVMap,
+    limits: EngineExecutionLimits,
+    capture: Option<std::sync::Arc<std::sync::Mutex<source_execution::NativeCaptureBuffer>>>,
+) -> fln_elab::source::scope::SourceScope {
+    let mut merged = options.clone();
+    for (name, value) in scope.options.entries() {
+        merged.insert(name.clone(), value.clone());
+    }
+    let mut scope = scope.clone();
+    scope.computability = engine.computability_provider();
+    scope.native = Some(source_execution::CommandEvaluator::provider(
+        engine, &merged, limits, capture,
+    ));
+    scope
+}
+
+fn flush_native_capture(
+    capture: Option<&std::sync::Arc<std::sync::Mutex<source_execution::NativeCaptureBuffer>>>,
+    evaluation_output_bytes: &mut usize,
+    trace_messages: &mut Vec<SourceTraceMessage>,
+    trace_bytes: &mut usize,
+    command_index: usize,
+    offset: fln_parse::BytePos,
+    bypass_guard: bool,
+) -> Result<(), EngineExecutionError> {
+    let Some(capture) = capture else {
+        return Ok(());
+    };
+    let (used_bytes, text, follows_output) = {
+        let mut guard =
+            capture
+                .lock()
+                .map_err(|_| EngineExecutionError::UnexpectedPublication {
+                    detail: "native capture buffer mutex poisoned",
+                })?;
+        (
+            guard.used_bytes,
+            std::mem::take(&mut guard.text),
+            guard.follows_output,
+        )
+    };
+    *evaluation_output_bytes = used_bytes;
+    source_records::traces::append_captured_info(
+        trace_messages,
+        trace_bytes,
+        text,
+        command_index,
+        offset,
+        bypass_guard,
+        follows_output,
+    )
+}
+
+/// Whether `guard` is the `#guard_msgs` of `command_index`, checks errors, and expects one.
+fn guard_checks_expected_error(guard: Option<&SourceGuard>, command_index: usize) -> bool {
+    use fln_parse::command_scope::guard_spec::{Action, Severity};
+    guard.is_some_and(|guard| {
+        guard.command_index == command_index
+            && guard.spec.action(Severity::Error) == Action::Check
+            && guard
+                .expected
+                .lines()
+                .any(|line| line.trim_start().starts_with("error:"))
+    })
+}
+
+/// The pin's `Linter.checkDeprecated` warnings for the uses a command's elaborations published
+/// ([`linters::deprecation_message`], merged by
+/// [`fln_elab::deprecations::UseSink::take`]), in the order they were logged, at the syntax each
+/// use reports, offset by where the command's source starts. A use whose syntax has no position
+/// is refused rather than placed by guessing.
+fn deprecation_warnings(
+    uses: Vec<fln_elab::deprecations::DeprecatedUse>,
+    command_index: usize,
+    offset: fln_parse::BytePos,
+    environment: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    kernel: Budget,
+) -> Result<Vec<SourceWarning>, EngineExecutionError> {
+    let refusal = |feature| EngineExecutionError::BatchCommand {
+        index: command_index,
+        error: Box::new(EngineExecutionError::NotImplemented { feature }),
+        at: Some(offset),
+    };
+    let mut warnings = Vec::new();
+    for used in uses {
+        let Some((at, _)) = used.span else {
+            return Err(refusal(
+                "a deprecation warning at syntax without a source position",
+            ));
+        };
+        let Some(message) =
+            linters::deprecation_message(environment, scope, &used.constant, kernel)
+                .map_err(refusal)?
+        else {
+            continue;
+        };
+        warnings.push(SourceWarning {
+            command_index,
+            at: fln_parse::BytePos(offset.0 + at),
+            message,
+            severity: SourceSeverity::Warning,
+            follows_output: false,
+        });
+    }
+    Ok(warnings)
+}
+
+/// Per-declaration `declaration uses \`sorry\`` warnings matching Lean's `warnIfUsesSorry`
+/// (`Lean/AddDecl.lean`) and `WF.mkUnfoldEq` (`Lean/Elab/PreDefinition/WF/Main.lean:88-89`,
+/// `Main.lean:331-337`; bead `fln-sorry-warning-per-declaration-zzlc`).
+///
+/// Returns `(sorry_commands, warnings)` where `sorry_commands` records every command whose
+/// admitted declarations mention `sorryAx` (used to suppress `linter.unusedVariables`, even when
+/// `warn.sorry` is false).
+fn sorry_warnings_for_declarations(
+    declarations: &[(usize, &Declaration)],
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
+    lint_sites: &BTreeMap<(usize, usize), LintSite>,
+    environment: &Environment,
+    pin_world: bool,
+) -> Result<(BTreeSet<usize>, Vec<SourceWarning>), EngineExecutionError> {
+    use fln_core::name::LeafView;
+
+    let mut by_command: BTreeMap<usize, Vec<&Declaration>> = BTreeMap::new();
+    for &(command, declaration) in declarations {
+        by_command.entry(command).or_default().push(declaration);
+    }
+
+    let name_depth = |name: &Name| -> usize {
+        let mut depth = 0usize;
+        let mut current = name.clone();
+        while !current.is_anonymous() {
+            depth += 1;
+            current = current.parent();
+        }
+        depth
+    };
+    let ends_with = |name: &Name, suffix: &Name| {
+        let (mut name, mut suffix) = (name.clone(), suffix.clone());
+        while !suffix.is_anonymous() {
+            if name.is_anonymous() || name.leaf_view() != suffix.leaf_view() {
+                return false;
+            }
+            (name, suffix) = (name.parent(), suffix.parent());
+        }
+        true
+    };
+    let strip_aux_suffix = |name: &Name| -> Name {
+        match name.leaf_view() {
+            LeafView::Str("_sunfold" | "_unsafe_rec" | "_mutual" | "_unary" | "_f") => {
+                name.parent()
+            }
+            _ => name.clone(),
+        }
+    };
+
+    let mut reducibility_table = None;
+
+    let mut sorry_commands = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for (command, decls) in by_command {
+        let site = warning_sites.get(&command).copied();
+        let default_at = site.map(|(offset, source, _)| {
+            fln_parse::BytePos(
+                offset.0
+                    + fln_parse::command_scope::declaration_warning_offset(source).unwrap_or(0),
+            )
+        });
+        let warn = site.is_some_and(|(_, _, warn)| warn);
+
+        let members: Vec<&LintSite> = lint_sites
+            .range((command, 0)..=(command, usize::MAX))
+            .map(|(_, entry)| entry)
+            .collect();
+        let is_mutual = members.len() > 1 || members.first().is_some_and(|m| m.3.is_some());
+        let explicit_wf = members
+            .iter()
+            .any(|(_, syntax, _, _, _)| linters::has_explicit_wf_clause(syntax));
+        let all_noncomputable = !members.is_empty()
+            && members
+                .iter()
+                .all(|(_, syntax, _, _, _)| linters::has_noncomputable_modifier(syntax));
+
+        let mut unsafe_rec_parents: BTreeSet<Name> = BTreeSet::new();
+        let mut unsafe_rec_non_prop_with_sorry: Vec<Name> = Vec::new();
+        let mut eq_def_parents: BTreeSet<Name> = BTreeSet::new();
+        for decl in &decls {
+            match decl {
+                Declaration::Mutual(values) => {
+                    for value in values {
+                        if matches!(value.base.name.leaf_view(), LeafView::Str("_unsafe_rec")) {
+                            let parent = value.base.name.parent();
+                            unsafe_rec_parents.insert(parent.clone());
+                            if !linters::type_is_proposition(&value.base.type_, environment)
+                                && source_execution::uses_sorry(&Declaration::Defn(value.clone()))?
+                            {
+                                unsafe_rec_non_prop_with_sorry.push(parent);
+                            }
+                        }
+                    }
+                }
+                Declaration::Thm(value)
+                    if matches!(value.base.name.leaf_view(), LeafView::Str("eq_def")) =>
+                {
+                    eq_def_parents.insert(value.base.name.parent());
+                }
+                _ => {}
+            }
+        }
+
+        let matching_member = |decl_name: &Name| -> Option<(&LintSite, usize)> {
+            let base = strip_aux_suffix(decl_name);
+            let mut best: Option<(&LintSite, usize, usize)> = None;
+            for member in &members {
+                if let Some((declared, ident_pos)) =
+                    linters::declaration_id_name_and_offset(&member.1)
+                    && ends_with(&base, &declared)
+                {
+                    let depth = name_depth(&declared);
+                    if best.is_none_or(|(_, _, best_depth)| depth > best_depth) {
+                        best = Some((member, ident_pos, depth));
+                    }
+                }
+            }
+            best.map(|(member, ident_pos, _)| (member, ident_pos))
+        };
+
+        let decl_warning_at = |decl_name: &Name| -> Option<fln_parse::BytePos> {
+            if is_mutual && let Some((member, ident_pos)) = matching_member(decl_name) {
+                return Some(fln_parse::BytePos(member.0.0 + ident_pos));
+            }
+            default_at
+        };
+
+        let command_start_at = || -> Option<fln_parse::BytePos> {
+            if let Some(block) = members.first().and_then(|m| m.3) {
+                return Some(block);
+            }
+            if let Some((member_offset, syntax, _, _, _)) = members.first() {
+                return Some(fln_parse::BytePos(
+                    member_offset.0 + linters::first_position(syntax).unwrap_or(0),
+                ));
+            }
+            site.map(|(offset, _, _)| offset)
+        };
+
+        let mut pending_wf_eq_def: Vec<fln_parse::BytePos> = Vec::new();
+        for decl in &decls {
+            if !source_execution::uses_sorry(decl)? {
+                continue;
+            }
+            sorry_commands.insert(command);
+            if !warn {
+                continue;
+            }
+            let at = match decl {
+                Declaration::Defn(value) => decl_warning_at(&value.base.name),
+                Declaration::Thm(value) => decl_warning_at(&value.base.name),
+                Declaration::Opaque(value) => decl_warning_at(&value.base.name),
+                Declaration::Axiom(value) => decl_warning_at(&value.base.name),
+                Declaration::Mutual(values) => values
+                    .first()
+                    .and_then(|value| decl_warning_at(&value.base.name))
+                    .or(default_at),
+                Declaration::Inductive(_) | Declaration::Quotient(_) => default_at,
+            };
+            if let Some(at) = at {
+                warnings.push(SourceWarning {
+                    command_index: command,
+                    at,
+                    message: "declaration uses `sorry`".to_owned(),
+                    severity: SourceSeverity::Warning,
+                    follows_output: false,
+                });
+                // Lean's `addAndCompilePartialRec` admits `<f>._unsafe_rec` for every computable
+                // non-theorem structurally recursive definition (direct `Nat.rec` as well as
+                // `brecOn`; `Basic.lean:134-135, 283`). This engine admits `<f>._sunfold` for all
+                // of them, but only emits `<f>._unsafe_rec` for course-of-values (`brecOn`) and
+                // mutual blocks; when a computable `<f>._sunfold` uses `sorry` without an admitted
+                // `<f>._unsafe_rec`, emit the matching `<f>._unsafe_rec` warning at `<f>`.
+                if pin_world
+                    && let Declaration::Defn(defn) = decl
+                    && matches!(defn.base.name.leaf_view(), LeafView::Str("_sunfold"))
+                    && !unsafe_rec_parents.contains(&defn.base.name.parent())
+                    && !matching_member(&defn.base.name)
+                        .is_some_and(|(member, _)| linters::has_noncomputable_modifier(&member.1))
+                {
+                    warnings.push(SourceWarning {
+                        command_index: command,
+                        at,
+                        message: "declaration uses `sorry`".to_owned(),
+                        severity: SourceSeverity::Warning,
+                        follows_output: false,
+                    });
+                }
+            }
+            // Lean's `wfRecursion` eagerly adds `<f>.eq_def` via `WF.mkUnfoldEq` for every
+            // non-Prop well-founded definition (`WF/Main.lean:88-89`), plus `WF.mkBinaryUnfoldEq`
+            // for each non-Prop member projected from `_unary`/`_mutual` (`WF/Main.lean:90-94`),
+            // after `<f>` and `<f>._unsafe_rec`. When `shouldUseWF`
+            // (`termination_by`/`decreasing_by`) holds, it runs at the command's start ref
+            // (`Main.lean:331-332`); otherwise under `withRef preDefs[0]!.ref` (`Main.lean:334`).
+            if pin_world
+                && let Declaration::Defn(defn) = decl
+                && unused_variables::applies_well_founded_fixpoint(&defn.value)
+                && !linters::type_is_proposition(&defn.base.type_, environment)
+                && !eq_def_parents.contains(&defn.base.name)
+            {
+                let is_packed_wf = matches!(
+                    defn.base.name.leaf_view(),
+                    LeafView::Str("_unary" | "_mutual")
+                );
+                let is_wf_def = unsafe_rec_parents.contains(&defn.base.name)
+                    || (is_packed_wf && (!unsafe_rec_parents.is_empty() || all_noncomputable))
+                    || (all_noncomputable
+                        && (explicit_wf
+                            || reducibility_table
+                                .get_or_insert_with(|| {
+                                    fln_elab::reducibility::table(environment).ok()
+                                })
+                                .as_ref()
+                                .is_some_and(|table| {
+                                    table.get(&defn.base.name)
+                                        == Some(fln_elab::reducibility::Reducibility::Irreducible)
+                                })));
+                if is_wf_def {
+                    let eq_def_at = if explicit_wf {
+                        command_start_at()
+                    } else {
+                        decl_warning_at(&defn.base.name)
+                    };
+                    if let Some(eq_def_at) = eq_def_at {
+                        pending_wf_eq_def.push(eq_def_at);
+                        if is_packed_wf {
+                            for parent in &unsafe_rec_non_prop_with_sorry {
+                                if !eq_def_parents.contains(parent) {
+                                    pending_wf_eq_def.push(eq_def_at);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for eq_def_at in pending_wf_eq_def {
+            warnings.push(SourceWarning {
+                command_index: command,
+                at: eq_def_at,
+                message: "declaration uses `sorry`".to_owned(),
+                severity: SourceSeverity::Warning,
+                follows_output: false,
+            });
+        }
+    }
+
+    Ok((sorry_commands, warnings))
+}
+
+/// A declaration the linters read: its offset in the file, its syntax, the options in force,
+/// and the offset of the `mutual` keyword of a block it is a member of.
+type LintSite = (
+    fln_parse::BytePos,
+    fln_syntax::tree::Syntax,
+    KVMap,
+    Option<fln_parse::BytePos>,
+    // Where the command's identifiers resolve, for telling its pattern variables from
+    // constructors.
+    fln_elab::source::scope::SourceScope,
+);
+
+/// Per-command state for `linter.unusedSimpArgs` (`fln-unused-simp-args-linter-fdk7`).
+struct SimpArgLintSite<'a> {
+    offset: fln_parse::BytePos,
+    command_source: &'a [u8],
+    options: KVMap,
+    source_site: Option<fln_elab::source::scope::SourceSite>,
+    sink: fln_elab::source::scope::simp::lint::SimpArgLintSink,
+}
+
+/// The pin's warnings while each declaration command's attributes apply and after, in command
+/// order: in attribute order, the `instance` attributes of its members' own lists that find a
+/// definition unmarked ([`linters::unmarked_instance_attributes`]) and a `@[deprecated]`'s own
+/// warnings (`deprecatedAttr`'s `getParam`, vendored `Lean/Linter/Deprecated.lean:41-44`); then
+/// its members' class-typed `def`s ([`linters::class_definition_reducibility`]), which the pin
+/// checks once every member is elaborated, at a `mutual` block's keyword.
+fn declaration_reducibility_warnings(
+    lint_sites: &BTreeMap<(usize, usize), LintSite>,
+    linted: &[(usize, &Declaration)],
+    environment: &Environment,
+) -> Vec<SourceWarning> {
+    let mut registry: Option<Option<fln_elab::instances::InstanceRegistry>> = None;
+    let warning = |command_index, at, message| SourceWarning {
+        command_index,
+        at,
+        message,
+        severity: SourceSeverity::Warning,
+        follows_output: false,
+    };
+    let mut warnings = Vec::new();
+    // The current command's class-typed definitions, which follow all its members' attributes.
+    let mut classes = Vec::new();
+    let mut current = None;
+    for (&(command, _), (offset, syntax, options, block, _)) in lint_sites {
+        if current != Some(command) {
+            warnings.append(&mut classes);
+            current = Some(command);
+        }
+        let Some((name, type_, _, _)) = linted_declaration(syntax, linted, command) else {
+            continue;
+        };
+        let mut attributes: Vec<(usize, String)> = Vec::new();
+        if matches!(environment.find(name), Some(ConstantInfo::Defn(_))) {
+            attributes.extend(
+                linters::unmarked_instance_attributes(syntax, options)
+                    .into_iter()
+                    .map(|at| (at, linters::unmarked_instance_message(name))),
+            );
+        }
+        if let Ok(Some(deprecated)) = fln_elab::source::deprecated_registration(syntax) {
+            attributes.extend(
+                deprecated
+                    .warnings()
+                    .into_iter()
+                    .map(|message| (deprecated.at, message.to_owned())),
+            );
+        }
+        // Stable: one attribute's own warnings keep their order.
+        attributes.sort_by_key(|(at, _)| *at);
+        for (at, message) in attributes {
+            warnings.push(warning(command, fln_parse::BytePos(offset.0 + at), message));
+        }
+        let is_class = |class: &Name| {
+            registry
+                .get_or_insert_with(|| {
+                    fln_elab::instances::InstanceRegistry::read(environment).ok()
+                })
+                .as_ref()
+                .is_some_and(|registry| registry.is_class(class))
+        };
+        if let Some(lint) = linters::class_definition_reducibility(
+            syntax,
+            name,
+            type_,
+            environment,
+            is_class,
+            options,
+        ) {
+            classes.push(warning(
+                command,
+                block.unwrap_or(fln_parse::BytePos(offset.0 + lint.at)),
+                lint.message,
+            ));
+        }
+    }
+    warnings.append(&mut classes);
+    warnings
+}
+
+/// The admitted type and value `command` declares: the declaration named by its `declId`
+/// (an `example` has one declaration), or `None` when that is not determined.
+/// The declarations a command names, each with its type, as `getNewDecls` finds them (vendored
+/// `Lean/Linter/Util.lean:68-76`): every admitted definition, theorem, opaque and axiom, and an
+/// inductive block's types and constructors, not its recursors.
+fn universe_linted(declaration: &Declaration) -> Vec<(&Name, &Expr)> {
+    match declaration {
+        Declaration::Axiom(value) => vec![(&value.base.name, &value.base.type_)],
+        Declaration::Defn(value) => vec![(&value.base.name, &value.base.type_)],
+        Declaration::Thm(value) => vec![(&value.base.name, &value.base.type_)],
+        Declaration::Opaque(value) => vec![(&value.base.name, &value.base.type_)],
+        Declaration::Mutual(values) => values
+            .iter()
+            .map(|value| (&value.base.name, &value.base.type_))
+            .collect(),
+        Declaration::Inductive(block) => block
+            .types
+            .iter()
+            .map(|value| (&value.base.name, &value.base.type_))
+            .chain(
+                block
+                    .ctors
+                    .iter()
+                    .map(|value| (&value.base.name, &value.base.type_)),
+            )
+            .collect(),
+        Declaration::Quotient(_) => Vec::new(),
+    }
+}
+
+fn linted_declaration<'a>(
+    command: &fln_syntax::tree::Syntax,
+    declarations: &[(usize, &'a Declaration)],
+    command_index: usize,
+) -> Option<(&'a Name, &'a Expr, &'a Expr, bool)> {
+    let ends_with = |name: &Name, suffix: &Name| {
+        let (mut name, mut suffix) = (name.clone(), suffix.clone());
+        while !suffix.is_anonymous() {
+            if name.is_anonymous() || name.leaf_view() != suffix.leaf_view() {
+                return false;
+            }
+            (name, suffix) = (name.parent(), suffix.parent());
+        }
+        true
+    };
+    let fln_syntax::tree::Syntax::Node { args, .. } = command else {
+        return None;
+    };
+    let fln_syntax::tree::Syntax::Node { args: parts, .. } = args.get(1)? else {
+        return None;
+    };
+    let declared = parts.iter().find_map(|part| match part {
+        fln_syntax::tree::Syntax::Node { kind, args, .. }
+            if kind == &unused_variables::parser_kind(&["Command", "declId"]) =>
+        {
+            match args.first()? {
+                fln_syntax::tree::Syntax::Ident { val, .. } => Some(val.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    let mut own = declarations
+        .iter()
+        .filter(|(index, _)| *index == command_index)
+        .filter_map(|(_, declaration)| match declaration {
+            Declaration::Defn(value) => Some((
+                &value.base,
+                &value.value,
+                value.hints == ReducibilityHints::Abbrev,
+            )),
+            Declaration::Thm(value) => Some((&value.base, &value.value, false)),
+            _ => None,
+        });
+    let (base, value, abbreviation) = match declared {
+        Some(declared) => own.find(|(base, _, _)| ends_with(&base.name, &declared))?,
+        None => {
+            let first = own.next()?;
+            own.next().is_none().then_some(first)?
+        }
+    };
+    Some((&base.name, &base.type_, value, abbreviation))
+}
+
+/// Whether a constant's type or value mentions `sorryAx`, the pin's `hasSorry`
+/// (`Lean/Util/Sorry.lean`). A reference walk that cannot finish answers `true`, so a report
+/// built on it never hides a `sorry` it could not rule out.
+pub fn constant_uses_sorry(info: &ConstantInfo) -> bool {
+    let sorry = Name::from_components(["sorryAx"]);
+    let value = match info {
+        ConstantInfo::Defn(value) => Some(&value.value),
+        ConstantInfo::Thm(value) => Some(&value.value),
+        ConstantInfo::Opaque(value) => Some(&value.value),
+        _ => None,
+    };
+    let mut spent = 0;
+    std::iter::once(&info.constant_val().type_)
+        .chain(value)
+        .any(|expr| {
+            let mut references = BTreeSet::new();
+            collect_constant_references(expr, &mut references, &mut spent, usize::MAX)
+                .map_or(true, |()| references.contains(&sorry))
+        })
+}
+
+/// `#guard_msgs` around one source command (bead `fln-guard-msgs-lls1`). The command ran as
+/// written; a presentation judges its messages against `expected`, the pin's expected text,
+/// instead of printing them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceGuard {
+    pub command_index: usize,
+    pub expected: String,
+    /// Parsed comparison/filter policy, retained for the presentation that judges messages.
+    pub spec: fln_parse::command_scope::guard_spec::GuardSpec,
 }
 
 /// A closed dependency graph followed by its selected entry command stream.
@@ -5800,7 +10321,11 @@ pub struct DefinitionBatchExecution {
     pub base_logical_root: LogicalRoot,
     /// The final environment identity under the same options.
     pub result_logical_root: LogicalRoot,
-    /// Every completed definition in input order, including its root transition.
+    /// Completed definitions and evaluations in input order, each retaining
+    /// its checked root transition. Pure and mapped IO printer evaluations
+    /// keep private scratch successors as execution evidence; those successors
+    /// are absent from `engine` and do not form part of the published command-
+    /// stream chain. Silent Unit actions retain their ordinary IO transition.
     pub executions: Vec<DefinitionExecution>,
     /// Canonical dependency order for a closed source-module execution.
     /// Empty for declaration batches and legacy caller-ordered source batches.
@@ -5809,9 +10334,22 @@ pub struct DefinitionBatchExecution {
     /// lowered through checked generated definitions. Empty for
     /// already-elaborated and definition-only batches.
     pub source_evaluation_indices: Vec<usize>,
+    /// Checked admission-only declarations and checked predecessors of executed
+    /// source commands. Includes generated structures, equations, and auxiliaries.
+    pub source_admissions: Vec<SourceCommandAdmission>,
+    /// Original source command index for each execution, including gaps for
+    /// admission-only commands and scratch checks. Empty for raw declaration batches.
+    pub source_execution_command_indices: Vec<usize>,
 }
 
-const SOURCE_RUN_EPOCH_ID: EpochId = EpochId::new(4_032_000);
+/// A source command's dual-checked admission or checked execution predecessors.
+#[derive(Debug)]
+pub struct SourceCommandAdmission {
+    pub command_index: usize,
+    pub admission: DeclarationBatchAdmission,
+}
+
+const SOURCE_RUN_EPOCH_ID: EpochId = EpochId::new(4_036_000);
 const SOURCE_RUN_CGSE_POLICY_ID: CgsePolicyId = CgsePolicyId::new(1);
 const SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID: TargetId = TargetId::new(1);
 const SOURCE_RUN_DEBUG_PROFILE_ID: BuildProfileId = BuildProfileId::new(1);
@@ -5827,8 +10365,11 @@ fn source_run_build_profile() -> (BuildProfileId, &'static str) {
     }
 }
 
-fn current_source_run_coordinates()
--> Result<StandardProductCoordinatesV1, SourceRunSidecarBuildError> {
+/// `mode` is the producing engine's: a frontier run (direct recursor code, bead
+/// `franken_lean-z8j.1.6.6`) binds the frontier tag, which a Sound consumer refuses (D-18).
+fn current_source_run_coordinates(
+    mode: Mode,
+) -> Result<StandardProductCoordinatesV1, SourceRunSidecarBuildError> {
     if !cfg!(all(
         target_arch = "x86_64",
         target_os = "linux",
@@ -5844,7 +10385,7 @@ fn current_source_run_coordinates()
         });
     }
     Ok(StandardProductCoordinatesV1 {
-        mode: Mode::Sound,
+        mode,
         epoch: SOURCE_RUN_EPOCH_ID,
         cgse_policy: SOURCE_RUN_CGSE_POLICY_ID,
         determinism: DeterminismClass::D1Canonicalized,
@@ -5885,9 +10426,9 @@ fn empty_set_material(tag: &str) -> Vec<u8> {
     material_bytes(tag, |writer| writer.u64(0))
 }
 
-fn mode_material() -> Vec<u8> {
+fn mode_material(mode: Mode) -> Vec<u8> {
     material_bytes("fln.source-run.mode/1", |writer| {
-        writer.u8(Mode::Sound.tag());
+        writer.u8(mode.tag());
     })
 }
 
@@ -5966,7 +10507,7 @@ fn source_run_material<'a>(
         ),
         (
             ClosureComponent::Mode,
-            std::borrow::Cow::Owned(mode_material()),
+            std::borrow::Cow::Owned(mode_material(completed.engine.mode())),
         ),
         (
             ClosureComponent::Epoch,
@@ -6012,8 +10553,128 @@ pub fn build_source_run_flbc_sidecar(
         .executions
         .last()
         .ok_or(SourceRunSidecarBuildError::EmptyExecutionBatch)?;
-    let coordinates = current_source_run_coordinates()?;
+    let coordinates = current_source_run_coordinates(completed.engine.mode())?;
     let material = source_run_material(sources, options, toolchain_image, completed);
+    let entries: Vec<_> = material
+        .iter()
+        .map(|(component, bytes)| ClosureMaterialV1 {
+            component: *component,
+            bytes: bytes.as_ref(),
+        })
+        .collect();
+    FlbcProductSidecarV1::build_standard(coordinates, &entries, &final_execution.flbc_artifact)
+        .map_err(SourceRunSidecarBuildError::Closure)
+}
+
+/// Bind an explicit import program's final entry execution to every source
+/// module and admitted artifact part that produced it. Module executions keep
+/// their own roots: sibling import worlds are never flattened into a fictitious
+/// batch. Imported metadata and private declarations are bound by the original
+/// artifact bytes as well as the checked logical roots. This is the same
+/// standard product binding as [`build_source_run_flbc_sidecar`], not a
+/// certificate of source reproducibility or permission to execute the Reference.
+/// The caller must supply the complete artifact inventory used for admission;
+/// the public execution report cannot reconstruct omitted import bytes. The
+/// CLI supplies its resolver's entire retained closure, including companions.
+pub fn build_source_program_flbc_sidecar(
+    sources: &[SourceModuleInput<'_>],
+    imports: &[OleanModuleInput<'_>],
+    options: &KVMap,
+    toolchain_image: &[u8],
+    completed: &source_check::modules::execution::SourceProgramExecution,
+) -> Result<FlbcProductSidecarV1, SourceRunSidecarBuildError> {
+    let entry = completed
+        .modules
+        .last()
+        .ok_or(SourceRunSidecarBuildError::EmptyExecutionBatch)?;
+    let final_execution = entry
+        .commands
+        .batch
+        .executions
+        .last()
+        .ok_or(SourceRunSidecarBuildError::EmptyExecutionBatch)?;
+    let mismatch = |reason| SourceRunSidecarBuildError::SourceProgramInputs { reason };
+    let mut by_name = BTreeMap::new();
+    for source in sources {
+        if by_name.insert(source.name, source.source).is_some() {
+            return Err(mismatch("duplicate source module"));
+        }
+    }
+    if by_name.len() != completed.modules.len() {
+        return Err(mismatch(
+            "source modules do not cover the completed program",
+        ));
+    }
+    let mut ordered_sources = Vec::new();
+    for module in &completed.modules {
+        let source = by_name
+            .remove(&module.module)
+            .ok_or_else(|| mismatch("completed module has no unique source input"))?;
+        if module.commands.batch.engine.mode() != entry.commands.batch.engine.mode() {
+            return Err(mismatch("module modes disagree"));
+        }
+        ordered_sources.push((module, source));
+    }
+    let mut ordered_imports = BTreeMap::new();
+    for import in imports {
+        if ordered_imports.insert(import.name, import).is_some() {
+            return Err(mismatch("duplicate imported artifact module"));
+        }
+    }
+    let source_bytes = material_bytes("fln.source-program.sources/1", |writer| {
+        writer.u64(ordered_sources.len() as u64);
+        for (module, source) in &ordered_sources {
+            writer.bytes(&module.module.to_canonical_bytes());
+            writer.bytes(source);
+        }
+    });
+    let semantic_bytes = material_bytes("fln.source-program.semantic-inputs/1", |writer| {
+        writer.u64(ordered_sources.len() as u64);
+        for (module, _) in &ordered_sources {
+            writer.bytes(&module.module.to_canonical_bytes());
+            writer.bytes(&semantic_input_material(&module.commands.batch));
+            writer.u64(module.commands.checks.len() as u64);
+            for check in &module.commands.checks {
+                writer.bytes(&check.environment_root.0.0);
+            }
+        }
+        writer.u64(ordered_imports.len() as u64);
+        for (name, import) in &ordered_imports {
+            writer.bytes(&name.to_canonical_bytes());
+            for part in [
+                Some(import.artifact),
+                import.server_artifact,
+                import.private_artifact,
+            ] {
+                writer.u8(u8::from(part.is_some()));
+                if let Some(bytes) = part {
+                    writer.u64(bytes.len() as u64);
+                    // Hash in place: a large Init closure must not be copied
+                    // merely to build its bounded standard-profile sidecar.
+                    writer.bytes(
+                        &fln_hash::domain::hash(
+                            fln_hash::domain::Domain::ArtifactClosureComponent,
+                            bytes,
+                        )
+                        .0,
+                    );
+                }
+            }
+        }
+    });
+    let coordinates = current_source_run_coordinates(entry.commands.batch.engine.mode())?;
+    let mut material = source_run_material(&[], options, toolchain_image, &entry.commands.batch);
+    for (component, bytes) in &mut material {
+        match component {
+            ClosureComponent::Sources => {
+                *bytes = std::borrow::Cow::Borrowed(source_bytes.as_slice());
+            }
+            ClosureComponent::SemanticInputs => {
+                *bytes = std::borrow::Cow::Borrowed(semantic_bytes.as_slice());
+            }
+            _ => {}
+        }
+    }
     let entries: Vec<_> = material
         .iter()
         .map(|(component, bytes)| ClosureMaterialV1 {
@@ -6036,11 +10697,13 @@ pub fn verify_source_run_flbc_sidecar(
 ) -> Result<FlbcProductSidecarV1, SourceRunSidecarVerificationError> {
     let sidecar = decode_flbc_product_sidecar(sidecar_bytes)
         .map_err(SourceRunSidecarVerificationError::Codec)?;
-    let expected = current_source_run_coordinates().map_err(|error| match error {
+    // The consumer is Sound: a frontier-bound sidecar is refused here (D-18).
+    let expected = current_source_run_coordinates(Mode::Sound).map_err(|error| match error {
         SourceRunSidecarBuildError::UnsupportedTarget { target } => {
             SourceRunSidecarVerificationError::UnsupportedTarget { target }
         }
         SourceRunSidecarBuildError::EmptyExecutionBatch
+        | SourceRunSidecarBuildError::SourceProgramInputs { .. }
         | SourceRunSidecarBuildError::Closure(_) => {
             unreachable!("coordinate derivation cannot inspect an execution closure")
         }
@@ -6062,7 +10725,7 @@ pub fn verify_source_run_flbc_sidecar(
             ClosureComponent::Plugins,
             empty_set_material("fln.source-run.plugins/1"),
         ),
-        (ClosureComponent::Mode, mode_material()),
+        (ClosureComponent::Mode, mode_material(Mode::Sound)),
         (ClosureComponent::Epoch, epoch_material()),
         (ClosureComponent::Target, target_material()),
         (ClosureComponent::BuildProfile, build_profile_material()),
@@ -6081,89 +10744,6 @@ pub fn verify_source_run_flbc_sidecar(
             .map_err(SourceRunSidecarVerificationError::Binding)?;
     }
     Ok(sidecar)
-}
-
-/// A completed refusal before an admission-only successor is exposed.
-/// Non-answers live in [`Outcome`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineAdmissionError {
-    EmptyBatch,
-    AllocationFailure {
-        resource: &'static str,
-        requested: usize,
-    },
-    BatchDeclaration {
-        index: usize,
-        error: Box<EngineAdmissionError>,
-    },
-    UnsupportedDeclaration {
-        kind: &'static str,
-    },
-    KernelRejected {
-        class: RejectClass,
-        message: String,
-    },
-    CouncilHalted {
-        summary: String,
-    },
-    CheckerBridge {
-        detail: String,
-    },
-    DuplicateName {
-        name: Name,
-    },
-    UnexpectedPublication {
-        detail: &'static str,
-    },
-}
-
-impl fmt::Display for EngineAdmissionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBatch => write!(formatter, "declaration batch must not be empty"),
-            Self::AllocationFailure {
-                resource,
-                requested,
-            } => write!(
-                formatter,
-                "could not reserve {requested} entries for {resource}"
-            ),
-            Self::BatchDeclaration { index, error } => {
-                write!(formatter, "declaration batch item {index} failed: {error}")
-            }
-            Self::UnsupportedDeclaration { kind } => write!(
-                formatter,
-                "cannot admit {kind}: the independent checker has no completed representation"
-            ),
-            Self::KernelRejected { class, message } => {
-                write!(
-                    formatter,
-                    "kernel rejected declaration ({class:?}): {message}"
-                )
-            }
-            Self::CouncilHalted { summary } => write!(formatter, "council halted: {summary}"),
-            Self::CheckerBridge { detail } => {
-                write!(formatter, "independent checker bridge failed: {detail}")
-            }
-            Self::DuplicateName { name } => write!(
-                formatter,
-                "environment already contains {}",
-                name.to_display_string()
-            ),
-            Self::UnexpectedPublication { detail } => {
-                write!(formatter, "unexpected publication result: {detail}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for EngineAdmissionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::BatchDeclaration { error, .. } => Some(error.as_ref()),
-            _ => None,
-        }
-    }
 }
 
 /// A refusal before Golem execution. Inference failures retain typed causes,
@@ -6235,6 +10815,29 @@ pub enum EngineExecutionError {
     },
     StandaloneCheckRequired,
     TerminalCheckRequired,
+    /// A source feature the pin implements and this engine does not: a non-answer, never a
+    /// verdict on the source (FL-INV-07).
+    NotImplemented {
+        feature: &'static str,
+    },
+    /// `#eval` of an expression that depends on `sorryAx`, which the pin refuses before running it
+    /// (`addAndCompileExprForEval`, vendored `Lean/Elab/BuiltinEvalCommand.lean:104-113`).
+    EvaluationDependsOnSorry,
+    /// Logical admission succeeded, but the source function's runtime signature
+    /// needs a compiler marker absent from this module's admitted import world.
+    MissingCompilerConstant {
+        name: Name,
+    },
+    /// A `namespace`/`section`/`end`/`open` command the scope stack refused (an
+    /// unmatched `end`, an unknown namespace), in the pin's words where it has them.
+    ScopeTransition {
+        message: String,
+    },
+    /// Bounded lexical or metadata work stopped before the command completed.
+    SourceScopeLimit {
+        resource: &'static str,
+        limit: usize,
+    },
     TerminalCheckDefinitionPrefix {
         index: usize,
     },
@@ -6243,11 +10846,24 @@ pub enum EngineExecutionError {
         index: usize,
     },
     Frontend(NatDefinitionFrontendError),
+    /// Source-check adapters retain the full typed macro error. Execution
+    /// adapters preserve its classification and diagnostic in this cloneable
+    /// error envelope instead of turning a capability/resource stop into rejection.
+    ImportedMacro {
+        message: String,
+        disposition: (&'static str, bool, u8),
+    },
     KernelRejected {
         class: RejectClass,
         message: String,
     },
+    /// A council seat disagreed with the kernel's acceptance.
     CouncilHalted {
+        summary: String,
+    },
+    /// Every objecting seat was silent or ran out: nothing was learned about the
+    /// declaration (FL-INV-07), and it was not published.
+    CouncilNoAnswer {
         summary: String,
     },
     CheckerBridge {
@@ -6267,16 +10883,47 @@ pub enum EngineExecutionError {
     Codec(CodecError),
 }
 
+/// Disposition-relevant category of an elaborator eliminator-tag failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EliminatorTagErrorKind {
+    UnsupportedEliminator,
+    Limit,
+    Malformed,
+    Execution,
+}
+
 impl EngineExecutionError {
+    /// Classification of a frontend eliminator-tag elaboration error, if any,
+    /// without requiring downstream CLI crates to depend directly on `fln-elab`.
+    pub fn eliminator_tag_error_kind(&self) -> Option<EliminatorTagErrorKind> {
+        match self {
+            Self::BatchCommand { error, .. } => error.eliminator_tag_error_kind(),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::EliminatorTags(error),
+                ),
+            )) => Some(match error {
+                fln_elab::eliminator_tags::EliminatorTagError::UnsupportedEliminator(_) => {
+                    EliminatorTagErrorKind::UnsupportedEliminator
+                }
+                fln_elab::eliminator_tags::EliminatorTagError::Limit => {
+                    EliminatorTagErrorKind::Limit
+                }
+                fln_elab::eliminator_tags::EliminatorTagError::Malformed => {
+                    EliminatorTagErrorKind::Malformed
+                }
+                _ => EliminatorTagErrorKind::Execution,
+            }),
+            _ => None,
+        }
+    }
+
     /// The primary source byte offset this failure points at, or `None`.
     ///
-    /// A per-command failure is unwrapped from [`EngineExecutionError::BatchCommand`],
-    /// and a frontend refusal delegates to
-    /// [`NatDefinitionFrontendError::primary_offset`], so a parse error yields the
-    /// offending byte (already in the source file's coordinate system), while an
-    /// elaboration refusal, a kernel rejection, an inconclusive/fault non-answer,
-    /// or a structural planning fault yields `None` — no user-facing source
-    /// position exists for those.
+    /// A frontend refusal delegates to [`NatDefinitionFrontendError::primary_offset`]
+    /// for a token-precise byte in the original source file. A per-command failure
+    /// retains that inner position or falls back to the command's known start.
+    /// Errors with neither a token position nor a source-command start return `None`.
     pub fn primary_source_offset(&self) -> Option<fln_parse::BytePos> {
         match self {
             // Prefer the inner error's own token-precise offset (a parse refusal
@@ -6288,12 +10935,102 @@ impl EngineExecutionError {
             _ => None,
         }
     }
+
+    /// The pin's named diagnostic header (`error(<name>)`) and delaborated body
+    /// when a frontend elaboration refusal carries a rendered Lean message.
+    pub fn lean_diagnostic(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::BatchCommand { error, .. } => error.lean_diagnostic(),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(Some(
+                        failure,
+                    )),
+                ),
+            )) => failure
+                .lean_message
+                .as_deref()
+                .map(|msg| ("error(lean.synthInstanceFailed)", msg)),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Tactic(
+                        fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. }
+                        | fln_elab::source::TacticError::NativeDecideFalse { lean_message, .. },
+                    ),
+                ),
+            )) => lean_message.as_deref().map(|message| ("error", message)),
+            _ => None,
+        }
+    }
+
+    /// A frontend diagnostic's file byte position, Lean severity tag and body.
+    ///
+    /// `command_start` is the original file offset of the command slice. Parse
+    /// refusals have already been rebased into that file; elaborator positions
+    /// are relative to the slice. When the error carries no token position,
+    /// the known command start is retained instead of guessing at an occurrence
+    /// of a name in the source. This is presentation only: callers must retain
+    /// the typed error's disposition, including capability and resource stops.
+    pub fn lean_source_diagnostic(
+        &self,
+        command_start: fln_parse::BytePos,
+    ) -> Option<(fln_parse::BytePos, &'static str, String)> {
+        let frontend = match self {
+            Self::BatchCommand { error, at, .. } => {
+                return error.lean_source_diagnostic(at.unwrap_or(command_start));
+            }
+            Self::Frontend(frontend) => frontend,
+            _ => return None,
+        };
+        let at = match frontend {
+            NatDefinitionFrontendError::Parse(error) => error.primary_offset(),
+            NatDefinitionFrontendError::Elaborate(_) => frontend
+                .primary_offset()
+                .and_then(|relative| command_start.0.checked_add(relative.0))
+                .map(fln_parse::BytePos),
+        }
+        .unwrap_or(command_start);
+        if let Some((tag, message)) = self.lean_diagnostic() {
+            return Some((at, tag, message.to_owned()));
+        }
+        let (tag, message) = match frontend {
+            NatDefinitionFrontendError::Elaborate(error) => match error {
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::UnknownConstant(_)
+                    | fln_elab::source::SourceInferenceError::UnknownMemberConstant(_),
+                ) => ("error(lean.unknownIdentifier)", error.to_string()),
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Tactic(
+                        fln_elab::source::TacticError::NoGoals { .. },
+                    ),
+                ) => ("error", "No goals to be solved".to_owned()),
+                _ => ("error", error.to_string()),
+            },
+            NatDefinitionFrontendError::Parse(error) => ("error", error.to_string()),
+        };
+        Some((at, tag, message))
+    }
 }
 
 impl fmt::Display for EngineExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyBatch => write!(formatter, "definition batch must not be empty"),
+            Self::NotImplemented { feature } => write!(formatter, "not implemented: {feature}"),
+            // The pin's words (`addAndCompileExprForEval`, vendored
+            // `Lean/Elab/BuiltinEvalCommand.lean:110-113`).
+            Self::EvaluationDependsOnSorry => formatter.write_str(
+                "Aborting evaluation since the expression depends on the 'sorry' axiom, which can \
+                 lead to runtime instability and crashes.\n\nTo attempt to evaluate anyway \
+                 despite the risks, use the '#eval!' command.",
+            ),
+            Self::MissingCompilerConstant { name } => {
+                write!(formatter, "Unknown constant `{}`", name.to_display_string())
+            }
+            Self::ScopeTransition { message } => formatter.write_str(message),
+            Self::SourceScopeLimit { resource, limit } => {
+                write!(formatter, "source command exceeds {resource} limit {limit}")
+            }
             Self::SourceModuleLimit { observed, limit } => write!(
                 formatter,
                 "source set contains {observed} modules; planning limit is {limit}"
@@ -6401,6 +11138,7 @@ impl fmt::Display for EngineExecutionError {
                 module.to_display_string(),
             ),
             Self::Frontend(error) => write!(formatter, "frontend refused source: {error}"),
+            Self::ImportedMacro { message, .. } => write!(formatter, "{message}"),
             Self::KernelRejected { class, message } => {
                 write!(
                     formatter,
@@ -6408,6 +11146,9 @@ impl fmt::Display for EngineExecutionError {
                 )
             }
             Self::CouncilHalted { summary } => write!(formatter, "council halted: {summary}"),
+            Self::CouncilNoAnswer { summary } => {
+                write!(formatter, "council had no answer: {summary}")
+            }
             Self::CheckerBridge { detail } => {
                 write!(formatter, "independent checker bridge failed: {detail}")
             }
@@ -6424,7 +11165,7 @@ impl fmt::Display for EngineExecutionError {
             Self::UnexpectedPublication { detail } => {
                 write!(formatter, "unexpected publication result: {detail}")
             }
-            Self::Ingress(error) => write!(formatter, "compiler ingress refused term: {error:?}"),
+            Self::Ingress(error) => write!(formatter, "compiler ingress refused term: {error}"),
             Self::Lowering(error) => write!(formatter, "FIR lowering refused term: {error}"),
             Self::Codec(error) => write!(formatter, "FLBC codec refused artifact: {error:?}"),
         }
@@ -6463,6 +11204,7 @@ impl From<EngineAdmissionError> for EngineExecutionError {
                 Self::KernelRejected { class, message }
             }
             EngineAdmissionError::CouncilHalted { summary } => Self::CouncilHalted { summary },
+            EngineAdmissionError::CouncilNoAnswer { summary } => Self::CouncilNoAnswer { summary },
             EngineAdmissionError::CheckerBridge { detail } => Self::CheckerBridge { detail },
             EngineAdmissionError::DuplicateName { name } => Self::DuplicateName { name },
             EngineAdmissionError::UnexpectedPublication { detail } => {
@@ -6472,8 +11214,104 @@ impl From<EngineAdmissionError> for EngineExecutionError {
     }
 }
 
+/// Every field of two engines, one assertion each so a failure names the field.
+/// Environments are compared by value, never printed: a closure's is too large.
+#[cfg(test)]
+pub(crate) fn assert_engines_identical(left: &Engine, right: &Engine, what: &str) {
+    assert!(
+        left.environment == right.environment,
+        "{what}: environments differ ({} vs {} constants)",
+        left.environment.len(),
+        right.environment.len()
+    );
+    assert!(
+        left.checker_environment == right.checker_environment,
+        "{what}: retained checker projections differ ({:?} vs {:?} constants)",
+        left.checker_environment
+            .as_ref()
+            .map(CheckerConstantEnvironment::len),
+        right
+            .checker_environment
+            .as_ref()
+            .map(CheckerConstantEnvironment::len)
+    );
+    assert_eq!(
+        left.imported_modules, right.imported_modules,
+        "{what}: imported modules"
+    );
+    assert!(
+        left.imported_environment == right.imported_environment,
+        "{what}: imported environment snapshots differ"
+    );
+    assert_eq!(
+        left.imported_module_dependencies, right.imported_module_dependencies,
+        "{what}: import edges"
+    );
+    assert_eq!(
+        left.executable_opaques, right.executable_opaques,
+        "{what}: executable opaques"
+    );
+    assert_eq!(
+        left.runtime_initializers, right.runtime_initializers,
+        "{what}: runtime initializers"
+    );
+    assert_eq!(left.epoch, right.epoch, "{what}: epoch");
+    assert_eq!(left.mode, right.mode, "{what}: mode");
+    assert_eq!(
+        left.reproducibility, right.reproducibility,
+        "{what}: reproducibility"
+    );
+    assert_eq!(left.options, right.options, "{what}: options");
+}
+
+/// Two checked `.olean` sets, field by field and module by module.
+#[cfg(test)]
+pub(crate) fn assert_checked_sets_identical(
+    left: &CheckedOleanSet,
+    right: &CheckedOleanSet,
+    what: &str,
+) {
+    assert_engines_identical(&left.engine, &right.engine, what);
+    assert_eq!(
+        left.base_logical_root, right.base_logical_root,
+        "{what}: base root"
+    );
+    assert_eq!(
+        left.result_logical_root, right.result_logical_root,
+        "{what}: result root"
+    );
+    let names = |set: &CheckedOleanSet| -> Vec<Name> {
+        set.modules
+            .iter()
+            .map(|module| module.name.clone())
+            .collect()
+    };
+    assert_eq!(names(left), names(right), "{what}: module order");
+    for (left, right) in left.modules.iter().zip(&right.modules) {
+        let module = left.name.to_display_string();
+        assert!(
+            left.decoded == right.decoded,
+            "{what}: {module}: decoded artifact"
+        );
+        assert_eq!(
+            left.base_logical_root, right.base_logical_root,
+            "{what}: {module}: base root"
+        );
+        assert_eq!(
+            left.result_logical_root, right.result_logical_root,
+            "{what}: {module}: result root"
+        );
+        assert_eq!(
+            left.declarations, right.declarations,
+            "{what}: {module}: checker rows"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod olean_cancellation;
+
     use super::{
         AxiomVal, BinderInfo, Budget, CheckerAdmissionBudget, CheckerAdmissionGround,
         ClosedVmValue, ClosedVmValueError, ConstantInfo, ConstantVal, ConstructorVal, Declaration,
@@ -6486,8 +11324,8 @@ mod tests {
         Name, NatDefinitionFrontendError, NatLit, OleanCheckError, OleanCheckLimits,
         OleanDeclarationError, OleanDecodeError, OleanDecodeLimits, OleanModuleImport,
         OleanModuleInput, OleanRebuildError, OleanRegionError, OleanWalkBudget, OpaqueVal, Outcome,
-        ProjectionRefusal, ProjectionRequest, ProjectionSnapshot, RecursorRule, RecursorVal,
-        ReducibilityHints, RejectClass, ScalarConstructorBinding, SourceCommandOutput,
+        ProjectionRefusal, ProjectionRequest, ProjectionSnapshot, ReadingCheck, RecursorRule,
+        RecursorVal, ReducibilityHints, RejectClass, ScalarConstructorBinding, SourceCommandOutput,
         SourceModuleInput, TheoremVal, VmExecutionLimits, closed_vm_value, decode_olean_artifact,
         execute_flbc_artifact, execute_golem_with_options, fresh_generated_command_name,
         project_lsp_diagnostics, rebuild_olean_artifact, source_scalar_constructor_binding,
@@ -6511,6 +11349,22 @@ mod tests {
 
     fn test_limits() -> EngineExecutionLimits {
         EngineExecutionLimits::new(test_budget())
+    }
+
+    /// The pin-worded message of an elaboration-time unknown name, if `error` is one (also
+    /// through a batch command). `None` for every other refusal, K1's included.
+    fn unknown_name_message(error: &EngineExecutionError) -> Option<String> {
+        use fln_elab::source::SourceInferenceError;
+        match error {
+            EngineExecutionError::BatchCommand { error, .. } => unknown_name_message(error),
+            EngineExecutionError::Frontend(super::DefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    inference @ (SourceInferenceError::UnknownConstant(_)
+                    | SourceInferenceError::UnknownMemberConstant(_)),
+                ),
+            )) => Some(inference.to_string()),
+            _ => None,
+        }
     }
 
     fn seeded_engine() -> Engine {
@@ -6590,6 +11444,14 @@ mod tests {
     }
 
     fn olean_with_imports(constants: &[ConstantInfo], imports: &[OleanModuleImport]) -> Vec<u8> {
+        framed_olean(constants, imports, super::OLEAN_ACCEPTED_VERSIONS[0])
+    }
+
+    fn framed_olean(
+        constants: &[ConstantInfo],
+        imports: &[OleanModuleImport],
+        version: u8,
+    ) -> Vec<u8> {
         let lean_version = super::OLEAN_PIN_TAG
             .strip_prefix('v')
             .expect("the extracted pin tag carries its v prefix");
@@ -6601,7 +11463,7 @@ mod tests {
                 extra_const_names: &[],
             },
             super::OleanWriteHeader {
-                version: super::OLEAN_ACCEPTED_VERSIONS[0],
+                version,
                 flags: 1,
                 lean_version,
                 githash: super::OLEAN_PIN_COMMIT,
@@ -7391,8 +12253,358 @@ mod tests {
         assert_eq!(checked.decoded.constants, constants);
         assert_ne!(checked.base_logical_root, checked.result_logical_root);
         assert!(checked.declarations.iter().all(|declaration| {
-            declaration.checker.schema == fln_checker::admit::ADMISSION_SCHEMA
+            declaration
+                .checker
+                .is_some_and(|c| c.schema == fln_checker::admit::ADMISSION_SCHEMA)
         }));
+    }
+
+    /// `Fixture.P : Prop` and `Fixture.self : ∀ (h : P), P := fun h => h`. The binder's
+    /// style plays no part in typing, so a reading that flips it is still a declaration
+    /// both seats accept: only comparing the two readings can see the flip (bead
+    /// `franken_lean-z8j.1.14`).
+    fn binder_declarations(style: BinderInfo) -> Vec<ConstantInfo> {
+        let proposition = Name::from_components(["Fixture", "P"]);
+        let theorem = Name::from_components(["Fixture", "self"]);
+        let p = Expr::const_(proposition.clone(), Vec::new());
+        let h = Name::from_components(["h"]);
+        vec![
+            ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: proposition,
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::zero()),
+                },
+                is_unsafe: false,
+            }),
+            ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: theorem.clone(),
+                    level_params: Vec::new(),
+                    type_: Expr::forall_e(h.clone(), p.clone(), p.clone(), style),
+                },
+                value: Expr::lam(
+                    h,
+                    p,
+                    Expr::bvar(0).expect("index 0 is in range"),
+                    BinderInfo::Default,
+                ),
+                all: vec![theorem],
+            }),
+        ]
+    }
+
+    fn council_halt(error: &OleanCheckError) -> String {
+        let leaf = match error {
+            OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                error, ..
+            }) => error.as_ref(),
+            OleanCheckError::Admission(error) => error,
+            other => panic!("expected a council halt, got {other:?}"),
+        };
+        match leaf {
+            EngineAdmissionError::CouncilHalted { summary } => summary.clone(),
+            other => panic!("expected a council halt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_checker_reads_every_fixture_as_the_primary_decodes_it() {
+        let budget = super::CheckerExecutionLimits::default().decode;
+        let mut artifacts: Vec<(String, Vec<u8>)> = [
+            "Init.BinderNameHint.olean",
+            "Init.SizeOfLemmas.olean",
+            "Init.olean",
+        ]
+        .into_iter()
+        .map(|name| (name.to_owned(), olean_fixture(name)))
+        .collect();
+        for (name, constants) in [
+            ("standalone", standalone_declarations()),
+            ("mutual", mutual_olean_declarations()),
+            ("binder", binder_declarations(BinderInfo::InstImplicit)),
+        ] {
+            artifacts.push((name.to_owned(), standalone_olean(&constants)));
+            for &version in super::OLEAN_ACCEPTED_VERSIONS {
+                artifacts.push((
+                    format!("{name} v{version}"),
+                    framed_olean(&constants, &[], version),
+                ));
+            }
+        }
+        let mut compared = 0;
+        for (name, bytes) in &artifacts {
+            let decoded = decode_olean_artifact(bytes, OleanDecodeLimits::new(bytes.len()))
+                .unwrap_or_else(|error| panic!("{name}: the primary decodes: {error}"));
+            let readings = super::ArtifactReadings::new(&decoded.independent)
+                .unwrap_or_else(|reason| panic!("{name}: {reason}"));
+            assert_eq!(readings.0.len(), decoded.constants.len(), "{name}");
+            for info in &decoded.constants {
+                if let Some(
+                    super::ReadingObjection::Differs(detail)
+                    | super::ReadingObjection::Unprojected(detail),
+                ) = readings.objection(info, budget)
+                {
+                    panic!("{name}: {detail}");
+                }
+                compared += 1;
+            }
+        }
+        assert!(
+            compared > 0,
+            "a comparison over no declaration proves nothing"
+        );
+    }
+
+    /// The decoder differential of bead `franken_lean-z8j.1.14`: every declaration of every
+    /// module under the roots, decoded by `fln-olean` (what K1 judges) and read by the
+    /// checker from the bytes, compared exactly as the council's checker seat compares them.
+    /// Roots: `FLN_READING_DIFF_ROOTS` (`:`-separated `lib/lean` directories), else the
+    /// pinned toolchain's. Prints a receipt; refuses on any difference or unread module.
+    #[test]
+    #[ignore = "walks a whole library; run in release with --ignored"]
+    fn every_declaration_under_the_roots_reads_the_same_to_both_decoders() {
+        use fln_hash::domain::{Domain, DomainHasher};
+        use std::path::{Path, PathBuf};
+
+        fn oleans(dir: &Path, out: &mut Vec<PathBuf>) {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("cannot list {}: {error}", dir.display()))
+                .map(|entry| entry.expect("a directory entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    oleans(&path, out);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "olean")
+                {
+                    out.push(path);
+                }
+            }
+        }
+
+        let roots: Vec<PathBuf> = match std::env::var("FLN_READING_DIFF_ROOTS") {
+            Ok(roots) => roots.split(':').map(PathBuf::from).collect(),
+            Err(_) => vec![
+                PathBuf::from(std::env::var("HOME").expect("HOME"))
+                    .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"),
+            ],
+        };
+        let mut modules = Vec::new();
+        for root in &roots {
+            oleans(root, &mut modules);
+        }
+        assert!(!modules.is_empty(), "no .olean under {roots:?}");
+
+        let budget = super::CheckerExecutionLimits::default().decode;
+        let started = std::time::Instant::now();
+        let mut reading_time = std::time::Duration::ZERO;
+        let mut decode_time = std::time::Duration::ZERO;
+        let mut receipt = DomainHasher::new(Domain::CacheKey);
+        receipt.update(b"fln.reading-differential/1\0");
+        let (mut parts, mut constants, mut agree) = (0_usize, 0_usize, 0_usize);
+        let mut refused: Vec<String> = Vec::new();
+        for path in &modules {
+            let exported = std::fs::read(path).expect("readable part");
+            let server_path = path.with_extension("olean.server");
+            let private_path = path.with_extension("olean.private");
+            let chain: Vec<Vec<u8>> = if server_path.is_file() && private_path.is_file() {
+                vec![
+                    exported,
+                    std::fs::read(&server_path).expect("readable part"),
+                    std::fs::read(&private_path).expect("readable part"),
+                ]
+            } else {
+                vec![exported]
+            };
+            parts += chain.len();
+            let total: usize = chain.iter().map(Vec::len).sum();
+            let limits = OleanDecodeLimits::new(total);
+            let timed = std::time::Instant::now();
+            let decoded = match chain.as_slice() {
+                [only] => decode_olean_artifact(only, limits),
+                [exported, server, private] => {
+                    super::decode_olean_module_artifacts(exported, server, private, limits)
+                }
+                _ => unreachable!("one part or three"),
+            }
+            .unwrap_or_else(|error| panic!("{}: the primary decodes: {error}", path.display()));
+            decode_time += timed.elapsed();
+            let slices: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+            let timed = std::time::Instant::now();
+            let again = super::independent_reading(&slices, limits);
+            reading_time += timed.elapsed();
+            assert_eq!(
+                again, decoded.independent,
+                "the checker's reading is deterministic"
+            );
+
+            let label = path.display().to_string();
+            receipt.update(&(label.len() as u64).to_le_bytes());
+            receipt.update(label.as_bytes());
+            let readings = match super::ArtifactReadings::new(&decoded.independent) {
+                Ok(readings) => readings,
+                Err(reason) => {
+                    refused.push(format!("{label}: {reason}"));
+                    continue;
+                }
+            };
+            if let super::IndependentReading::Read(entries) = &decoded.independent {
+                for (_, digest) in entries {
+                    receipt.update(&digest.0);
+                }
+            }
+            for info in &decoded.constants {
+                constants += 1;
+                match readings.objection(info, budget) {
+                    None => agree += 1,
+                    Some(
+                        super::ReadingObjection::Differs(detail)
+                        | super::ReadingObjection::Unprojected(detail),
+                    ) => refused.push(format!("{label}: {detail}")),
+                }
+            }
+        }
+        println!(
+            "reading-differential: roots {roots:?}; modules {}; parts {parts}; constants \
+             {constants}; identical {agree}; refused {}; reading-set digest {}; elapsed {:.1}s; \
+             decode with the reading {:.1}s, the checker's reading alone {:.1}s",
+            modules.len(),
+            refused.len(),
+            receipt
+                .finalize()
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            started.elapsed().as_secs_f64(),
+            decode_time.as_secs_f64(),
+            reading_time.as_secs_f64(),
+        );
+        assert!(
+            refused.is_empty(),
+            "{} declaration(s) or module(s) read differently:\n  {}",
+            refused.len(),
+            refused
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        );
+        assert_eq!(agree, constants);
+    }
+
+    #[test]
+    fn a_planted_primary_misreading_of_a_binder_is_a_council_disagreement() {
+        let written = binder_declarations(BinderInfo::Default);
+        let bytes = standalone_olean(&written);
+        let limits = OleanCheckLimits::new(bytes.len(), test_budget());
+        let options = KVMap::new();
+        let engine = Engine::from_environment(Environment::new());
+
+        // Control, end to end from the bytes: the two readings agree and the council
+        // admits. A defect in either decoder's binder reading fails here.
+        let checked = engine.check_olean_artifact(&bytes, &options, limits);
+        let Ok(Outcome::Complete(admitted)) = checked else {
+            panic!("the faithful artifact must be admitted: {checked:?}");
+        };
+        let decoded = admitted.decoded.clone();
+        assert_eq!(
+            decoded.constants, written,
+            "the primary reads what was written"
+        );
+
+        // The planted defect: the primary decodes the binder as implicit.
+        let misread = binder_declarations(BinderInfo::Implicit);
+        let mut planted = decoded.clone();
+        planted.constants = misread.clone();
+        let refusal = engine
+            .check_decoded_olean(planted, &options, limits)
+            .expect_err("a misread declaration must not be admitted");
+        let summary = council_halt(&refusal);
+        assert!(
+            summary.contains("fln-checker's own reading") && summary.contains("Fixture.self"),
+            "the halt must be the checker's reading objection: {summary}"
+        );
+
+        // Where nothing caught it before: judged on the primary's reading alone, as both
+        // seats were, the misread declaration is accepted by K1 and the checker alike.
+        let declarations: Vec<Declaration> = misread
+            .iter()
+            .map(|info| super::checked_olean_declaration(info).expect("a plain declaration"))
+            .collect();
+        assert!(
+            matches!(
+                engine.admit_declarations_unrooted(
+                    &declarations,
+                    &options,
+                    limits.admission,
+                    ReadingCheck::Unread,
+                ),
+                Ok(Outcome::Complete(_))
+            ),
+            "without the comparison both seats agree on the misreading"
+        );
+
+        // The other direction: the checker's reading is the one that differs.
+        let mut checker_misread = decoded.clone();
+        checker_misread.independent =
+            super::independent_reading(&[&standalone_olean(&misread)], limits.decode);
+        let refusal = engine
+            .check_decoded_olean(checker_misread, &options, limits)
+            .expect_err("readings that differ in either direction are not admitted");
+        assert!(council_halt(&refusal).contains("Fixture.self"));
+
+        // An artifact the checker could not read leaves it without an answer.
+        let mut unread = decoded.clone();
+        unread.independent = super::IndependentReading::Unread("planted".to_owned());
+        assert!(matches!(
+            engine.check_decoded_olean(unread, &options, limits),
+            Ok(Outcome::Inconclusive(_))
+        ));
+
+        // A declaration no council reviews. Checked again, the module's constants are all
+        // already present; a primary that misread a different binder as the admitted one
+        // would report the module checked, and the checker's reading refuses it.
+        let true_repeat = standalone_olean(&binder_declarations(BinderInfo::StrictImplicit));
+        let mut present = decode_olean_artifact(&true_repeat, limits.decode).expect("decodes");
+        present.constants = written.clone();
+        match admitted
+            .engine
+            .check_decoded_olean(present, &options, limits)
+        {
+            Err(OleanCheckError::IndependentReadingDiffers { name, .. }) => {
+                assert_eq!(name.to_display_string(), "Fixture.self");
+            }
+            other => panic!("an unreviewed misreading must be refused: {other:?}"),
+        }
+        assert!(matches!(
+            admitted
+                .engine
+                .check_decoded_olean(decoded.clone(), &options, limits),
+            Ok(Outcome::Complete(_))
+        ));
+
+        // A subsumed theorem repeat is renamed before its council; its reading is
+        // compared as the artifact states it. The true repeat (strict implicit) rechecks;
+        // the same bytes misread as implicit halt the repeat's council.
+        let repeat = decode_olean_artifact(&true_repeat, limits.decode).expect("decodes");
+        assert!(matches!(
+            admitted
+                .engine
+                .check_decoded_olean(repeat.clone(), &options, limits),
+            Ok(Outcome::Complete(_))
+        ));
+        let mut misread_repeat = repeat;
+        misread_repeat.constants = misread;
+        let refusal = admitted
+            .engine
+            .check_decoded_olean(misread_repeat, &options, limits)
+            .expect_err("a misread repeat must not be counted as checked");
+        assert!(council_halt(&refusal).contains("Fixture.self"));
     }
 
     #[test]
@@ -7427,7 +12639,10 @@ mod tests {
         assert_eq!(checked.engine.environment().len(), 3);
         assert_eq!(checked.decoded.constants, constants);
         assert_eq!(
-            checked.declarations[0].checker.ground,
+            checked.declarations[0]
+                .checker
+                .expect("release agreement")
+                .ground,
             CheckerAdmissionGround::AxiomPreamble
         );
         assert_eq!(
@@ -7435,8 +12650,152 @@ mod tests {
             "one mutual authority transition reports its agreement on every member"
         );
         assert_eq!(
-            checked.declarations[1].checker.ground,
+            checked.declarations[1]
+                .checker
+                .expect("release agreement")
+                .ground,
             CheckerAdmissionGround::PartialQuarantine
+        );
+    }
+
+    /// Bead fln-r0yh: Mathlib's `compile_inductive` admits its compiled
+    /// recursors as one `mutualDefnDecl` whose members carry the inductive's
+    /// `all` (`{ rv with .. }`), never their own names. Such definitions are
+    /// grouped by that `all` and safety: a mutually recursive pair and a
+    /// self-recursive singleton each check as the block they were admitted as,
+    /// and definitions of different safety are never merged.
+    #[test]
+    fn standalone_olean_check_groups_definitions_whose_all_names_a_recursor_block() {
+        let recursor_block = vec![Name::from_components(["Fixture", "Tree"])];
+        let mut pair = mutual_olean_declarations();
+        for info in &mut pair[..2] {
+            let ConstantInfo::Defn(definition) = info else {
+                panic!("the first two fixture rows are mutual definitions")
+            };
+            definition.all = recursor_block.clone();
+        }
+        let base = Name::from_components(["Fixture", "mutualBase"]);
+        let lone = Name::from_components(["Fixture", "compiledRec"]);
+        pair.push(ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: lone.clone(),
+                level_params: Vec::new(),
+                type_: Expr::const_(base.clone(), Vec::new()),
+            },
+            value: Expr::const_(lone.clone(), Vec::new()),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: vec![Name::from_components(["Fixture", "List"])],
+        }));
+        let bytes = standalone_olean(&pair);
+        let outcome = Engine::from_environment(Environment::new())
+            .check_olean_artifact(
+                &bytes,
+                &KVMap::new(),
+                OleanCheckLimits::new(bytes.len(), test_budget()),
+            )
+            .expect("definitions carrying their recursor block's `all` reach both checkers");
+        let Outcome::Complete(checked) = outcome else {
+            panic!("the compiled-recursor fixture must complete: {outcome:?}");
+        };
+        assert_eq!(checked.engine.environment().len(), 4);
+        assert_eq!(checked.decoded.constants, pair);
+        let checker_of = |name: &str| {
+            checked
+                .declarations
+                .iter()
+                .find(|declaration| declaration.name.to_display_string() == name)
+                .and_then(|declaration| declaration.checker)
+                .expect("every row is reported under release policy")
+        };
+        assert_eq!(
+            checker_of("Fixture.mutualLeft"),
+            checker_of("Fixture.mutualRight"),
+            "the mutually recursive pair is one authority transition"
+        );
+        assert_eq!(
+            checker_of("Fixture.compiledRec").ground,
+            CheckerAdmissionGround::PartialQuarantine
+        );
+
+        // A different `all` is a different admission: a pair referring to each
+        // other across two `all` lists is a dependency cycle between two units,
+        // refused as unplannable rather than admitted as a block nobody built.
+        let mut crossed = pair.clone();
+        let ConstantInfo::Defn(left) = &mut crossed[1] else {
+            panic!("the second fixture row is the left mutual definition")
+        };
+        left.all = vec![Name::from_components(["Fixture", "Other"])];
+        let bytes = standalone_olean(&crossed);
+        assert!(
+            matches!(
+                Engine::from_environment(Environment::new()).check_olean_artifact(
+                    &bytes,
+                    &KVMap::new(),
+                    OleanCheckLimits::new(bytes.len(), test_budget()),
+                ),
+                Err(OleanCheckError::DependencyCycle { .. })
+            ),
+            "definitions with different `all` lists are never merged into one block"
+        );
+
+        // A definition whose `all` names itself keeps the ordinary envelope, even
+        // when another definition's foreign `all` names it too: the two are not
+        // one block unless their own records say so.
+        let mut self_named = pair.clone();
+        let left_name = Name::from_components(["Fixture", "mutualLeft"]);
+        for info in &mut self_named[..2] {
+            let ConstantInfo::Defn(definition) = info else {
+                panic!("the first two fixture rows are mutual definitions")
+            };
+            definition.all = vec![left_name.clone()];
+        }
+        let bytes = standalone_olean(&self_named);
+        assert!(
+            matches!(
+                Engine::from_environment(Environment::new()).check_olean_artifact(
+                    &bytes,
+                    &KVMap::new(),
+                    OleanCheckLimits::new(bytes.len(), test_budget()),
+                ),
+                Err(OleanCheckError::DependencyCycle { .. })
+            ),
+            "a self-named definition is not absorbed into a foreign group"
+        );
+
+        // Different safety under one `all` is not one admission (the pin's
+        // `add_mutual` refuses a block that mixes safeties): given closed
+        // bodies, the partial and the unsafe definition each check alone.
+        let witness = Name::from_components(["Fixture", "baseWitness"]);
+        let mut mixed = pair.clone();
+        for (position, info) in mixed[..2].iter_mut().enumerate() {
+            let ConstantInfo::Defn(definition) = info else {
+                panic!("the first two fixture rows are mutual definitions")
+            };
+            definition.value = Expr::const_(witness.clone(), Vec::new());
+            if position == 1 {
+                definition.safety = DefinitionSafety::Unsafe;
+            }
+        }
+        mixed.push(ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: witness,
+                level_params: Vec::new(),
+                type_: Expr::const_(base, Vec::new()),
+            },
+            is_unsafe: false,
+        }));
+        let bytes = standalone_olean(&mixed);
+        let outcome = Engine::from_environment(Environment::new())
+            .check_olean_artifact(
+                &bytes,
+                &KVMap::new(),
+                OleanCheckLimits::new(bytes.len(), test_budget()),
+            )
+            .expect("a partial and an unsafe definition sharing one `all` are two units");
+        assert!(
+            matches!(outcome, Outcome::Complete(_)),
+            "mixed safety must not be merged into one refused block: {outcome:?}"
         );
     }
 
@@ -7547,7 +12906,9 @@ mod tests {
         assert_eq!(checked.declarations.len(), constants.len());
         assert_eq!(checked.engine.environment().len(), constants.len());
         assert!(checked.declarations.iter().all(|declaration| {
-            declaration.checker.schema == fln_checker::admit::ADMISSION_SCHEMA
+            declaration
+                .checker
+                .is_some_and(|c| c.schema == fln_checker::admit::ADMISSION_SCHEMA)
         }));
 
         let environment = checked.engine.environment();
@@ -7793,13 +13154,11 @@ mod tests {
             .expect("both checkers complete the fixed quotient judgment");
 
         assert_eq!(checked.declarations.len(), 4);
-        assert!(
-            checked
-                .declarations
-                .iter()
-                .all(|declaration| declaration.checker.ground
-                    == CheckerAdmissionGround::QuotientPrimitiveChecked)
-        );
+        assert!(checked.declarations.iter().all(|declaration| {
+            declaration
+                .checker
+                .is_some_and(|c| c.ground == CheckerAdmissionGround::QuotientPrimitiveChecked)
+        }));
         for name in [
             Name::from_components(["Quot"]),
             Name::from_components(["Quot", "mk"]),
@@ -7843,7 +13202,7 @@ mod tests {
                 &KVMap::new(),
                 candidate_only,
             ),
-            Err(EngineAdmissionError::CouncilHalted { .. })
+            Err(EngineAdmissionError::CouncilNoAnswer { .. })
         ));
         assert!(
             !uncached
@@ -7869,7 +13228,9 @@ mod tests {
 
         assert_eq!(checked.declarations.len(), 4);
         assert!(checked.declarations.iter().all(|declaration| {
-            declaration.checker.ground == CheckerAdmissionGround::InductiveNonrecursiveChecked
+            declaration
+                .checker
+                .is_some_and(|c| c.ground == CheckerAdmissionGround::InductiveNonrecursiveChecked)
         }));
         for name in [
             Name::from_components(["Fixture", "Color"]),
@@ -7899,7 +13260,9 @@ mod tests {
 
         assert_eq!(checked.declarations.len(), 3);
         assert!(checked.declarations.iter().all(|declaration| {
-            declaration.checker.ground == CheckerAdmissionGround::InductiveNonrecursiveChecked
+            declaration
+                .checker
+                .is_some_and(|c| c.ground == CheckerAdmissionGround::InductiveNonrecursiveChecked)
         }));
         for name in [
             Name::from_components(["Fixture", "Witness"]),
@@ -7970,8 +13333,8 @@ mod tests {
         limits.checker.admission.conversion.quick.max_comparisons = 0;
         let result = engine.admit_declaration(declaration, &KVMap::new(), limits);
         assert!(
-            matches!(result, Err(EngineAdmissionError::CouncilHalted { .. })),
-            "checker exhaustion must halt the council, got {result:?}"
+            matches!(result, Err(EngineAdmissionError::CouncilNoAnswer { .. })),
+            "checker exhaustion is a council non-answer, not a halt, got {result:?}"
         );
         assert!(engine.environment().is_empty());
     }
@@ -8019,7 +13382,7 @@ mod tests {
         limits.checker.admission.conversion.quick.max_comparisons = 0;
         assert!(matches!(
             engine.admit_declaration(declaration, &KVMap::new(), limits),
-            Err(EngineAdmissionError::CouncilHalted { .. })
+            Err(EngineAdmissionError::CouncilNoAnswer { .. })
         ));
         assert!(
             !engine
@@ -8197,6 +13560,1452 @@ mod tests {
         ));
     }
 
+    fn fixture_name(text: &str) -> Name {
+        Name::from_components(text.split('.'))
+    }
+
+    fn fixture_constant(text: &str) -> Expr {
+        Expr::const_(fixture_name(text), Vec::new())
+    }
+
+    fn fixture_imports(names: &[&str]) -> Vec<OleanModuleImport> {
+        names
+            .iter()
+            .map(|text| OleanModuleImport {
+                module: fixture_name(text),
+                import_all: false,
+                is_exported: false,
+                is_meta: false,
+            })
+            .collect()
+    }
+
+    fn fixture_axiom(text: &str, type_: Expr) -> ConstantInfo {
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: fixture_name(text),
+                level_params: Vec::new(),
+                type_,
+            },
+            is_unsafe: false,
+        })
+    }
+
+    /// A theorem of `Fixture.P`.
+    fn fixture_theorem(text: &str, value: Expr) -> ConstantInfo {
+        ConstantInfo::Thm(TheoremVal {
+            base: ConstantVal {
+                name: fixture_name(text),
+                level_params: Vec::new(),
+                type_: fixture_constant("Fixture.P"),
+            },
+            value,
+            all: Vec::new(),
+        })
+    }
+
+    /// A closed set shaped so the scheduled door must reassemble serial rows:
+    /// siblings `B`, `C` and `E` import only `A`, so each checks its own copy of a
+    /// name the serial door meets after an earlier sibling's (`t` identical, `s` the
+    /// same statement with another proof, the axiom `q` identical), and `D` imports
+    /// `B` and `C` and repeats `t` inside its own closure.
+    fn sibling_repeat_module_set() -> Vec<(Name, Vec<u8>)> {
+        let witness = || fixture_constant("Fixture.p");
+        let detour = Expr::app(
+            Expr::lam(
+                fixture_name("h"),
+                fixture_constant("Fixture.P"),
+                Expr::bvar(0).expect("test bound variable is in range"),
+                BinderInfo::Default,
+            ),
+            witness(),
+        );
+        let module = |name: &str, constants: &[ConstantInfo], imports: &[&str]| {
+            (
+                fixture_name(name),
+                olean_with_imports(constants, &fixture_imports(imports)),
+            )
+        };
+        vec![
+            module(
+                "Fixture.A",
+                &[
+                    fixture_axiom("Fixture.P", Expr::sort(Level::zero())),
+                    fixture_axiom("Fixture.p", fixture_constant("Fixture.P")),
+                ],
+                &[],
+            ),
+            module(
+                "Fixture.B",
+                &[
+                    fixture_theorem("Fixture.t", witness()),
+                    fixture_theorem("Fixture.s", witness()),
+                ],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.C",
+                &[
+                    fixture_theorem("Fixture.t", witness()),
+                    fixture_theorem("Fixture.s", detour),
+                    fixture_axiom("Fixture.q", fixture_constant("Fixture.P")),
+                ],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.D",
+                &[
+                    fixture_theorem("Fixture.t", witness()),
+                    fixture_theorem("Fixture.u", fixture_constant("Fixture.s")),
+                ],
+                &["Fixture.B", "Fixture.C"],
+            ),
+            module(
+                "Fixture.E",
+                &[fixture_axiom("Fixture.q", fixture_constant("Fixture.P"))],
+                &["Fixture.A"],
+            ),
+        ]
+    }
+
+    fn fixture_inputs(set: &[(Name, Vec<u8>)]) -> Vec<OleanModuleInput<'_>> {
+        // Reversed, so input order and the serial order disagree.
+        set.iter()
+            .rev()
+            .map(|(name, artifact)| OleanModuleInput {
+                name,
+                artifact,
+                server_artifact: None,
+                private_artifact: None,
+            })
+            .collect()
+    }
+
+    fn fixture_jobs(threads: usize) -> super::OleanFrontierJobs {
+        super::OleanFrontierJobs {
+            threads: std::num::NonZeroUsize::new(threads).expect("a positive thread count"),
+            worker_stack_bytes: 2 * 1024 * 1024,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MemoryRetryControl {
+        Accept,
+        ReadingIndexRefusal,
+        RefuseAgain,
+        InvalidProof,
+    }
+
+    /// The real frontier scheduler, decoder, K1 and independent checker over a
+    /// diamond import graph. Only the first worker-boundary memory refusals are
+    /// planted. B and C overlap; E is ready behind them, and D needs both.
+    fn run_frontier_memory_retry(control: MemoryRetryControl, threads: usize) {
+        use super::{OleanFrontierEvent, OleanModuleVerdict};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        let module = |name: &str, constants: &[ConstantInfo], imports: &[&str]| {
+            (
+                fixture_name(name),
+                olean_with_imports(constants, &fixture_imports(imports)),
+            )
+        };
+        let set = vec![
+            module(
+                "Fixture.A",
+                &[
+                    fixture_axiom("Fixture.P", Expr::sort(Level::zero())),
+                    fixture_axiom("Fixture.p", fixture_constant("Fixture.P")),
+                ],
+                &[],
+            ),
+            module(
+                "Fixture.B",
+                &[fixture_theorem(
+                    "Fixture.h",
+                    if matches!(control, MemoryRetryControl::InvalidProof) {
+                        Expr::sort(Level::zero())
+                    } else {
+                        fixture_constant("Fixture.p")
+                    },
+                )],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.C",
+                &[fixture_theorem("Fixture.q", fixture_constant("Fixture.p"))],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.D",
+                &[fixture_theorem(
+                    "Fixture.child",
+                    fixture_constant("Fixture.h"),
+                )],
+                &["Fixture.B", "Fixture.C"],
+            ),
+            module(
+                "Fixture.E",
+                &[fixture_axiom(
+                    "Fixture.other",
+                    fixture_constant("Fixture.P"),
+                )],
+                &["Fixture.A"],
+            ),
+        ];
+        let inputs = fixture_inputs(&set);
+        let limits = OleanCheckLimits::new(set.iter().map(|(_, b)| b.len()).sum(), test_budget());
+        let engine = Engine::from_environment(Environment::new());
+        let options = KVMap::new();
+        let active = AtomicUsize::new(0);
+        let rendezvous = Barrier::new(2);
+        let attempts = Mutex::new(BTreeMap::<Name, usize>::new());
+        let artifacts = Mutex::new(BTreeMap::<Name, super::DecodedOlean>::new());
+        let mut retrying = None;
+        let mut retries = Vec::new();
+        let mut settled = BTreeSet::new();
+        let mut decided = Vec::new();
+
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let frontier = engine
+            .check_olean_frontier_using(
+                &inputs,
+                limits,
+                fixture_jobs(threads),
+                &mut |event| match event {
+                    OleanFrontierEvent::Started { .. } => {
+                        assert!(
+                            retrying.is_none(),
+                            "a fresh job overlapped an isolated retry"
+                        );
+                    }
+                    OleanFrontierEvent::Retrying {
+                        module, previous, ..
+                    } => {
+                        assert_eq!(active.load(Ordering::SeqCst), 0, "workers must drain first");
+                        assert!(retrying.replace(module.clone()).is_none());
+                        assert!(matches!(
+                            previous.first_refusal.cause,
+                            fln_core::outcome::InconclusiveCause::DependencyUnavailable { .. }
+                        ));
+                        retries.push(module.clone());
+                    }
+                    OleanFrontierEvent::Settled { row, .. } => {
+                        assert!(
+                            settled.insert(row.name.clone()),
+                            "one settled row per module"
+                        );
+                        if retrying.as_ref() == Some(&row.name) {
+                            retrying = None;
+                        }
+                    }
+                    OleanFrontierEvent::Decided { row, .. } => decided.push(row.name.clone()),
+                },
+                &|job| {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let _active = Active(&active);
+                    let attempt = {
+                        let mut attempts = attempts.lock().expect("attempt log lock");
+                        let at = attempts.entry(job.name.clone()).or_default();
+                        *at += 1;
+                        *at
+                    };
+                    {
+                        let mut artifacts = artifacts.lock().expect("artifact log lock");
+                        if let Some(first) = artifacts.get(&job.name) {
+                            assert_eq!(
+                                first, &job.artifact,
+                                "retry decodes the same full artifact"
+                            );
+                        } else {
+                            artifacts.insert(job.name.clone(), job.artifact.clone());
+                        }
+                    }
+                    let memory_root = matches!(
+                        job.name.to_display_string().as_str(),
+                        "Fixture.B" | "Fixture.C"
+                    );
+                    if memory_root && attempt == 1 && threads > 1 {
+                        rendezvous.wait();
+                    }
+                    if memory_root && attempt == 1
+                        || (job.name == fixture_name("Fixture.B")
+                            && matches!(control, MemoryRetryControl::RefuseAgain))
+                    {
+                        let index = job.index;
+                        if matches!(control, MemoryRetryControl::ReadingIndexRefusal) {
+                            let started = std::time::Instant::now();
+                            let error = super::ArtifactReadings::new_with_reserve(
+                                &job.artifact.independent,
+                                // Produce a real TryReserveError without asking
+                                // the host to consume an enormous allocation.
+                                |readings, _| readings.try_reserve(usize::MAX),
+                            )
+                            .err()
+                            .expect("the reading index reservation is refused");
+                            let error = error
+                                .into_nonanswer::<()>()
+                                .expect_err("a reading-index allocation stays a typed check error");
+                            assert!(matches!(&error, OleanCheckError::AllocationFailure {
+                                resource: ".olean independent checker readings",
+                                requested,
+                            } if *requested == job.artifact.constants.len()));
+                            let host_memory_refusal = super::olean_host_memory_refusal(&error);
+                            assert!(host_memory_refusal);
+                            drop(job);
+                            return super::FrontierDone {
+                                index,
+                                host_memory_refusal,
+                                verdict: super::frontier_error_verdict(error),
+                                accepted: None,
+                                engine: None,
+                                elapsed: started.elapsed(),
+                                retained: None,
+                                memory: super::OleanFrontierMemoryAttribution::default(),
+                                policy_summary: super::CheckerPolicySummary::empty(
+                                    super::VerificationPolicy::Release,
+                                ),
+                            };
+                        }
+                        drop(job);
+                        return super::frontier_guarded(
+                            index,
+                            false,
+                            std::time::Instant::now(),
+                            || {
+                                std::panic::panic_any(super::HostAllocationFailure {
+                                    requested: 4096,
+                                })
+                            },
+                        );
+                    }
+                    if attempt == 2 {
+                        assert_eq!(active.load(Ordering::SeqCst), 1, "retry must run alone");
+                    }
+                    engine.frontier_check_module(job, &options, limits)
+                },
+                &|index| {
+                    super::decode_olean_module_input_with(
+                        &inputs[index],
+                        limits,
+                        super::CheckerReading::Read,
+                    )
+                },
+            )
+            .expect("a memory refusal is a module result, not a scheduler failure");
+        assert_eq!(
+            frontier.rows.len(),
+            set.len(),
+            "retries are not extra modules"
+        );
+        assert_eq!(settled.len(), set.len());
+        assert_eq!(
+            decided,
+            set.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        );
+        assert!(retrying.is_none());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let row = |name: &str| {
+            frontier
+                .rows
+                .iter()
+                .find(|row| row.name == fixture_name(name))
+                .expect("fixture row")
+        };
+        let attempts = attempts.into_inner().expect("attempt counts");
+        for name in ["Fixture.B", "Fixture.C"] {
+            assert_eq!(
+                attempts[&fixture_name(name)],
+                if threads == 1 { 1 } else { 2 }
+            );
+            assert_eq!(row(name).memory_retry.is_some(), threads > 1);
+            if let Some(retry) = &row(name).memory_retry {
+                assert!(row(name).elapsed >= retry.first_elapsed);
+            }
+        }
+        if threads == 1 {
+            assert!(retries.is_empty(), "a refusal while alone is final");
+            assert!(matches!(
+                row("Fixture.B").verdict,
+                OleanModuleVerdict::Inconclusive(_)
+            ));
+            assert!(matches!(
+                row("Fixture.D").verdict,
+                OleanModuleVerdict::Blocked { .. }
+            ));
+            return;
+        }
+        assert_eq!(
+            retries,
+            [fixture_name("Fixture.B"), fixture_name("Fixture.C")]
+        );
+        assert!(matches!(
+            row("Fixture.C").verdict,
+            OleanModuleVerdict::Accepted { .. }
+        ));
+        assert!(row("Fixture.E").memory_retry.is_none());
+        match control {
+            MemoryRetryControl::Accept | MemoryRetryControl::ReadingIndexRefusal => {
+                assert!(
+                    frontier
+                        .rows
+                        .iter()
+                        .all(|row| matches!(row.verdict, OleanModuleVerdict::Accepted { .. }))
+                );
+                let baseline = engine
+                    .check_olean_frontier(&inputs, &options, limits)
+                    .expect("unplanted control");
+                assert_eq!(
+                    frontier
+                        .engine
+                        .as_ref()
+                        .expect("accepted closure")
+                        .logical_root(&options),
+                    baseline
+                        .engine
+                        .as_ref()
+                        .expect("control closure")
+                        .logical_root(&options),
+                    "retry publishes exactly the fully checked control environment",
+                );
+                assert!(baseline.rows.iter().all(|row| row.memory_retry.is_none()));
+            }
+            MemoryRetryControl::RefuseAgain => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Inconclusive(_)
+                ));
+                assert!(matches!(
+                    row("Fixture.D").verdict,
+                    OleanModuleVerdict::Blocked { .. }
+                ));
+            }
+            MemoryRetryControl::InvalidProof => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Failed(_)
+                ));
+                assert!(matches!(
+                    row("Fixture.D").verdict,
+                    OleanModuleVerdict::Blocked { .. }
+                ));
+            }
+        }
+        let accepted = frontier
+            .engine
+            .as_ref()
+            .expect("accepted modules still merge");
+        assert_eq!(
+            accepted.environment().contains(&fixture_name("Fixture.h")),
+            matches!(
+                control,
+                MemoryRetryControl::Accept | MemoryRetryControl::ReadingIndexRefusal
+            )
+        );
+        assert_eq!(
+            accepted
+                .environment()
+                .contains(&fixture_name("Fixture.child")),
+            matches!(
+                control,
+                MemoryRetryControl::Accept | MemoryRetryControl::ReadingIndexRefusal
+            )
+        );
+    }
+
+    #[test]
+    fn frontier_memory_retry_drains_workers_rechecks_and_unblocks_importers() {
+        run_frontier_memory_retry(MemoryRetryControl::Accept, 2);
+    }
+
+    #[test]
+    fn frontier_memory_retry_recovers_a_checker_reading_index_allocation() {
+        run_frontier_memory_retry(MemoryRetryControl::ReadingIndexRefusal, 2);
+    }
+
+    #[test]
+    fn frontier_memory_retry_stops_after_one_isolated_refusal() {
+        run_frontier_memory_retry(MemoryRetryControl::RefuseAgain, 2);
+    }
+
+    #[test]
+    fn frontier_memory_retry_cannot_admit_a_refused_proof_or_its_importers() {
+        run_frontier_memory_retry(MemoryRetryControl::InvalidProof, 2);
+    }
+
+    #[test]
+    fn frontier_memory_retry_does_not_repeat_a_refusal_that_was_already_alone() {
+        run_frontier_memory_retry(MemoryRetryControl::Accept, 1);
+    }
+
+    #[test]
+    fn frontier_admission_control_never_exceeds_synthetic_estimate_limit_and_populates_component_peaks()
+     {
+        use super::{
+            FrontierEstimateDirection, FrontierMemorySample, FrontierMemorySource,
+            OleanModuleVerdict,
+        };
+        use std::sync::Mutex;
+
+        struct SyntheticTable {
+            rss_bytes: u64,
+            limit_bytes: u64,
+            estimates: [u64; 5],
+        }
+
+        impl FrontierMemorySource for SyntheticTable {
+            fn sample(&self) -> FrontierMemorySample {
+                FrontierMemorySample {
+                    rss_bytes: self.rss_bytes,
+                    limit_bytes: Some(self.limit_bytes),
+                }
+            }
+
+            fn estimate_bytes(&self, index: usize, closure_decoded_bytes: u64) -> u64 {
+                assert!(
+                    closure_decoded_bytes > 0,
+                    "closure decoded estimate must be positive for valid module {index}"
+                );
+                self.estimates[index]
+            }
+        }
+
+        let module = |name: &str, constants: &[ConstantInfo], imports: &[&str]| {
+            (
+                fixture_name(name),
+                olean_with_imports(constants, &fixture_imports(imports)),
+            )
+        };
+        // A -> {B (60), C (60), E (25), Huge (150)} under rss=10, limit=100.
+        // B and C (10 + 60 + 60 = 130 > 100) must never run concurrently;
+        // B and E (10 + 60 + 25 = 95 <= 100) may overlap; Huge (150 > 100)
+        // waits until in_flight == 0 and then runs alone without deadlocking.
+        let set = [
+            module(
+                "Fixture.A",
+                &[
+                    fixture_axiom("Fixture.P", Expr::sort(Level::zero())),
+                    fixture_axiom("Fixture.p", fixture_constant("Fixture.P")),
+                ],
+                &[],
+            ),
+            module(
+                "Fixture.B",
+                &[fixture_theorem("Fixture.b", fixture_constant("Fixture.p"))],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.C",
+                &[fixture_theorem("Fixture.c", fixture_constant("Fixture.p"))],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.E",
+                &[fixture_theorem("Fixture.e", fixture_constant("Fixture.p"))],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.Huge",
+                &[fixture_theorem(
+                    "Fixture.huge",
+                    fixture_constant("Fixture.p"),
+                )],
+                &["Fixture.A"],
+            ),
+        ];
+        let table = SyntheticTable {
+            rss_bytes: 10,
+            limit_bytes: 100,
+            estimates: [20, 60, 60, 25, 150],
+        };
+        let inputs: Vec<OleanModuleInput<'_>> = set
+            .iter()
+            .map(|(name, artifact)| OleanModuleInput {
+                name,
+                artifact,
+                server_artifact: None,
+                private_artifact: None,
+            })
+            .collect();
+        let limits = OleanCheckLimits::new(set.iter().map(|(_, b)| b.len()).sum(), test_budget());
+        let engine = Engine::from_environment(Environment::new());
+        let options = KVMap::new();
+        let in_flight = Mutex::new(Vec::<usize>::new());
+        let max_concurrency = std::sync::atomic::AtomicUsize::new(0);
+
+        let frontier = engine
+            .check_olean_frontier_using_with_memory(
+                &inputs,
+                limits,
+                fixture_jobs(4),
+                &mut |_| {},
+                super::FrontierRunHooks {
+                    check: &|job| {
+                        {
+                            let mut active = in_flight.lock().expect("active lock");
+                            active.push(job.index);
+                            let count = active.len();
+                            max_concurrency.fetch_max(count, std::sync::atomic::Ordering::SeqCst);
+                            if count > 1 {
+                                let committed: u64 = active
+                                    .iter()
+                                    .map(|idx| table.estimates[*idx])
+                                    .fold(table.rss_bytes, u64::saturating_add);
+                                assert!(
+                                    committed <= table.limit_bytes,
+                                    "concurrent jobs {active:?} exceeded synthetic limit: {committed} > {}",
+                                    table.limit_bytes
+                                );
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        let done = engine.frontier_check_module(job, &options, limits);
+                        in_flight
+                            .lock()
+                            .expect("active lock")
+                            .retain(|idx| *idx != done.index);
+                        done
+                    },
+                    decode: &|index| {
+                        super::decode_olean_module_input_with(
+                            &inputs[index],
+                            limits,
+                            super::CheckerReading::Read,
+                        )
+                    },
+                    memory: &table,
+                },
+            )
+            .expect("frontier completes without stalling");
+
+        assert_eq!(frontier.rows.len(), 5);
+        assert!(
+            max_concurrency.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "B (60) and E (25) fit together under rss=10, limit=100"
+        );
+        for row in &frontier.rows {
+            assert!(
+                matches!(row.verdict, OleanModuleVerdict::Accepted { .. }),
+                "{row:?}"
+            );
+            let m = row.memory;
+            assert!(m.decoded_olean_bytes > 0, "{row:?}");
+            assert!(m.k1_environment_delta_bytes > 0, "{row:?}");
+            assert!(m.checker_bytes > 0, "{row:?}");
+            assert!(m.admitted_entries_bytes > 0, "{row:?}");
+            assert_eq!(
+                m.peak_bytes,
+                m.k1_environment_delta_bytes
+                    + m.checker_bytes
+                    + m.decoded_olean_bytes
+                    + m.admitted_entries_bytes
+            );
+            assert_eq!(
+                m.estimate_error_bytes,
+                m.peak_bytes.abs_diff(m.estimated_bytes)
+            );
+            assert_eq!(
+                m.estimate_direction,
+                if m.estimated_bytes > m.peak_bytes {
+                    FrontierEstimateDirection::Over
+                } else if m.estimated_bytes < m.peak_bytes {
+                    FrontierEstimateDirection::Under
+                } else {
+                    FrontierEstimateDirection::Exact
+                }
+            );
+        }
+        let by_name = |target: &str| {
+            frontier
+                .rows
+                .iter()
+                .find(|row| row.name == fixture_name(target))
+                .expect("row present")
+        };
+        assert!(
+            by_name("Fixture.C").memory.admission_deferrals >= 1,
+            "C (60) must wait while B (60) is running"
+        );
+        assert!(
+            by_name("Fixture.Huge").memory.admission_deferrals >= 1,
+            "Huge (150) must wait until in_flight == 0"
+        );
+    }
+
+    #[test]
+    fn frontier_memory_retry_uses_typed_refusals_not_diagnostic_text() {
+        let memory_errors = [
+            OleanCheckError::HostMemory { requested: 4096 },
+            OleanCheckError::AllocationFailure {
+                resource: "test",
+                requested: 3,
+            },
+            OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                index: 1,
+                error: Box::new(EngineAdmissionError::AllocationFailure {
+                    resource: "test declaration",
+                    requested: 4,
+                }),
+            }),
+            OleanCheckError::Decode(OleanDecodeError::Declaration(
+                OleanDeclarationError::AllocationRefused { requested: 7 },
+            )),
+            OleanCheckError::ModuleDecode {
+                module: fixture_name("Fixture.Decode"),
+                error: OleanDecodeError::Declaration(OleanDeclarationError::AllocationRefused {
+                    requested: 7,
+                }),
+            },
+        ];
+        for error in memory_errors {
+            assert!(super::olean_host_memory_refusal(&error), "{error:?}");
+        }
+        let other_errors = [
+            OleanCheckError::DeclarationLimit {
+                observed: 2,
+                limit: 1,
+            },
+            OleanCheckError::Admission(EngineAdmissionError::CouncilNoAnswer {
+                summary: "host memory: this text is not an allocation error".to_owned(),
+            }),
+            OleanCheckError::Admission(EngineAdmissionError::KernelRejected {
+                class: RejectClass::LooseBVar,
+                message: "host memory".to_owned(),
+            }),
+            OleanCheckError::InternalInvariant {
+                detail: "host memory",
+            },
+            OleanCheckError::Decode(OleanDecodeError::Declaration(
+                OleanDeclarationError::Budget {
+                    visited: 6,
+                    budget: 5,
+                },
+            )),
+        ];
+        for error in other_errors {
+            assert!(!super::olean_host_memory_refusal(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn checker_reading_index_unavailability_does_not_become_a_memory_refusal() {
+        use super::{ArtifactReadings, ArtifactReadingsError, Inconclusive, IndependentReading};
+
+        for description in [
+            "host memory: diagnostic text only",
+            "object budget exhausted after 5",
+        ] {
+            let reading = IndependentReading::Unread(description.to_owned());
+            let error = ArtifactReadings::new_with_reserve(&reading, |_, _| {
+                panic!("an unread artifact must not reserve a reading index")
+            })
+            .err()
+            .expect("the checker has no reading");
+            assert!(matches!(error, ArtifactReadingsError::Unavailable(_)));
+            assert_eq!(
+                error.to_string(),
+                format!("fln-checker could not read the .olean itself: {description}")
+            );
+            assert_eq!(
+                error
+                    .into_nonanswer::<()>()
+                    .expect("unread input is not an allocation error"),
+                Outcome::Inconclusive(Inconclusive::dependency_unavailable(format!(
+                    "fln-checker could not read the .olean itself: {description}"
+                ))),
+            );
+        }
+
+        let bytes = standalone_olean(&binder_declarations(BinderInfo::Default));
+        let decoded = decode_olean_artifact(&bytes, OleanDecodeLimits::new(bytes.len()))
+            .expect("real artifact decodes");
+        let IndependentReading::Read(mut entries) = decoded.independent else {
+            panic!("the independent reader also reads the fixture");
+        };
+        let first = entries.first().expect("a nonempty reading").clone();
+        let expected = format!(
+            "fln-checker read `{}` twice in one .olean",
+            super::checker_name_text(&first.0)
+        );
+        let control = ArtifactReadings::new(&IndependentReading::Read(entries.clone()))
+            .unwrap_or_else(|error| panic!("a valid reading is indexed: {error}"));
+        assert_eq!(control.0.len(), entries.len());
+        entries.push(first);
+        let error = ArtifactReadings::new(&IndependentReading::Read(entries))
+            .err()
+            .expect("a repeated reader name is unavailable");
+        assert!(matches!(error, ArtifactReadingsError::Unavailable(_)));
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            error
+                .into_nonanswer::<()>()
+                .expect("a duplicate reading is not an allocation error"),
+            Outcome::Inconclusive(Inconclusive::dependency_unavailable(expected)),
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DecodeRetryControl {
+        Accept,
+        RefuseAgain,
+        InvalidProof,
+        MalformedArtifact,
+        FirstBudget,
+        FirstPanic,
+        RetryPanic,
+    }
+
+    /// Real bytes, both readers, import planning and the full council. Only
+    /// worker-boundary failures are planted; no decoded value is substituted.
+    fn run_initial_decode_memory_retry(control: DecodeRetryControl) {
+        use super::{OleanFrontierEvent, OleanModuleVerdict};
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let module = |name: &str, constants: &[ConstantInfo], imports: &[&str]| {
+            (
+                fixture_name(name),
+                olean_with_imports(constants, &fixture_imports(imports)),
+            )
+        };
+        let mut set = [
+            module(
+                "Fixture.A",
+                &[
+                    fixture_axiom("Fixture.P", Expr::sort(Level::zero())),
+                    fixture_axiom("Fixture.p", fixture_constant("Fixture.P")),
+                ],
+                &[],
+            ),
+            module(
+                "Fixture.B",
+                &[fixture_theorem(
+                    "Fixture.h",
+                    if matches!(control, DecodeRetryControl::InvalidProof) {
+                        Expr::sort(Level::zero())
+                    } else {
+                        fixture_constant("Fixture.p")
+                    },
+                )],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.C",
+                &[fixture_theorem("Fixture.q", fixture_constant("Fixture.p"))],
+                &["Fixture.A"],
+            ),
+            module(
+                "Fixture.D",
+                &[fixture_theorem(
+                    "Fixture.child",
+                    fixture_constant("Fixture.h"),
+                )],
+                &["Fixture.B", "Fixture.C"],
+            ),
+        ];
+        if matches!(control, DecodeRetryControl::MalformedArtifact) {
+            set[1].1[0] ^= u8::MAX;
+        }
+        // Input order disagrees with import order; B and A are the two initial
+        // workers, and D/C have not started when both refuse memory.
+        let inputs: Vec<_> = [1, 0, 3, 2]
+            .into_iter()
+            .map(|index| OleanModuleInput {
+                name: &set[index].0,
+                artifact: &set[index].1,
+                server_artifact: None,
+                private_artifact: None,
+            })
+            .collect();
+        let limits = OleanCheckLimits::new(
+            set.iter().map(|(_, bytes)| bytes.len()).sum(),
+            test_budget(),
+        );
+        let engine = Engine::from_environment(Environment::new());
+        let options = KVMap::new();
+        let active = AtomicUsize::new(0);
+        let rendezvous = Barrier::new(2);
+        let attempts = Mutex::new(vec![0_usize; inputs.len()]);
+        let calls = Mutex::new(Vec::new());
+        let transient = Mutex::new(Vec::new());
+        let mut settled = BTreeSet::new();
+        let mut checked = BTreeSet::new();
+        let mut decided = Vec::new();
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let frontier = engine
+            .check_olean_frontier_using(
+                &inputs,
+                limits,
+                fixture_jobs(2),
+                &mut |event| match event {
+                    OleanFrontierEvent::Started { module, .. } => {
+                        checked.insert(module.clone());
+                    }
+                    OleanFrontierEvent::Settled { row, .. } => {
+                        assert!(settled.insert(row.name.clone()));
+                    }
+                    OleanFrontierEvent::Decided { row, .. } => decided.push(row.name.clone()),
+                    OleanFrontierEvent::Retrying { .. } => {
+                        panic!("these council checks do not refuse memory")
+                    }
+                },
+                &|job| engine.frontier_check_module(job, &options, limits),
+                &|index| {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let _active = Active(&active);
+                    let attempt = {
+                        let mut attempts = attempts.lock().expect("attempt counts");
+                        attempts[index] += 1;
+                        attempts[index]
+                    };
+                    calls.lock().expect("decode calls").push((index, attempt));
+                    if index < 2 && attempt == 1 {
+                        let allocation = Arc::new(());
+                        transient
+                            .lock()
+                            .expect("transient decode state")
+                            .push(Arc::downgrade(&allocation));
+                        // Allocate a real decoded artifact before the planted
+                        // failure. Its owned terms must be dropped before retry.
+                        let _decoded = super::decode_olean_module_input_with(
+                            &inputs[index],
+                            limits,
+                            super::CheckerReading::Read,
+                        );
+                        rendezvous.wait();
+                        if index == 0 {
+                            match control {
+                                DecodeRetryControl::FirstBudget => {
+                                    return Err(OleanCheckError::ModuleDecode {
+                                        module: inputs[index].name.clone(),
+                                        error: OleanDecodeError::Declaration(
+                                            OleanDeclarationError::Budget {
+                                                visited: 6,
+                                                budget: 5,
+                                            },
+                                        ),
+                                    });
+                                }
+                                DecodeRetryControl::FirstPanic => {
+                                    panic!("decoder invariant fixture")
+                                }
+                                _ => std::panic::panic_any(super::HostAllocationFailure {
+                                    requested: 4096,
+                                }),
+                            }
+                        }
+                        return Err(OleanCheckError::ModuleDecode {
+                            module: inputs[index].name.clone(),
+                            error: OleanDecodeError::Declaration(
+                                OleanDeclarationError::AllocationRefused { requested: 8192 },
+                            ),
+                        });
+                    }
+                    let isolated = std::thread::current()
+                        .name()
+                        .is_some_and(|name| name == "fln-olean-decode-isolated");
+                    if attempt > 1 || isolated {
+                        assert!(isolated, "a retry runs on the isolated decoder");
+                        assert_eq!(
+                            active.load(Ordering::SeqCst),
+                            1,
+                            "retries and unstarted decodes run alone"
+                        );
+                        assert!(
+                            transient
+                                .lock()
+                                .expect("transient decode state")
+                                .iter()
+                                .all(|allocation| allocation.upgrade().is_none()),
+                            "first-attempt state must be released before retry"
+                        );
+                    } else {
+                        // A non-memory first error does not close dispatch. A fresh
+                        // job may be claimed before the sibling reports its OOM.
+                        assert!(matches!(
+                            control,
+                            DecodeRetryControl::FirstBudget | DecodeRetryControl::FirstPanic
+                        ));
+                    }
+                    if index == 0 {
+                        match control {
+                            DecodeRetryControl::RefuseAgain => {
+                                return Err(OleanCheckError::HostMemory { requested: 4096 });
+                            }
+                            DecodeRetryControl::RetryPanic => {
+                                panic!("isolated decoder invariant fixture")
+                            }
+                            _ => {}
+                        }
+                    }
+                    super::decode_olean_module_input_with(
+                        &inputs[index],
+                        limits,
+                        super::CheckerReading::Read,
+                    )
+                },
+            )
+            .expect("decode refusal is a module result, not a dispatcher failure");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(frontier.rows.len(), set.len());
+        assert_eq!(settled.len(), set.len());
+        let mut unique = decided.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), set.len());
+        let row = |name: &str| {
+            frontier
+                .rows
+                .iter()
+                .find(|row| row.name == fixture_name(name))
+                .expect("fixture row")
+        };
+        let repeated_b = !matches!(
+            control,
+            DecodeRetryControl::FirstBudget | DecodeRetryControl::FirstPanic
+        );
+        assert_eq!(
+            *attempts.lock().expect("attempt counts"),
+            [if repeated_b { 2 } else { 1 }, 2, 1, 1]
+        );
+        let calls = calls.into_inner().expect("decode calls");
+        if repeated_b {
+            assert_eq!(
+                &calls[2..],
+                [(0, 2), (1, 2), (2, 1), (3, 1)],
+                "drain, retry in input order, then finish unstarted modules serially"
+            );
+        } else {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, attempt)| *attempt == 2)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [(1, 2)]
+            );
+        }
+        assert!(frontier.rows.iter().all(|row| row.memory_retry.is_none()));
+        assert!(
+            row("Fixture.A")
+                .decode_memory_retry
+                .as_ref()
+                .is_some_and(|retry| retry.retry_result.is_ok())
+        );
+        assert_eq!(row("Fixture.B").decode_memory_retry.is_some(), repeated_b);
+        for name in ["Fixture.C", "Fixture.D"] {
+            assert!(row(name).decode_memory_retry.is_none());
+        }
+        let result = frontier
+            .engine
+            .as_ref()
+            .expect("accepted fixture declarations merge");
+        if matches!(control, DecodeRetryControl::Accept) {
+            assert!(
+                frontier
+                    .rows
+                    .iter()
+                    .all(|row| matches!(row.verdict, OleanModuleVerdict::Accepted { .. }))
+            );
+            assert_eq!(
+                decided,
+                set.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            );
+            assert!(
+                row("Fixture.B")
+                    .decode_memory_retry
+                    .as_ref()
+                    .expect("B decode retry")
+                    .retry_result
+                    .is_ok()
+            );
+            let baseline = engine
+                .check_olean_frontier(&inputs, &options, limits)
+                .expect("serial fixture frontier");
+            assert_eq!(
+                result.logical_root(&options),
+                baseline
+                    .engine
+                    .expect("baseline merge")
+                    .logical_root(&options)
+            );
+            assert_eq!(checked.len(), inputs.len());
+            return;
+        }
+        assert!(
+            result
+                .environment()
+                .find(&fixture_name("Fixture.h"))
+                .is_none()
+        );
+        assert!(
+            result
+                .environment()
+                .find(&fixture_name("Fixture.child"))
+                .is_none()
+        );
+        assert!(
+            matches!(&row("Fixture.D").verdict, OleanModuleVerdict::Blocked { by } if *by == fixture_name("Fixture.B"))
+        );
+        assert!(!checked.contains(&fixture_name("Fixture.D")));
+        match control {
+            DecodeRetryControl::RefuseAgain => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Inconclusive(_)
+                ));
+                assert!(matches!(
+                    row("Fixture.B")
+                        .decode_memory_retry
+                        .as_ref()
+                        .expect("B retry")
+                        .retry_result,
+                    Err(OleanCheckError::HostMemory { .. })
+                ));
+                assert!(!checked.contains(&fixture_name("Fixture.B")));
+            }
+            DecodeRetryControl::InvalidProof => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Failed(OleanCheckError::Admission(_))
+                ));
+                assert!(
+                    row("Fixture.B")
+                        .decode_memory_retry
+                        .as_ref()
+                        .expect("B retry")
+                        .retry_result
+                        .is_ok()
+                );
+                assert!(
+                    checked.contains(&fixture_name("Fixture.B")),
+                    "successful decode must still reach the council"
+                );
+            }
+            DecodeRetryControl::MalformedArtifact => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Failed(OleanCheckError::ModuleDecode { .. })
+                ));
+                assert!(!checked.contains(&fixture_name("Fixture.B")));
+            }
+            DecodeRetryControl::FirstBudget => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::Inconclusive(_)
+                ));
+                assert!(!checked.contains(&fixture_name("Fixture.B")));
+            }
+            DecodeRetryControl::FirstPanic | DecodeRetryControl::RetryPanic => {
+                assert!(matches!(
+                    row("Fixture.B").verdict,
+                    OleanModuleVerdict::InternalFault(_)
+                ));
+                assert!(!checked.contains(&fixture_name("Fixture.B")));
+            }
+            DecodeRetryControl::Accept => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_restores_the_import_graph_and_rechecks_every_declaration() {
+        run_initial_decode_memory_retry(DecodeRetryControl::Accept);
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_stops_after_one_refusal_and_blocks_importers() {
+        run_initial_decode_memory_retry(DecodeRetryControl::RefuseAgain);
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_cannot_admit_an_invalid_proof() {
+        run_initial_decode_memory_retry(DecodeRetryControl::InvalidProof);
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_redecodes_and_refuses_malformed_bytes() {
+        run_initial_decode_memory_retry(DecodeRetryControl::MalformedArtifact);
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_does_not_retry_explicit_budgets_or_panics() {
+        run_initial_decode_memory_retry(DecodeRetryControl::FirstBudget);
+        run_initial_decode_memory_retry(DecodeRetryControl::FirstPanic);
+        run_initial_decode_memory_retry(DecodeRetryControl::RetryPanic);
+    }
+
+    #[test]
+    fn initial_decode_memory_retry_does_not_repeat_an_already_isolated_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let results = super::decode_olean_module_inputs_using(1, fixture_jobs(4), &|_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(super::HostAllocationFailure { requested: 4096 })
+        })
+        .expect("an isolated allocation refusal is a module result");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            results[0].result,
+            Err(OleanCheckError::HostMemory { requested: 4096 })
+        ));
+        assert!(results[0].memory_retry.is_none());
+    }
+
+    /// The scheduled door's answer is the serial door's, value for value.
+    fn assert_same_set_answer(
+        serial: &Result<Outcome<super::CheckedOleanSet>, OleanCheckError>,
+        scheduled: &Result<Outcome<super::CheckedOleanSet>, OleanCheckError>,
+        what: &str,
+    ) {
+        match (serial, scheduled) {
+            (Ok(Outcome::Complete(serial)), Ok(Outcome::Complete(scheduled))) => {
+                super::assert_checked_sets_identical(serial, scheduled, what);
+            }
+            (Ok(Outcome::Inconclusive(serial)), Ok(Outcome::Inconclusive(scheduled))) => {
+                assert_eq!(serial, scheduled, "{what}");
+            }
+            (Ok(Outcome::InternalFault(serial)), Ok(Outcome::InternalFault(scheduled))) => {
+                assert_eq!(serial, scheduled, "{what}");
+            }
+            (Err(serial), Err(scheduled)) => assert_eq!(serial, scheduled, "{what}"),
+            (serial, scheduled) => {
+                let kind = |answer: &Result<Outcome<super::CheckedOleanSet>, OleanCheckError>| {
+                    match answer {
+                        Ok(Outcome::Complete(_)) => "complete".to_owned(),
+                        Ok(Outcome::Inconclusive(reason)) => format!("inconclusive {reason:?}"),
+                        Ok(Outcome::InternalFault(fault)) => format!("internal fault {fault:?}"),
+                        Err(error) => format!("error {error:?}"),
+                    }
+                };
+                panic!(
+                    "{what}: serial and scheduled answers differ in kind: {} vs {}",
+                    kind(serial),
+                    kind(scheduled)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_module_set_reassembles_the_serial_result_across_sibling_repeats() {
+        let set = sibling_repeat_module_set();
+        let inputs = fixture_inputs(&set);
+        let limits = OleanCheckLimits::new(
+            set.iter().map(|(_, artifact)| artifact.len()).sum(),
+            test_budget(),
+        );
+        let engine = Engine::from_environment(Environment::new());
+        let serial = engine.check_olean_modules(&inputs, &KVMap::new(), limits);
+        let Ok(Outcome::Complete(checked)) = &serial else {
+            panic!("the fixture set must complete serially: {serial:?}");
+        };
+        // The serial planner must meet `C`'s and `E`'s copies after earlier ones,
+        // or this fixture exercises nothing a closure-only check would miss.
+        let rows = |module: &str| -> Vec<String> {
+            checked
+                .modules
+                .iter()
+                .find(|checked| checked.name == fixture_name(module))
+                .expect("fixture module")
+                .declarations
+                .iter()
+                .map(|row| row.name.to_display_string())
+                .collect()
+        };
+        assert_eq!(rows("Fixture.C"), ["Fixture.q", "Fixture.t", "Fixture.s"]);
+        assert_eq!(rows("Fixture.E"), ["Fixture.q"]);
+        let last = checked.modules.last().expect("five modules");
+        assert_eq!(last.name, fixture_name("Fixture.E"));
+        assert_eq!(last.base_logical_root, last.result_logical_root);
+        for threads in [1, 2, 3, 5] {
+            let scheduled = engine.check_olean_modules_scheduled(
+                &inputs,
+                &KVMap::new(),
+                limits,
+                fixture_jobs(threads),
+                None,
+            );
+            assert_same_set_answer(&serial, &scheduled, &format!("{threads} threads"));
+        }
+    }
+
+    /// Cancelled once some modules are decided, the scheduled door dispatches no
+    /// more, lets the running councils finish, and answers inconclusive; never
+    /// cancelled, it completes.
+    #[test]
+    fn scheduled_module_set_stops_dispatching_once_cancelled() {
+        /// Cancelled from the `after`-th sample on.
+        struct CancelAfter {
+            samples: std::sync::atomic::AtomicUsize,
+            after: usize,
+        }
+        impl super::CancellationProbe for CancelAfter {
+            fn is_cancelled(&self) -> bool {
+                self.samples
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= self.after
+            }
+        }
+        let set = sibling_repeat_module_set();
+        let inputs = fixture_inputs(&set);
+        let limits = OleanCheckLimits::new(
+            set.iter().map(|(_, artifact)| artifact.len()).sum(),
+            test_budget(),
+        );
+        let engine = Engine::from_environment(Environment::new());
+        let run = |after: usize| {
+            let probe = CancelAfter {
+                samples: std::sync::atomic::AtomicUsize::new(0),
+                after,
+            };
+            let answer = engine.check_olean_modules_scheduled(
+                &inputs,
+                &KVMap::new(),
+                limits,
+                fixture_jobs(2),
+                Some(&probe),
+            );
+            (answer, probe.samples.into_inner())
+        };
+        for after in [0, 1] {
+            let (answer, _) = run(after);
+            assert!(
+                matches!(
+                    &answer,
+                    Ok(Outcome::Inconclusive(reason))
+                        if *reason == super::Inconclusive::cancelled("olean-modules/scheduled")
+                ),
+                "cancelled after {after} samples: {answer:?}"
+            );
+        }
+        let (answer, samples) = run(usize::MAX);
+        assert!(matches!(answer, Ok(Outcome::Complete(_))), "{answer:?}");
+        // One sample before the first dispatch and one per decided module.
+        assert_eq!(samples, set.len() + 1);
+    }
+
+    /// Whatever stops the serial door (a rejection, a council with no answer, an
+    /// exhausted kernel, a missing or malformed member) stops the scheduled door
+    /// with the same value, decided by the first module of the serial order, not by
+    /// whichever finished first.
+    #[test]
+    fn scheduled_module_set_stops_where_the_serial_door_stops() {
+        let mut set = sibling_repeat_module_set();
+        // `F` first admits 400 axioms and then offers `Fixture.P` itself as a proof
+        // of `Fixture.P`, which the kernel rejects; `G` cites a constant nobody
+        // declares, which planning refuses before any kernel work. The serial order
+        // reaches `F` first, while `G`, just as ready, stops long before `F` does.
+        let mut slow: Vec<ConstantInfo> = (0..400)
+            .map(|index| fixture_axiom(&format!("Fixture.a{index}"), fixture_constant("Fixture.P")))
+            .collect();
+        slow.push(fixture_theorem(
+            "Fixture.bad1",
+            fixture_constant("Fixture.P"),
+        ));
+        let refused = [fixture_theorem(
+            "Fixture.bad2",
+            fixture_constant("Fixture.nowhere"),
+        )];
+        for (module, constants) in [("Fixture.F", slow.as_slice()), ("Fixture.G", &refused)] {
+            set.push((
+                fixture_name(module),
+                olean_with_imports(constants, &fixture_imports(&["Fixture.A"])),
+            ));
+        }
+        let engine = Engine::from_environment(Environment::new());
+        let limits = OleanCheckLimits::new(
+            set.iter().map(|(_, artifact)| artifact.len()).sum(),
+            test_budget(),
+        );
+        let same = |inputs: &[OleanModuleInput<'_>], limits: OleanCheckLimits, what: &str| {
+            let serial = engine.check_olean_modules(inputs, &KVMap::new(), limits);
+            for threads in [2, 3, 7] {
+                let scheduled = engine.check_olean_modules_scheduled(
+                    inputs,
+                    &KVMap::new(),
+                    limits,
+                    fixture_jobs(threads),
+                    None,
+                );
+                assert_same_set_answer(&serial, &scheduled, &format!("{what}, {threads} threads"));
+            }
+            serial
+        };
+
+        let inputs = fixture_inputs(&set);
+        match same(&inputs, limits, "rejection") {
+            Err(OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                error,
+                ..
+            })) => assert!(
+                matches!(*error, EngineAdmissionError::KernelRejected { .. }),
+                "the serial door stops at the kernel's rejection of `F`: {error:?}"
+            ),
+            other => panic!("the rejecting set must be refused at `F`: {other:?}"),
+        }
+        // On its own, `G` is refused differently, so the value above names `F`.
+        let only_g: Vec<_> = inputs
+            .iter()
+            .copied()
+            .filter(|input| *input.name != fixture_name("Fixture.F"))
+            .collect();
+        assert!(matches!(
+            same(&only_g, limits, "planning refusal"),
+            Err(OleanCheckError::MissingConstants { .. })
+        ));
+
+        // A council whose checker cannot retain anything has no answer. The serial
+        // door returns that error; the frontier would call it inconclusive.
+        let mut silent = limits;
+        silent.admission.checker.environment.max_steps = 0;
+        match same(&inputs, silent, "silent checker") {
+            Err(OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                error,
+                ..
+            })) => assert!(
+                matches!(*error, EngineAdmissionError::CouncilNoAnswer { .. }),
+                "{error:?}"
+            ),
+            other => panic!("a silent checker must leave the council without an answer: {other:?}"),
+        }
+
+        let mut starved = limits;
+        starved.admission.kernel.steps = 0;
+        assert!(matches!(
+            same(&inputs, starved, "starved kernel"),
+            Ok(Outcome::Inconclusive(_))
+        ));
+
+        let without_a: Vec<_> = inputs
+            .iter()
+            .copied()
+            .filter(|input| *input.name != fixture_name("Fixture.A"))
+            .collect();
+        assert!(matches!(
+            same(&without_a, limits, "missing member"),
+            Err(OleanCheckError::MissingModuleImports { .. })
+        ));
+
+        let mut malformed = set.clone();
+        malformed[2].1[0] ^= u8::MAX;
+        assert!(matches!(
+            same(&fixture_inputs(&malformed), limits, "malformed member"),
+            Err(OleanCheckError::ModuleDecode { .. })
+        ));
+    }
+
     #[test]
     fn public_olean_artifact_door_preserves_malformed_input_as_a_typed_refusal() {
         let mut bytes = olean_fixture("Init.BinderNameHint.olean");
@@ -8222,12 +15031,78 @@ mod tests {
 
         let mut limits = OleanDecodeLimits::new(bytes.len());
         limits.declarations = OleanWalkBudget { max_objects: 5 };
-        assert!(matches!(
-            decode_olean_artifact(&bytes, limits),
-            Err(OleanDecodeError::Declaration(
-                OleanDeclarationError::Budget { .. }
-            ))
-        ));
+        let stop =
+            decode_olean_artifact(&bytes, limits).expect_err("five objects cannot decode it");
+        assert_eq!(
+            stop,
+            OleanDecodeError::Declaration(OleanDeclarationError::Budget {
+                visited: 6,
+                budget: 5
+            }),
+            "the stop reports the allowance it exceeded (fln-s97y)"
+        );
+        let usage = stop
+            .resource_usage()
+            .expect("an explicit budget stop has a usage");
+        assert_eq!((usage.allowed, usage.observed), (5, 6));
+        assert!(usage.is_genuine_exhaustion());
+    }
+
+    /// The real frontier over a real pinned module (the checked-in C3 fixture), with a
+    /// planted decode budget: the row is a typed resource exhaustion carrying the
+    /// allowance, never `failed` (fln-s97y). With the decode budget restored, the same
+    /// module is `failed` for a genuine reason (the fixture is a module-system part whose
+    /// `.olean.server` and `.olean.private` are not supplied), so the planted row's verdict
+    /// comes from the budget and nothing else.
+    #[test]
+    fn a_planted_decode_budget_stop_is_an_inconclusive_frontier_row_with_its_allowance() {
+        use fln_core::diag::{ResourceReason, StructuralUnit};
+        use fln_core::outcome::{Inconclusive, InconclusiveCause};
+
+        let bytes = olean_fixture("Init.SizeOfLemmas.olean");
+        let name = Name::from_components(["Init", "SizeOfLemmas"]);
+        let inputs = [OleanModuleInput {
+            name: &name,
+            artifact: &bytes,
+            server_artifact: None,
+            private_artifact: None,
+        }];
+        let engine = Engine::from_environment(Environment::new());
+        let run = |limits: OleanCheckLimits| {
+            let frontier = engine
+                .check_olean_frontier(&inputs, &KVMap::new(), limits)
+                .expect("a one-module set is a frontier, not a whole-set refusal");
+            assert_eq!(frontier.rows.len(), 1);
+            frontier.rows.into_iter().next().expect("one row").verdict
+        };
+
+        let mut planted = OleanCheckLimits::new(bytes.len(), test_budget());
+        planted.decode.declarations = OleanWalkBudget { max_objects: 5 };
+        let verdict = run(planted);
+        match &verdict {
+            super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                cause: InconclusiveCause::ResourceExhausted { usage },
+                ..
+            }) => {
+                assert_eq!(
+                    usage.reason,
+                    ResourceReason::StructuralBudget {
+                        unit: StructuralUnit::ProducedNodes
+                    }
+                );
+                assert_eq!((usage.allowed, usage.observed), (5, 6), "{usage:?}");
+            }
+            other => panic!("a decode budget stop must be inconclusive, got {other:?}"),
+        }
+
+        let control = run(OleanCheckLimits::new(bytes.len(), test_budget()));
+        assert!(
+            matches!(
+                control,
+                super::OleanModuleVerdict::Failed(OleanCheckError::MissingCompanionParts { .. })
+            ),
+            "with the budget restored the module fails for its missing companion parts, got {control:?}"
+        );
     }
 
     #[test]
@@ -8256,6 +15131,380 @@ mod tests {
             rebuild_olean_artifact(&malformed, malformed.len()),
             Err(OleanRebuildError::Region(OleanRegionError::BadMagic))
         ));
+    }
+
+    /// The committed `prelude.olean` chain, byte-identical to the pinned
+    /// v4.32.0 stdlib's `Init/Prelude` exported, server and private parts
+    /// (fln-cli's `olean_verify_rebuild_chain_fixture_is_the_pinned_init_prelude`
+    /// holds that against the installed pin), read from the invoking tree.
+    pub(crate) fn pinned_prelude_chain() -> [Vec<u8>; 3] {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("cargo identifies the invoking crate directory");
+        let dir = manifest_dir.join("../fln-conformance/fixtures/tag_attributes");
+        ["", ".server", ".private"].map(|suffix| {
+            let path = dir.join(format!("prelude.olean{suffix}"));
+            std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("cannot read fixture {}: {error}", path.display()))
+        })
+    }
+
+    #[test]
+    fn public_olean_decoder_reuses_the_pinned_server_declaration_arrays() {
+        let [exported, server, private] = pinned_prelude_chain();
+        let public_view = super::OleanView::parse(&exported).expect("exported view");
+        let server_view =
+            super::OleanView::parse_with_dependencies(&server, &[&exported]).expect("server view");
+        assert!(
+            server_view
+                .reuses_module_constant_arrays(&public_view)
+                .unwrap(),
+            "the real pinned Prelude must take the guarded reuse path"
+        );
+        let limits = OleanDecodeLimits::new(exported.len() + server.len() + private.len());
+        let exported_constants = super::DeclDecoder::new(&public_view, limits.declarations)
+            .decode_module_constants()
+            .expect("exported declarations");
+        let server_constants = super::DeclDecoder::new(&server_view, limits.declarations)
+            .decode_module_constants()
+            .expect("the omitted server pass");
+        assert_eq!(exported_constants, server_constants);
+        let decoded = super::decode_olean_module_artifacts(&exported, &server, &private, limits)
+            .expect("the pinned chain still decodes");
+        assert!(decoded.companion_parts_loaded);
+        assert_eq!(decoded.constants.len(), 2314);
+        assert!(matches!(
+            decoded.independent,
+            super::IndependentReading::Read(_)
+        ));
+    }
+
+    #[test]
+    fn public_olean_decoder_checks_unshared_server_arrays_and_their_budget() {
+        let base = super::OLEAN_REGION_ALIGN as u64;
+        let axiom = |name: &str, type_| {
+            ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: Name::from_components([name]),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                is_unsafe: false,
+            })
+        };
+        let encode = |constants: &[ConstantInfo], part| {
+            super::encode_olean_module(
+                super::OleanModuleWriteInput {
+                    is_module: true,
+                    imports: &[],
+                    constants,
+                    extra_const_names: &[],
+                },
+                super::OleanWriteHeader {
+                    version: 2,
+                    flags: 1,
+                    lean_version: super::OLEAN_PIN_TAG.strip_prefix('v').unwrap(),
+                    githash: super::OLEAN_PIN_COMMIT,
+                    base_addr: part * base,
+                },
+                super::OleanWriteBudget::default(),
+            )
+            .expect("module fixture encodes")
+            .bytes
+        };
+        let public_constants = [axiom("Public", Expr::sort(Level::zero()))];
+        let exported = encode(&public_constants, 1);
+        let private = encode(&public_constants, 3);
+        let server = encode(&[axiom("Server", Expr::sort(Level::zero()))], 2);
+        let limits = OleanDecodeLimits::new(exported.len() + server.len() + private.len());
+        let decode = |server: &[u8], limits| {
+            super::decode_olean_module_artifacts(&exported, server, &private, limits)
+        };
+        assert_eq!(
+            decode(&server, limits)
+                .expect("valid unshared server")
+                .constants,
+            public_constants
+        );
+
+        // Bind either one of the server's arrays to the exported array. Both
+        // arrays still have one member, but their names disagree. A names-only
+        // or constants-only shortcut would silently accept one of these cells.
+        let root = |bytes: &[u8], part| {
+            let start = fln_olean::format::OLEAN_HEADER_SIZE;
+            (u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()) - part * base) as usize
+        };
+        let slot = |field| {
+            let index = fln_olean::format::MODULE_DATA_FIELDS
+                .iter()
+                .filter(|field| field.lean_type != "Bool")
+                .position(|candidate| candidate.name == field)
+                .expect("generated field");
+            8 * (index + 1)
+        };
+        for field in ["constNames", "constants"] {
+            let source = root(&exported, 1) + slot(field);
+            let target = root(&server, 2) + slot(field);
+            let mut altered = server.clone();
+            altered[target..target + 8].copy_from_slice(&exported[source..source + 8]);
+            assert!(matches!(
+                decode(&altered, limits),
+                Err(OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Server,
+                    error: OleanDeclarationError::Shape {
+                        what: "constNames[i] != constants[i].name",
+                        ..
+                    },
+                })
+            ));
+        }
+
+        let mut type_ = Expr::sort(Level::zero());
+        for index in 0..32 {
+            type_ = Expr::forall_e(
+                Name::num(Name::anonymous(), index),
+                Expr::sort(Level::zero()),
+                type_,
+                BinderInfo::Default,
+            );
+        }
+        let larger_server = encode(&[axiom("Server", type_)], 2);
+        let mut limits =
+            OleanDecodeLimits::new(exported.len() + larger_server.len() + private.len());
+        assert!(decode(&larger_server, limits).is_ok());
+        limits.declarations.max_objects = 16;
+        let error = decode(&larger_server, limits).expect_err("unshared server exceeds its budget");
+        assert!(matches!(
+            error,
+            OleanDecodeError::CompanionDeclaration {
+                part: super::OleanCompanionPart::Server,
+                error: OleanDeclarationError::Budget { .. },
+            }
+        ));
+        assert!(error.is_resource_exhaustion());
+        limits.declarations.max_objects = 0;
+        assert!(matches!(
+            decode(&server, limits),
+            Err(OleanDecodeError::Declaration(
+                OleanDeclarationError::Budget { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn public_olean_module_rebuild_door_rederives_a_real_chain_per_part() {
+        use super::{
+            OleanModulePart, OleanModuleParts, OleanPartRebuild, rebuild_olean_module_artifacts,
+        };
+        let [exported, server, private] = pinned_prelude_chain();
+        let total = exported.len() + server.len() + private.len();
+
+        // The standalone door cannot rebuild a companion: its pointers into
+        // the earlier parts resolve nowhere in its own region.
+        for companion in [&server, &private] {
+            assert!(matches!(
+                rebuild_olean_artifact(companion, companion.len()),
+                Err(OleanRebuildError::Region(
+                    OleanRegionError::PtrOutOfBounds { .. }
+                ))
+            ));
+        }
+
+        let chain = OleanModuleParts {
+            exported: &exported,
+            server: Some(&server),
+            private: Some(&private),
+        };
+        let rebuilt = rebuild_olean_module_artifacts(chain, total)
+            .expect("the real pinned chain rebuilds at exactly its own size");
+        assert_eq!(
+            rebuilt.iter().map(|part| part.part).collect::<Vec<_>>(),
+            OleanModulePart::LOAD_ORDER,
+            "one answer per part, in load order"
+        );
+        for (
+            OleanPartRebuild {
+                part,
+                bytes,
+                report,
+            },
+            original,
+        ) in rebuilt.iter().zip([&exported, &server, &private])
+        {
+            assert!(bytes == original, "{part} rebuilds byte-identically");
+            assert!(report.findings.is_empty(), "{part}: {:?}", report.findings);
+            assert_eq!(report.nonzero_padding_bytes, 0, "{part}");
+            if *part == OleanModulePart::Exported {
+                assert_eq!(
+                    report.dependency_pointers, 0,
+                    "the exported part is standalone"
+                );
+            } else {
+                assert!(
+                    report.dependency_pointers > 0,
+                    "{part} never crossed into a predecessor"
+                );
+            }
+        }
+
+        // A load-order prefix is what the Reference's reader accepts too.
+        let prefix = OleanModuleParts {
+            private: None,
+            ..chain
+        };
+        let rebuilt = rebuild_olean_module_artifacts(prefix, total).expect("a prefix rebuilds");
+        assert_eq!(rebuilt.len(), 2);
+        assert!(rebuilt[1].part == OleanModulePart::Server && rebuilt[1].bytes == server);
+
+        // Typed refusals: a gap in load order, the byte bound over the parts
+        // together, and a corrupted companion named as itself.
+        let gap = OleanModuleParts {
+            server: None,
+            ..chain
+        };
+        let refusal = rebuild_olean_module_artifacts(gap, total)
+            .expect_err("a private part without its server part is refused");
+        assert_eq!(
+            refusal,
+            OleanRebuildError::MissingPredecessor {
+                part: OleanModulePart::Private,
+                missing: OleanModulePart::Server,
+            }
+        );
+        assert!(!refusal.is_resource_exhaustion());
+
+        let refusal = rebuild_olean_module_artifacts(chain, total - 1)
+            .expect_err("one byte under the chain's size is refused");
+        assert_eq!(
+            refusal,
+            OleanRebuildError::ArtifactTooLarge {
+                bytes: total,
+                limit: total - 1,
+            }
+        );
+        assert!(refusal.is_resource_exhaustion());
+
+        let mut corrupted = private.clone();
+        corrupted[0] ^= u8::MAX;
+        let refusal = rebuild_olean_module_artifacts(
+            OleanModuleParts {
+                private: Some(&corrupted),
+                ..chain
+            },
+            total,
+        )
+        .expect_err("a corrupted private part is refused");
+        assert_eq!(
+            refusal,
+            OleanRebuildError::PartRegion {
+                part: OleanModulePart::Private,
+                error: OleanRegionError::BadMagic,
+            }
+        );
+        assert!(!refusal.is_resource_exhaustion());
+    }
+
+    /// Both rebuild doors hold every part's header to the pin (bead
+    /// `fln-fur.1`). The rebuild re-derives the header from its parsed fields,
+    /// so the codec alone reproduces a forged one byte for byte: the door's
+    /// check is the only thing standing between the forgery and a verified
+    /// rebuild, and each cell shows that first.
+    #[test]
+    fn public_olean_rebuild_doors_refuse_a_header_the_pin_did_not_write() {
+        use super::{OleanModulePart, OleanModuleParts, rebuild_olean_module_artifacts};
+        let offset = |name: &str| {
+            fln_olean::format::OLEAN_HEADER_FIELDS
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.offset)
+                .expect("a generated header field")
+        };
+        // `(field, offset, byte)`: flags cleared, Lean `5.32.0`, another commit.
+        let forgeries = [
+            ("flags", offset("flags"), 0x00),
+            ("lean_version", offset("lean_version"), b'5'),
+            ("githash", offset("githash"), b'9'),
+        ];
+        let forge = |bytes: &[u8], at: usize, byte: u8| {
+            let mut forged = bytes.to_vec();
+            assert_ne!(forged[at], byte, "the edit must change a byte");
+            forged[at] = byte;
+            forged
+        };
+        let refused_as = |refusal: &OleanRebuildError, part: OleanModulePart, field: &str| {
+            matches!(
+                refusal,
+                OleanRebuildError::HeaderNotPinned { part: refused, mismatch }
+                    if *refused == part && mismatch.field == field
+            ) && refusal.to_string().starts_with(&format!(
+                "incompatible {part} header: header field `{field}`"
+            )) && !refusal.is_resource_exhaustion()
+        };
+
+        let standalone = olean_fixture("Init.BinderNameHint.olean");
+        for (field, at, byte) in forgeries {
+            let forged = forge(&standalone, at, byte);
+            let (codec, _) = fln_olean::rebuild::rebuild(&forged).expect("the codec rebuilds it");
+            assert!(codec == forged, "{field}: the codec reproduces the forgery");
+            let refusal = rebuild_olean_artifact(&forged, forged.len()).expect_err(field);
+            assert!(
+                refused_as(&refusal, OleanModulePart::Exported, field),
+                "{field}: {refusal:?}"
+            );
+        }
+        // The envelope still answers first: a forged header behind a bad magic
+        // is refused as the bad magic.
+        let mut both = forge(&standalone, offset("githash"), b'9');
+        both[0] ^= u8::MAX;
+        assert!(matches!(
+            rebuild_olean_artifact(&both, both.len()),
+            Err(OleanRebuildError::Region(OleanRegionError::BadMagic))
+        ));
+
+        let chain = pinned_prelude_chain();
+        let total = chain.iter().map(Vec::len).sum();
+        let rebuild = |parts: &[Vec<u8>; 3]| {
+            rebuild_olean_module_artifacts(
+                OleanModuleParts {
+                    exported: &parts[0],
+                    server: Some(&parts[1]),
+                    private: Some(&parts[2]),
+                },
+                total,
+            )
+        };
+        assert!(
+            rebuild(&chain).is_ok(),
+            "the unforged pinned chain rebuilds"
+        );
+        for (index, part) in OleanModulePart::LOAD_ORDER.into_iter().enumerate() {
+            for (field, at, byte) in forgeries {
+                let mut parts = chain.clone();
+                parts[index] = forge(&chain[index], at, byte);
+                let loaded: Vec<&[u8]> = parts[..index].iter().map(Vec::as_slice).collect();
+                let (codec, _) =
+                    fln_olean::rebuild::rebuild_with_dependencies(&parts[index], &loaded)
+                        .expect("the codec rebuilds the forged part");
+                assert!(
+                    codec == parts[index],
+                    "{part} {field}: the codec reproduces it"
+                );
+                let refusal = rebuild(&parts).expect_err("a forged part is refused");
+                assert!(
+                    refused_as(&refusal, part, field),
+                    "{part} {field}: {refusal:?}"
+                );
+            }
+        }
+        // Load order decides: an earlier part's forgery is the one reported.
+        let mut parts = chain;
+        parts[2] = forge(&parts[2], offset("flags"), 0x00);
+        parts[1] = forge(&parts[1], offset("githash"), b'9');
+        let refusal = rebuild(&parts).expect_err("two forged parts");
+        assert!(
+            refused_as(&refusal, OleanModulePart::Server, "githash"),
+            "{refusal:?}"
+        );
     }
 
     fn nat_type() -> Expr {
@@ -8528,6 +15777,156 @@ mod tests {
     }
 
     #[test]
+    fn source_program_sidecar_binds_siblings_order_and_each_imported_artifact_part() {
+        use super::source_check::modules::execution::{
+            SourceModuleExecution, SourceProgramExecution,
+        };
+
+        let engine = seeded_engine();
+        let options = KVMap::new();
+        let names = ["Left", "Right", "Main"].map(|name| Name::from_components([name]));
+        let bytes: [&[u8]; 3] = [b"def left := 11", b"def right := 22", b"#eval (42 : Nat)"];
+        let mut program = SourceProgramExecution {
+            modules: names
+                .iter()
+                .zip(bytes)
+                .map(|(name, source)| SourceModuleExecution {
+                    module: name.clone(),
+                    commands: engine
+                        .execute_source_commands_with_checks(source, &options, test_limits())
+                        .unwrap()
+                        .into_complete()
+                        .unwrap(),
+                })
+                .collect(),
+        };
+        let sources: Vec<_> = names
+            .iter()
+            .zip(bytes)
+            .map(|(name, source)| super::SourceModuleInput { name, source })
+            .collect();
+        // The sidecar hashes artifact inputs; it does not admit them. These
+        // distinct byte strings exercise that binding, while the installed
+        // CLI tests below this API use genuinely admitted .olean imports.
+        let external_names = ["External", "Other"].map(|name| Name::from_components([name]));
+        let parts = [
+            b"exported".to_vec(),
+            b"server".to_vec(),
+            b"private".to_vec(),
+        ];
+        let imports = [
+            OleanModuleInput {
+                name: &external_names[0],
+                artifact: &parts[0],
+                server_artifact: Some(&parts[1]),
+                private_artifact: Some(&parts[2]),
+            },
+            OleanModuleInput {
+                name: &external_names[1],
+                artifact: b"other",
+                server_artifact: None,
+                private_artifact: None,
+            },
+        ];
+        let build = |sources: &[super::SourceModuleInput<'_>],
+                     imports: &[OleanModuleInput<'_>],
+                     program: &SourceProgramExecution| {
+            super::build_source_program_flbc_sidecar(
+                sources,
+                imports,
+                &options,
+                b"exact toolchain image",
+                program,
+            )
+            .unwrap()
+        };
+        let original = build(&sources, &imports, &program);
+        let product = &program
+            .modules
+            .last()
+            .unwrap()
+            .commands
+            .batch
+            .executions
+            .last()
+            .unwrap()
+            .flbc_artifact;
+        super::verify_source_run_flbc_sidecar(
+            &super::encode_flbc_product_sidecar(&original),
+            product,
+            b"exact toolchain image",
+        )
+        .unwrap();
+
+        let mut source_permutation = sources.clone();
+        source_permutation.reverse();
+        let mut import_permutation = imports;
+        import_permutation.reverse();
+        assert_eq!(
+            build(&source_permutation, &import_permutation, &program),
+            original,
+            "caller discovery order is not source execution order"
+        );
+
+        for part in 0..3 {
+            let mut changed = parts.clone();
+            changed[part][0] ^= 1;
+            let mut modified = imports;
+            modified[0] = OleanModuleInput {
+                name: &external_names[0],
+                artifact: &changed[0],
+                server_artifact: Some(&changed[1]),
+                private_artifact: Some(&changed[2]),
+            };
+            let rebound = build(&sources, &modified, &program);
+            assert_ne!(
+                rebound.component_root(super::ClosureComponent::SemanticInputs),
+                original.component_root(super::ClosureComponent::SemanticInputs),
+                "artifact part {part} must be bound"
+            );
+            assert_eq!(
+                rebound.product_root(),
+                original.product_root(),
+                "binding an input never recompiles or changes the product"
+            );
+        }
+        let mut without_private = imports;
+        without_private[0].private_artifact = None;
+        assert_ne!(
+            build(&sources, &without_private, &program).closure_root(),
+            original.closure_root()
+        );
+
+        let mut changed_source = sources.clone();
+        changed_source[0].source = b"def left := 11 -- retained sibling comment";
+        let rebound = build(&changed_source, &imports, &program);
+        assert_ne!(
+            rebound.component_root(super::ClosureComponent::Sources),
+            original.component_root(super::ClosureComponent::Sources)
+        );
+        assert_eq!(rebound.product_root(), original.product_root());
+
+        program.modules.swap(0, 1);
+        assert_ne!(
+            build(&sources, &imports, &program).closure_root(),
+            original.closure_root(),
+            "completed sibling order is retained rather than flattened"
+        );
+        program.modules.swap(0, 1);
+        assert_eq!(build(&sources, &imports, &program), original);
+        assert!(matches!(
+            super::build_source_program_flbc_sidecar(
+                &sources[..2],
+                &imports,
+                &options,
+                b"exact toolchain image",
+                &program
+            ),
+            Err(super::SourceRunSidecarBuildError::SourceProgramInputs { .. })
+        ));
+    }
+
+    #[test]
     fn bv_decide_publishes_only_the_exact_dually_checked_successor() {
         let engine = Engine::from_environment(Environment::new());
         let options = KVMap::new();
@@ -8653,7 +16052,7 @@ mod tests {
             .expect_err("the facade checker non-answer must veto the Verdict successor");
         assert!(matches!(
             error,
-            EngineBvDecideError::Admission(EngineAdmissionError::CouncilHalted {
+            EngineBvDecideError::Admission(EngineAdmissionError::CouncilNoAnswer {
                 ref summary
             }) if summary.contains("fln-checker") && summary.contains("no answer")
         ));
@@ -8727,7 +16126,7 @@ mod tests {
             .expect_err("a checker non-answer must consume the publication capability");
         assert!(matches!(
             error,
-            EngineExecutionError::CouncilHalted { ref summary }
+            EngineExecutionError::CouncilNoAnswer { ref summary }
                 if summary.contains("fln-checker") && summary.contains("no answer")
         ));
         assert_eq!(engine.logical_root(&options), before);
@@ -8821,7 +16220,7 @@ mod tests {
             .expect_err("the same budget cannot reconstruct a two-constant base");
         assert!(matches!(
             error,
-            EngineExecutionError::CouncilHalted { ref summary }
+            EngineExecutionError::CouncilNoAnswer { ref summary }
                 if summary.contains("fln-checker") && summary.contains("no answer")
         ));
         assert_eq!(uncached.logical_root(&options), before);
@@ -8845,7 +16244,7 @@ mod tests {
             .expect_err("a checker non-answer must veto even the Nat seed successor");
         assert!(matches!(
             error,
-            EngineAdmissionError::CouncilHalted { ref summary }
+            EngineAdmissionError::CouncilNoAnswer { ref summary }
                 if summary.contains("fln-checker") && summary.contains("no answer")
         ));
 
@@ -8931,9 +16330,18 @@ mod tests {
             u64::MAX,
             u64::MAX,
         );
+        // The candidate cites `first_postulate`, whose own type cites `Nat`: a
+        // two-row base that only a retained projection can supply under a
+        // one-row budget.
+        let cites_first = || {
+            definition(
+                "second_postulate",
+                Expr::const_(Name::from_components(["first_postulate"]), Vec::new()),
+            )
+        };
         let second = first
             .engine
-            .admit_declaration(axiom("second_postulate"), &options, candidate_only)
+            .admit_declaration(cites_first(), &options, candidate_only)
             .expect("the retained projection leaves the one-row budget for the candidate");
         assert!(
             matches!(&second, Outcome::Complete(_)),
@@ -8952,18 +16360,357 @@ mod tests {
         let uncached = Engine::from_environment(first.engine.environment().clone());
         let uncached_root = uncached.logical_root(&options);
         let error = uncached
-            .admit_declaration(axiom("uncached_postulate"), &options, candidate_only)
+            .admit_declaration(cites_first(), &options, candidate_only)
             .expect_err("the same budget cannot reconstruct the multi-row base");
         assert!(matches!(
             error,
-            EngineAdmissionError::CouncilHalted { ref summary }
+            EngineAdmissionError::CouncilNoAnswer { ref summary }
                 if summary.contains("fln-checker") && summary.contains("no answer")
         ));
         assert_eq!(uncached.logical_root(&options), uncached_root);
         assert!(
             !uncached
                 .environment()
-                .contains(&Name::from_components(["uncached_postulate"]))
+                .contains(&Name::from_components(["second_postulate"]))
+        );
+    }
+
+    #[test]
+    fn a_subsuming_olean_repeat_is_planned_then_its_own_body_is_rechecked() {
+        let options = KVMap::new();
+        let limits = EngineAdmissionLimits::new(test_budget());
+        let admit = |engine: &Engine, declaration: Declaration| -> Engine {
+            match engine.admit_declaration(declaration, &options, limits) {
+                Ok(Outcome::Complete(admitted)) => Some(admitted.engine),
+                _ => None,
+            }
+            .expect("setup admission must complete")
+        };
+        let nat = nat_type();
+        let proposition = Expr::const_(Name::from_components(["P"]), Vec::new());
+        let proof = Expr::const_(Name::from_components(["h"]), Vec::new());
+        let statement = |binder: &str, info: BinderInfo| {
+            Expr::forall_e(
+                Name::from_components([binder]),
+                nat.clone(),
+                proposition.clone(),
+                info,
+            )
+        };
+        let engine = admit(
+            &seeded_engine(),
+            typed_axiom("P", Expr::sort(Level::zero())),
+        );
+        let engine = admit(&engine, typed_axiom("h", proposition.clone()));
+        let first_body = Expr::lam(
+            Name::from_components(["x"]),
+            nat.clone(),
+            proof.clone(),
+            BinderInfo::Default,
+        );
+        let engine = admit(
+            &engine,
+            theorem("t", statement("x", BinderInfo::Default), first_body),
+        );
+        let root = engine.logical_root(&options);
+
+        // A repeat the Reference's rule admits: renamed binders and a different
+        // binder style in the statement, and its own proof term.
+        let repeat = |value: Expr| match theorem("t", statement("y", BinderInfo::Implicit), value) {
+            Declaration::Thm(theorem) => ConstantInfo::Thm(theorem),
+            _ => unreachable!("theorem() builds a theorem"),
+        };
+        let own_body = Expr::lam(
+            Name::from_components(["y"]),
+            nat.clone(),
+            proof.clone(),
+            BinderInfo::Implicit,
+        );
+        let olean_limits = OleanCheckLimits::new(1 << 20, test_budget());
+        let plan =
+            super::plan_olean_declarations(engine.environment(), &[repeat(own_body)], olean_limits)
+                .expect("the Reference's import accepts a subsuming repeat");
+        assert!(plan.order.is_empty() && plan.already_present.is_empty());
+        assert_eq!(plan.subsumed.len(), 1);
+
+        let rechecked = match engine
+            .recheck_subsumed_repeats(plan.subsumed, &options, limits, ReadingCheck::Unread)
+            .expect("a well-typed repeat body rechecks")
+        {
+            Outcome::Complete(rechecked) => Some(rechecked),
+            _ => None,
+        }
+        .expect("the recheck answers completely");
+        assert_eq!(rechecked.len(), 1);
+        assert_eq!(rechecked[0].name, Name::from_components(["t"]));
+        assert_eq!(
+            rechecked[0].checker.expect("release agreement").ground,
+            CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
+        );
+        assert_eq!(
+            engine.logical_root(&options),
+            root,
+            "the recheck publishes nothing"
+        );
+
+        // The repeat's own body is what gets checked: a proof of `P` where a
+        // proof of `∀ y, P` is due is refused.
+        let bad =
+            super::plan_olean_declarations(engine.environment(), &[repeat(proof)], olean_limits)
+                .expect("the statement still subsumes");
+        assert!(
+            engine
+                .recheck_subsumed_repeats(bad.subsumed, &options, limits, ReadingCheck::Unread)
+                .is_err(),
+            "an ill-typed repeat body must not be counted as checked"
+        );
+
+        // A repeat whose statement differs is not subsumed.
+        let other = match theorem(
+            "t",
+            proposition.clone(),
+            Expr::const_(Name::from_components(["h"]), Vec::new()),
+        ) {
+            Declaration::Thm(theorem) => ConstantInfo::Thm(theorem),
+            _ => unreachable!("theorem() builds a theorem"),
+        };
+        assert!(matches!(
+            super::plan_olean_declarations(engine.environment(), &[other], olean_limits),
+            Err(OleanCheckError::DuplicateDeclaration { .. })
+        ));
+    }
+
+    #[test]
+    fn frontier_engines_keep_a_base_only_while_a_later_module_starts_from_it() {
+        use super::{FrontierEngines, frontier_base_of};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        // 1 and 2 import 0; 3 imports 1 and 2, whose closures tie in size, so 3
+        // starts from the earlier, 1. Neither 2 nor 3 is anyone's base.
+        let dependencies: Vec<BTreeSet<usize>> = vec![
+            BTreeSet::new(),
+            BTreeSet::from([0]),
+            BTreeSet::from([0]),
+            BTreeSet::from([1, 2]),
+        ];
+        let closures: Vec<Arc<BTreeSet<usize>>> = vec![
+            Arc::new(BTreeSet::from([0])),
+            Arc::new(BTreeSet::from([0, 1])),
+            Arc::new(BTreeSet::from([0, 2])),
+            Arc::new(BTreeSet::from([0, 1, 2, 3])),
+        ];
+        let base_of: Vec<_> = (0..4)
+            .map(|index| frontier_base_of(&dependencies, &closures, |p| p, index))
+            .collect();
+        assert_eq!(base_of, vec![None, Some(0), Some(0), Some(1)]);
+        let mut engines = FrontierEngines::new(base_of);
+        for index in 0..4 {
+            engines.keep(index, Some(Engine::builder().build_empty().admitted()));
+        }
+        let kept = |engines: &FrontierEngines| -> Vec<bool> {
+            engines.engines.iter().map(Option::is_some).collect()
+        };
+        assert_eq!(kept(&engines), [true, true, false, false]);
+        // 1 is dispatched from 0, which 2 still needs.
+        assert!(engines.release(1, &closures, true).unwrap().is_some());
+        assert_eq!(kept(&engines), [true, true, false, false]);
+        // 2 is decided without a check (blocked): 0 has no user left.
+        assert!(engines.release(2, &closures, false).unwrap().is_none());
+        assert_eq!(kept(&engines), [false, true, false, false]);
+        let base = engines
+            .release(3, &closures, true)
+            .unwrap()
+            .expect("3 starts from 1");
+        assert_eq!(*base.closure, BTreeSet::from([0, 1]));
+        assert_eq!(kept(&engines), [false, false, false, false]);
+        // A module released twice is an invariant failure, never a silent reuse.
+        assert!(engines.release(3, &closures, true).is_err());
+    }
+
+    #[test]
+    fn frontier_closures_merge_a_repeated_name_by_the_import_rule() {
+        use super::{ConstantInfo, merge_frontier_entry};
+        let name = || Name::from_components(["t"]);
+        let constant = |label: &str| Expr::const_(Name::from_components([label]), Vec::new());
+        let theorem = |type_: Expr, value: Expr| {
+            ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: name(),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                value,
+                all: vec![name()],
+            })
+        };
+        let axiom = |label: &str, type_: Expr| {
+            ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: Name::from_components([label]),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                is_unsafe: false,
+            })
+        };
+        let mut base = Environment::new();
+        for (label, type_) in [
+            ("P", Expr::sort(Level::zero())),
+            ("Q", Expr::sort(Level::zero())),
+            ("h1", constant("P")),
+            ("h2", constant("P")),
+        ] {
+            base = base.add_decl(axiom(label, type_)).expect("unique");
+        }
+        let entry = |info: ConstantInfo| {
+            base.add_decl(info)
+                .expect("unique")
+                .entry(&name())
+                .expect("present")
+        };
+        let first = base
+            .add_decl(theorem(constant("P"), constant("h1")))
+            .expect("unique");
+
+        // An absent name is added, digest and all.
+        let added =
+            merge_frontier_entry(base.clone(), &entry(theorem(constant("P"), constant("h1"))))
+                .expect("absent");
+        assert_eq!(added, first);
+        // An identical copy is already there.
+        let identical = merge_frontier_entry(
+            first.clone(),
+            &entry(theorem(constant("P"), constant("h1"))),
+        )
+        .expect("identical");
+        assert_eq!(identical, first);
+        // The same statement with another proof subsumes: the present copy stays.
+        let subsumed = merge_frontier_entry(
+            first.clone(),
+            &entry(theorem(constant("P"), constant("h2"))),
+        )
+        .expect("subsumed");
+        assert_eq!(subsumed, first);
+        // Another statement cannot be imported beside it.
+        assert!(matches!(
+            merge_frontier_entry(first, &entry(theorem(constant("Q"), constant("h1")))),
+            Err(OleanCheckError::DuplicateDeclaration { name: refused }) if refused == name()
+        ));
+    }
+
+    /// The frontier's union engine exists only when the accepted modules merge:
+    /// two modules that never import each other may each declare a different
+    /// `main`, and then the union is that duplicate, never a lost run.
+    #[test]
+    fn the_union_of_accepted_modules_is_refused_only_for_a_real_duplicate() {
+        use super::{ConstantInfo, FrontierAccepted};
+        let main = || Name::from_components(["main"]);
+        let axiom = |name: Name, type_: Expr| {
+            ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name,
+                    level_params: Vec::new(),
+                    type_,
+                },
+                is_unsafe: false,
+            })
+        };
+        let module = |index: usize, label: &str, type_: Expr| FrontierAccepted {
+            index,
+            position: index,
+            name: Name::from_components([label]),
+            admitted: vec![
+                Environment::new()
+                    .add_decl(axiom(main(), type_))
+                    .expect("unique")
+                    .entry(&main())
+                    .expect("present"),
+            ],
+        };
+        let engine = Engine::from_environment(Environment::new());
+        let prop = Expr::sort(Level::zero());
+        let ty = Expr::sort(Level::one());
+
+        let same = engine
+            .frontier_union_engine([&module(0, "A", prop.clone()), &module(1, "B", prop.clone())])
+            .expect("an identical declaration merges");
+        assert!(same.environment.entry(&main()).is_some());
+        assert_eq!(
+            same.imported_modules().iter().cloned().collect::<Vec<_>>(),
+            [Name::from_components(["A"]), Name::from_components(["B"])]
+        );
+        assert!(matches!(
+            engine.frontier_union_engine([&module(0, "A", prop), &module(1, "B", ty)]),
+            Err(OleanCheckError::DuplicateDeclaration { name }) if name == main()
+        ));
+    }
+
+    #[test]
+    fn checker_projection_covers_reachable_constants_and_drops_base_proofs() {
+        let engine = seeded_engine();
+        let options = KVMap::new();
+        let limits = EngineAdmissionLimits::new(test_budget());
+        let admit = |engine: &Engine, declaration: Declaration| -> Engine {
+            match engine.admit_declaration(declaration, &options, limits) {
+                Ok(Outcome::Complete(admitted)) => Some(admitted.engine),
+                _ => None,
+            }
+            .expect("setup admission must complete")
+        };
+        let proposition = Name::from_components(["P"]);
+        let engine = admit(&engine, typed_axiom("P", Expr::sort(Level::zero())));
+        let engine = admit(
+            &engine,
+            typed_axiom("h", Expr::const_(proposition.clone(), Vec::new())),
+        );
+        let engine = admit(
+            &engine,
+            theorem(
+                "proved",
+                Expr::const_(proposition.clone(), Vec::new()),
+                Expr::const_(Name::from_components(["h"]), Vec::new()),
+            ),
+        );
+
+        let uncached = Engine::from_environment(engine.environment().clone());
+        let cited = admit(
+            &uncached,
+            theorem(
+                "again",
+                Expr::const_(proposition, Vec::new()),
+                Expr::const_(Name::from_components(["proved"]), Vec::new()),
+            ),
+        );
+        let projection = cited
+            .checker_environment
+            .as_ref()
+            .expect("admission retains the projection it checked against");
+        let wire = |name: &str| {
+            super::decode_checker_name(
+                &Name::from_components([name]),
+                super::CheckerExecutionLimits::default().decode,
+            )
+            .expect("test names project")
+        };
+        let proved = projection
+            .find(&wire("proved"))
+            .expect("the cited theorem is projected");
+        assert_eq!(proved.kind(), super::CheckerConstantKind::Theorem);
+        assert!(
+            proved.body_value().is_none(),
+            "a base theorem is projected without its proof"
+        );
+        assert!(
+            projection.find(&wire("h")).is_none(),
+            "a constant reached only through a base proof is not projected"
+        );
+        assert!(projection.find(&wire("P")).is_some());
+        assert!(
+            projection
+                .find(&wire("again"))
+                .and_then(|again| again.body_value())
+                .is_some(),
+            "the admitted candidate itself keeps its checked body"
         );
     }
 
@@ -9169,21 +16916,35 @@ mod tests {
         };
         assert!(retained.engine.environment().contains(&follower_name));
 
+        // The follower cites nothing, so an uncached engine projects none of
+        // the block: the checker base covers what a candidate reaches, not the
+        // whole environment. (The checker quarantines partial definitions, so
+        // no admissible candidate can cite this block to force it back in.)
         let uncached = Engine::from_environment(admitted.engine.environment().clone());
         let uncached_name = Name::from_components(["uncachedMutualFollower"]);
-        let error = uncached
+        let unrelated = uncached
             .admit_declaration(
                 typed_axiom("uncachedMutualFollower", Expr::sort(Level::zero())),
                 &options,
                 candidate_only,
             )
-            .expect_err("one row cannot reconstruct an uncached two-member checker base");
-        assert!(matches!(
-            error,
-            EngineAdmissionError::CouncilHalted { ref summary }
-                if summary.contains("fln-checker") && summary.contains("no answer")
-        ));
-        assert!(!uncached.environment().contains(&uncached_name));
+            .expect("an unrelated candidate does not pay to project the block");
+        let unrelated = match unrelated {
+            Outcome::Complete(unrelated) => Some(unrelated),
+            _ => None,
+        }
+        .expect("the uncached admission must answer completely");
+        assert!(unrelated.engine.environment().contains(&uncached_name));
+        let projection = unrelated
+            .engine
+            .checker_environment
+            .as_ref()
+            .expect("admission retains the projection it checked against");
+        assert_eq!(
+            projection.len(),
+            1,
+            "only the candidate itself is projected"
+        );
 
         let bad_left_name = Name::from_components(["badMutualLeft"]);
         let bad_right_name = Name::from_components(["badMutualRight"]);
@@ -9613,17 +17374,40 @@ mod tests {
                 test_limits(),
             )
             .expect_err("the Nat-only constructor must not silently invent String authority");
-        assert!(matches!(
-            missing_type,
-            EngineExecutionError::KernelRejected { ref message, .. }
-                if message.contains("String")
-        ));
+        // An elaboration error. The pin's `prelude` analog (only `Nat` declared) reports
+        // `Unknown constant `String`` at the literal, having auto-bound the unknown annotation
+        // `String` as an implicit; this door has no auto-bound implicits and stops at the
+        // annotation.
+        assert_eq!(
+            unknown_name_message(&missing_type).as_deref(),
+            Some("Unknown identifier `String`"),
+            "{missing_type:?}"
+        );
 
         let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
             .expect("the source seed passes the dual-checker council")
             .into_complete()
             .expect("the bounded source seed answers completely");
-        assert_eq!(engine.environment().len(), 28);
+        let expected_constants: usize = fln_elab::seed::source_seed_declarations()
+            .into_iter()
+            .chain(
+                fln_elab::seed::float_numeric_seed()
+                    .expect("the numeric candidate inventory is valid")
+                    .declarations,
+            )
+            .map(|declaration| match declaration {
+                Declaration::Inductive(block) => {
+                    block.types.len() + block.ctors.len() + block.recursors.len()
+                }
+                Declaration::Mutual(definitions) => definitions.len(),
+                Declaration::Quotient(rows) => rows.len(),
+                Declaration::Axiom(_)
+                | Declaration::Defn(_)
+                | Declaration::Thm(_)
+                | Declaration::Opaque(_) => 1,
+            })
+            .sum();
+        assert_eq!(engine.environment().len(), expected_constants);
         assert!(
             engine
                 .environment()
@@ -9734,7 +17518,10 @@ mod tests {
             std::str::from_utf8(&bytes[..size - 1]).expect("Marrow String output is UTF-8"),
             "source\nconnected"
         );
-        assert_eq!(completed.engine.environment().len(), 30);
+        assert_eq!(
+            completed.engine.environment().len(),
+            engine.environment().len() + 2
+        );
     }
 
     #[test]
@@ -9786,14 +17573,20 @@ mod tests {
                 test_limits(),
             )
             .expect_err("a later definition refusal exposes no partial evaluation batch");
-        assert!(matches!(
-            refusal,
-            EngineExecutionError::BatchCommand {
-                index: 1,
-                error,
-                ..
-            } if matches!(*error, EngineExecutionError::KernelRejected { .. })
-        ));
+        // The pin on this file: `2:14: error(lean.unknownIdentifier): Unknown identifier
+        // `missing`` (v4.32.0, 2026-10-05), an elaboration error.
+        assert!(
+            matches!(
+                &refusal,
+                EngineExecutionError::BatchCommand {
+                    index: 1,
+                    error,
+                    ..
+                } if unknown_name_message(error).as_deref()
+                    == Some("Unknown identifier `missing`")
+            ),
+            "{refusal:?}"
+        );
         assert_eq!(engine.logical_root(&options), base_root);
 
         let recovered = engine
@@ -9950,7 +17743,8 @@ mod tests {
             .check_source_command(b"#check Missing", &options, test_limits().admission())
             .expect_err("an unknown check term has no guessed type");
         assert!(matches!(unknown, EngineExecutionError::Frontend(_)));
-        assert!(unknown.to_string().contains("no inferable type"));
+        // The pin: `error(lean.unknownIdentifier): Unknown identifier `Missing`` (v4.32.0).
+        assert!(unknown.to_string().contains("Unknown identifier `Missing`"));
         assert_eq!(engine.logical_root(&options), before);
 
         let interleaved = engine
@@ -9981,7 +17775,7 @@ mod tests {
             .expect_err("an independent-checker non-answer vetoes a source check");
         assert!(matches!(
             stopped,
-            EngineExecutionError::CouncilHalted { ref summary }
+            EngineExecutionError::CouncilNoAnswer { ref summary }
                 if summary.contains("fln-checker") && summary.contains("no answer")
         ));
         assert_eq!(engine.logical_root(&options), before);
@@ -10163,7 +17957,8 @@ mod tests {
         for (output, expected) in completed.outputs.iter().zip(expected_commands) {
             let actual = match output {
                 SourceCommandOutput::Evaluation { command_index, .. }
-                | SourceCommandOutput::Check { command_index, .. } => *command_index,
+                | SourceCommandOutput::Check { command_index, .. }
+                | SourceCommandOutput::Example { command_index, .. } => *command_index,
             };
             assert_eq!(actual, expected);
         }
@@ -10411,7 +18206,7 @@ mod tests {
                 .check_terminal_source_modules(&empty_graph, &main, &options, constrained)
                 .expect_err("an independent-checker non-answer vetoes an imported query"),
             EngineExecutionError::BatchCommand { index: 0, error, .. }
-                if matches!(*error, EngineExecutionError::CouncilHalted { .. })
+                if matches!(*error, EngineExecutionError::CouncilNoAnswer { .. })
         ));
         assert_eq!(engine.logical_root(&options), before);
         assert!(matches!(
@@ -10726,6 +18521,97 @@ mod tests {
     }
 
     #[test]
+    fn nat_add_logical_model_passes_both_checkers_for_symbolic_equations() {
+        let limits = EngineAdmissionLimits::new(test_budget());
+        let engine = Engine::with_source_seed(limits)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let options = KVMap::new();
+        let before = engine.logical_root(&options);
+        let n = Expr::bvar(0).unwrap();
+        let literal = |value| Expr::lit(Literal::Nat(NatLit::from_u64(value)));
+        let add = |left, right| {
+            Expr::app(
+                Expr::app(
+                    Expr::const_(Name::from_components(["Nat", "add"]), vec![]),
+                    left,
+                ),
+                right,
+            )
+        };
+        let proof = |label, left, right: Expr| {
+            let equality = [nat_type(), left, right.clone()].into_iter().fold(
+                Expr::const_(Name::from_components(["Eq"]), vec![Level::one()]),
+                Expr::app,
+            );
+            let reflexivity = [nat_type(), right].into_iter().fold(
+                Expr::const_(Name::from_components(["Eq", "refl"]), vec![Level::one()]),
+                Expr::app,
+            );
+            theorem(
+                label,
+                Expr::forall_e(
+                    Name::from_components(["n"]),
+                    nat_type(),
+                    equality,
+                    BinderInfo::Default,
+                ),
+                Expr::lam(
+                    Name::from_components(["n"]),
+                    nat_type(),
+                    reflexivity,
+                    BinderInfo::Default,
+                ),
+            )
+        };
+        // These proofs bypass elaboration entirely. The logical model must
+        // reach K1 and the independent checker, not just a unifier shortcut.
+        for (label, left, right) in [
+            ("zeroRight", add(n.clone(), literal(0)), n.clone()),
+            (
+                "nestedOffsets",
+                add(add(n.clone(), literal(2)), literal(3)),
+                add(n.clone(), literal(5)),
+            ),
+            (
+                "successorOffset",
+                add(n.clone(), literal(1)),
+                Expr::app(
+                    Expr::const_(Name::from_components(["Nat", "succ"]), vec![]),
+                    n.clone(),
+                ),
+            ),
+        ] {
+            engine
+                .admit_declaration(proof(label, left, right), &options, limits)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+                .into_complete()
+                .expect("both checkers certify symbolic Nat.add computation");
+        }
+        engine
+            .admit_declaration(
+                proof("wrongOffset", add(n.clone(), literal(1)), n),
+                &options,
+                limits,
+            )
+            .expect_err("unequal symbolic offsets must remain rejected");
+        assert_eq!(engine.logical_root(&options), before);
+        assert!(matches!(
+            engine
+                .environment()
+                .find(&Name::from_components(["Nat", "add"])),
+            Some(ConstantInfo::Defn(_))
+        ));
+        assert_eq!(
+            fln_elab::reducibility::table(engine.environment())
+                .unwrap()
+                .status(&Name::from_components(["Nat", "add"])),
+            fln_elab::reducibility::Reducibility::InstanceReducible,
+        );
+    }
+
+    #[test]
     fn checked_nat_add_source_reaches_the_existing_intrinsic_runtime() {
         let options = KVMap::new();
         let nat_only = seeded_engine();
@@ -10733,13 +18619,13 @@ mod tests {
         let missing = nat_only
             .execute_source_definition(b"def answer := Nat.add 40 2", &options, test_limits())
             .expect_err("the Nat-only seed must not invent the Nat.add constant");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // An elaboration error, as at the pin: a `prelude` file declaring only `Nat` gets
+        // `error(lean.unknownIdentifier): Unknown constant `Nat.add`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `Nat.add`"),
+            "{missing:?}"
+        );
         assert_eq!(nat_only.logical_root(&options), base_root);
         assert!(
             !nat_only
@@ -10788,24 +18674,26 @@ mod tests {
         let missing = nat_only
             .execute_source_definition(b"def answer := 40 + 2", &options, test_limits())
             .expect_err("notation must not invent Nat.add authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // An elaboration error. The pin's `prelude` analog (only `Nat` declared) stops one step
+        // earlier, at `Unknown constant `OfNat``, because its numerals elaborate through
+        // `OfNat`; this seed's numerals are native, so the first missing constant is `Nat.add`.
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `Nat.add`"),
+            "{missing:?}"
+        );
         assert_eq!(nat_only.logical_root(&options), base_root);
         let missing_equality = nat_only
             .execute_source_definition(b"def equal : Bool := 40 == 42", &options, test_limits())
             .expect_err("notation must not invent Nat.beq authority");
-        assert!(matches!(
-            missing_equality,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // An elaboration error at the first missing name, the annotation's `Bool`. The pin has
+        // no faithful analog: without `Init`, `==` is not even a token (a `prelude` file
+        // declaring only `Nat` gets `Unknown constant `OfNat`` and `expected token`).
+        assert_eq!(
+            unknown_name_message(&missing_equality).as_deref(),
+            Some("Unknown identifier `Bool`"),
+            "{missing_equality:?}"
+        );
         assert_eq!(nat_only.logical_root(&options), base_root);
 
         let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
@@ -10906,13 +18794,13 @@ mod tests {
         let missing = nat_only
             .execute_source_definition(b"def answer := Nat.pred 9", &options, test_limits())
             .expect_err("the Nat type alone must not invent Nat.pred authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // As at the pin: a `prelude` file declaring only `Nat` gets
+        // `Unknown constant `Nat.pred`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `Nat.pred`"),
+            "{missing:?}"
+        );
         assert_eq!(nat_only.logical_root(&options), base_root);
         assert!(
             !nat_only
@@ -10983,13 +18871,13 @@ mod tests {
         let missing = nat_only
             .execute_source_definition(b"def answer := Nat.log2 8", &options, test_limits())
             .expect_err("the Nat type alone must not invent Nat.log2 authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // As at the pin: a `prelude` file declaring only `Nat` gets
+        // `Unknown constant `Nat.log2`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `Nat.log2`"),
+            "{missing:?}"
+        );
         assert_eq!(nat_only.logical_root(&options), base_root);
         assert!(
             !nat_only
@@ -11169,13 +19057,13 @@ mod tests {
                 test_limits(),
             )
             .expect_err("the String-only engine must not invent String.append authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // As at the pin: a `prelude` file declaring `Nat` and `String` gets
+        // `Unknown constant `String.append`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `String.append`"),
+            "{missing:?}"
+        );
         assert_eq!(string_only.logical_root(&options), base_root);
         assert!(
             !string_only
@@ -11217,6 +19105,117 @@ mod tests {
     }
 
     #[test]
+    fn source_execution_transfers_last_uses_and_preserves_shared_values() {
+        let options = KVMap::new();
+        let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
+            .expect("the source seed passes the dual-checker council")
+            .into_complete()
+            .expect("the bounded source seed answers completely");
+        let before = engine.logical_root(&options);
+        for (source, expected, shared) in [
+            (
+                "def unique := let saved := String.append \"a\" \"b\"; String.append saved \"c\"",
+                "abc",
+                false,
+            ),
+            (
+                "def shared := let saved := String.append \"a\" \"b\"; let longer := String.append saved \"c\"; String.append saved longer",
+                "ababc",
+                true,
+            ),
+        ] {
+            let completed = engine
+                .execute_source_definition(source.as_bytes(), &options, test_limits())
+                .expect("consuming calls preserve source-local ownership")
+                .into_complete()
+                .expect("bounded source execution completes");
+            let expected = Some(ClosedVmValue::String(expected.to_owned()));
+            assert_eq!(closed_vm_value(&completed.exit), Ok(expected.clone()));
+            let executable =
+                fln_comp::flbc::decode_canonical(&completed.flbc_artifact, CodecLimits::default())
+                    .expect("the executed artifact independently validates");
+            assert!(
+                executable.functions().iter().any(|function| {
+                    function
+                        .code
+                        .iter()
+                        .any(|instruction| matches!(instruction, Instruction::Move { .. }))
+                }),
+                "a source local's final consuming use must transfer its existing reference"
+            );
+            if shared {
+                assert!(
+                    executable.functions().iter().any(|function| {
+                        function
+                            .code
+                            .iter()
+                            .any(|instruction| matches!(instruction, Instruction::Copy { .. }))
+                    }),
+                    "a live source alias must retain its own reference"
+                );
+            }
+            let replay = execute_flbc_artifact(
+                &completed.flbc_artifact,
+                &options,
+                FlbcExecutionLimits::default(),
+            )
+            .expect("the ownership-bearing artifact replays")
+            .into_complete()
+            .expect("bounded replay completes");
+            assert_eq!(closed_vm_value(&replay), Ok(expected));
+        }
+        assert_eq!(engine.logical_root(&options), before);
+    }
+
+    #[test]
+    fn source_ownership_limits_refuse_before_execution_and_preserve_the_engine() {
+        let options = KVMap::new();
+        let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
+            .expect("the source seed passes the dual-checker council")
+            .into_complete()
+            .expect("the bounded source seed answers completely");
+        let before = engine.logical_root(&options);
+        let mut limits = test_limits();
+        limits.ownership.max_source_instructions = 0;
+        let source = b"def withheld := String.append \"a\" \"b\"";
+        let error = engine
+            .execute_source_definition(source, &options, limits)
+            .expect_err("ownership work cannot escape its caller's allowance");
+        assert!(matches!(
+            &error,
+            EngineExecutionError::Lowering(
+                fln_comp::fir::LoweringError::OwnershipInsertion(
+                    fln_comp::flbc::OwnershipError::ResourceLimit {
+                        resource: fln_comp::flbc::OwnershipResource::SourceInstructions,
+                        limit: 0,
+                        observed,
+                    }
+                )
+            ) if *observed > 0
+        ));
+        assert_eq!(
+            super::source_check::classify(&error),
+            ("resource", false, 3)
+        );
+        assert_eq!(engine.logical_root(&options), before);
+        assert!(
+            !engine
+                .environment()
+                .contains(&Name::from_components(["withheld"]))
+        );
+        let recovered = engine
+            .execute_source_definition(source, &options, test_limits())
+            .expect("the unchanged source succeeds with an adequate allowance")
+            .into_complete()
+            .expect("bounded recovery completes");
+        assert_eq!(
+            closed_vm_value(&recovered.exit),
+            Ok(Some(ClosedVmValue::String("ab".to_owned())))
+        );
+        assert_eq!(engine.logical_root(&options), before);
+    }
+
+    #[test]
     fn checked_string_length_source_distinguishes_scalars_from_utf8_bytes() {
         let options = KVMap::new();
         let string_only = engine_with_string_type();
@@ -11228,13 +19227,13 @@ mod tests {
                 test_limits(),
             )
             .expect_err("the String type alone must not invent String.length authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // As at the pin: a `prelude` file declaring `Nat` and `String` gets
+        // `Unknown constant `String.length`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `String.length`"),
+            "{missing:?}"
+        );
         assert_eq!(string_only.logical_root(&options), base_root);
         assert!(
             !string_only
@@ -11285,13 +19284,13 @@ mod tests {
         let missing = unseeded
             .execute_source_definition(b"def answer := Nat.beq 42 42", &options, test_limits())
             .expect_err("the scalar types alone must not invent Nat.beq authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // As at the pin: a `prelude` file declaring `Nat` and `String` gets
+        // `Unknown constant `Nat.beq`` (v4.32.0, 2026-10-05).
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown constant `Nat.beq`"),
+            "{missing:?}"
+        );
         assert_eq!(unseeded.logical_root(&options), base_root);
         assert!(
             !unseeded
@@ -11354,13 +19353,13 @@ mod tests {
         let missing = nat_only
             .execute_source_definition(b"def answer := true", &options, test_limits())
             .expect_err("the Nat-only door must not invent Bool constructor authority");
-        assert!(matches!(
-            missing,
-            EngineExecutionError::KernelRejected {
-                class: RejectClass::UnknownConstant,
-                ..
-            }
-        ));
+        // An elaboration error. The pin's `prelude` analog (only `Nat` declared) says
+        // `Unknown identifier `true``; this door names the constructor it resolved `true` to.
+        assert_eq!(
+            unknown_name_message(&missing).as_deref(),
+            Some("Unknown identifier `Bool.true`"),
+            "{missing:?}"
+        );
 
         let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
             .expect("the exact Bool block passes the dual-checker council")
@@ -11791,14 +19790,18 @@ mod tests {
                 &options,
                 test_limits(),
             )
-            .expect_err("K1 must check an explicit let type against its value");
+            .expect_err("an explicit let type is checked against its value");
+        // `String` against `Nat` is a rigid mismatch: refused at elaboration, as the pinned
+        // lean does ("Type mismatch \"wrong\" has type String but is expected to have type
+        // Nat", fln-azxg), never handed to K1 as a typed body.
         assert!(
             matches!(
                 &mismatch,
-                EngineExecutionError::KernelRejected {
-                    class: RejectClass::TypeMismatch,
-                    ..
-                }
+                EngineExecutionError::Frontend(super::DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::Inference(
+                        fln_elab::source::SourceInferenceError::TypeMismatch { .. }
+                    )
+                ))
             ),
             "unexpected explicit let mismatch: {mismatch:?}"
         );
@@ -12774,6 +20777,432 @@ mod tests {
                 .engine
                 .environment()
                 .contains(&Name::from_components(["lt_pos"]))
+        );
+    }
+
+    /// fln-32rr: shared subterms are presented once. The term doubles one node
+    /// 64 times, so as a tree it has 2^65 - 1 nodes; as a DAG, 65.
+    #[test]
+    fn constant_references_present_each_shared_node_once() {
+        let mut term = Expr::const_(Name::from_components(["shared"]), Vec::new());
+        for _ in 0..64 {
+            term = Expr::app(term.clone(), term);
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut presentations = 0;
+        assert_eq!(
+            super::collect_constant_references(&term, &mut names, &mut presentations, 65),
+            Ok(())
+        );
+        assert_eq!(presentations, 65);
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            [Name::from_components(["shared"])]
+        );
+        let mut presentations = 0;
+        assert_eq!(
+            super::collect_constant_references(
+                &term,
+                &mut std::collections::BTreeSet::new(),
+                &mut presentations,
+                64
+            ),
+            Err(super::ConstantReferenceCollectionError::PresentationLimit {
+                observed: 65,
+                limit: 64
+            }),
+            "the limit still bounds distinct nodes"
+        );
+    }
+
+    /// A refused host allocation inside one module's check is that module's typed
+    /// non-answer, and the process goes on (fln-frontier-oom-abort-w9dx). The
+    /// allocation really fails: the test re-runs itself under a 4 GiB address-space
+    /// limit (`prlimit --as`), installs the hook, and asks for 8 GiB inside the
+    /// frontier's guard.
+    #[test]
+    fn a_refused_host_allocation_in_a_module_check_is_that_module_s_non_answer() {
+        const CHILD: &str = "FLN_W9DX_HOST_ALLOCATION_CHILD";
+        const MARKER: &str = "w9dx: the run continued past a refused allocation";
+        const REQUESTED: usize = 8 << 30;
+        if std::env::var_os(CHILD).is_some() {
+            super::install_host_allocation_failure_hook();
+            let done = super::frontier_guarded(7, true, std::time::Instant::now(), || {
+                let block = std::hint::black_box(vec![0_u8; std::hint::black_box(REQUESTED)]);
+                // Reached only if the limit did not hold: an accepted row fails the
+                // assertions below.
+                super::FrontierDone {
+                    index: 7,
+                    host_memory_refusal: false,
+                    verdict: super::OleanModuleVerdict::Accepted {
+                        declarations: block.len(),
+                    },
+                    accepted: None,
+                    engine: None,
+                    elapsed: std::time::Duration::ZERO,
+                    retained: None,
+                    memory: super::OleanFrontierMemoryAttribution::default(),
+                    policy_summary: super::CheckerPolicySummary::empty(
+                        super::VerificationPolicy::Release,
+                    ),
+                }
+            });
+            assert_eq!(done.index, 7);
+            assert!(done.accepted.is_none() && done.engine.is_none());
+            assert!(
+                matches!(
+                    &done.verdict,
+                    super::OleanModuleVerdict::Inconclusive(fln_core::outcome::Inconclusive {
+                        cause: fln_core::outcome::InconclusiveCause::DependencyUnavailable { what },
+                        ..
+                    }) if what.text() == format!(
+                        "host memory: the host refused an allocation of {REQUESTED} bytes"
+                    )
+                ),
+                "the module's row must be a typed non-answer, got {:?}",
+                done.verdict
+            );
+            assert!(
+                matches!(
+                    done.retained,
+                    Some(super::FrontierRetained::Failed(
+                        OleanCheckError::HostMemory {
+                            requested: REQUESTED
+                        }
+                    ))
+                ),
+                "a retained job keeps the typed error"
+            );
+            let after = std::hint::black_box(vec![1_u8; 1 << 20]);
+            assert_eq!(after.len(), 1 << 20);
+            println!("{MARKER}");
+            return;
+        }
+        let test = "tests::a_refused_host_allocation_in_a_module_check_is_that_module_s_non_answer";
+        let binary = std::env::current_exe().expect("the test binary's path");
+        // util-linux `prlimit` sets the child's address-space limit and execs it;
+        // no shell is involved.
+        let output = std::process::Command::new("prlimit")
+            .arg(format!("--as={}", 4_u64 << 30))
+            .arg("--")
+            .arg(&binary)
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the test binary under prlimit's address-space limit");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(MARKER),
+            "the limited child did not survive its refused allocation: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains(&format!("memory allocation of {REQUESTED} bytes failed")),
+            "the hook names the refused request on stderr:\n{stderr}"
+        );
+    }
+
+    /// FL-INV-07: a frontier row whose council had no answer, or which ran past a
+    /// structural limit, is a non-answer. Only a disagreement or a kernel
+    /// rejection is a failure.
+    #[test]
+    fn frontier_rows_type_non_answers_as_inconclusive_and_refusals_as_failed() {
+        use fln_core::outcome::{Inconclusive, InconclusiveCause};
+
+        let no_answer = super::frontier_error_verdict(OleanCheckError::Admission(
+            EngineAdmissionError::BatchDeclaration {
+                index: 3,
+                error: Box::new(EngineAdmissionError::CouncilNoAnswer {
+                    summary: "checker: budget exhausted".to_owned(),
+                }),
+            },
+        ));
+        assert!(
+            matches!(
+                &no_answer,
+                super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                    cause: InconclusiveCause::DependencyUnavailable { what },
+                    ..
+                }) if what.text().contains("checker: budget exhausted")
+            ),
+            "a nested council non-answer must be inconclusive, got {no_answer:?}"
+        );
+
+        for error in [
+            OleanCheckError::DependencyPresentationLimit {
+                observed: 101,
+                limit: 100,
+            },
+            OleanCheckError::DeclarationLimit {
+                observed: 7,
+                limit: 6,
+            },
+        ] {
+            let verdict = super::frontier_error_verdict(error);
+            assert!(
+                matches!(
+                    &verdict,
+                    super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                        cause: InconclusiveCause::ResourceExhausted { usage },
+                        ..
+                    }) if usage.is_genuine_exhaustion()
+                ),
+                "a structural limit must be a genuine exhaustion, got {verdict:?}"
+            );
+        }
+
+        for error in [
+            OleanCheckError::HostMemory { requested: 8 << 30 },
+            OleanCheckError::AllocationFailure {
+                resource: "olean frontier rows",
+                requested: 3,
+            },
+            OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                index: 2,
+                error: Box::new(EngineAdmissionError::AllocationFailure {
+                    resource: "admission batch",
+                    requested: 5,
+                }),
+            }),
+        ] {
+            let verdict = super::frontier_error_verdict(error);
+            assert!(
+                matches!(
+                    &verdict,
+                    super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                        cause: InconclusiveCause::DependencyUnavailable { what },
+                        ..
+                    }) if what.text().starts_with("host memory: ")
+                ),
+                "a refused allocation is a non-answer, never a refusal, got {verdict:?}"
+            );
+        }
+
+        for error in [
+            OleanCheckError::Admission(EngineAdmissionError::CouncilHalted {
+                summary: "checker disagreed".to_owned(),
+            }),
+            OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                index: 0,
+                error: Box::new(EngineAdmissionError::KernelRejected {
+                    class: RejectClass::LooseBVar,
+                    message: "loose bound variable".to_owned(),
+                }),
+            }),
+        ] {
+            let verdict = super::frontier_error_verdict(error);
+            assert!(
+                matches!(verdict, super::OleanModuleVerdict::Failed(_)),
+                "a disagreement or rejection must stay a failure, got {verdict:?}"
+            );
+        }
+
+        for error in [
+            OleanCheckError::InternalInvariant {
+                detail: "frontier module was visited twice",
+            },
+            OleanCheckError::Admission(EngineAdmissionError::BatchDeclaration {
+                index: 1,
+                error: Box::new(EngineAdmissionError::CheckerBridge {
+                    detail: "the checker council agreed without an admission record".to_owned(),
+                }),
+            }),
+        ] {
+            let verdict = super::frontier_error_verdict(error);
+            assert!(
+                matches!(verdict, super::OleanModuleVerdict::InternalFault(_)),
+                "our own accounting failing is an internal fault, got {verdict:?}"
+            );
+        }
+    }
+
+    /// fln-s97y's residue: a decode stop against an explicit allowance is a typed
+    /// resource exhaustion carrying that allowance, a host refusal is a host-memory
+    /// non-answer, and malformed input still fails. A stop whose numbers do not show an
+    /// overrun is not promoted to an exhaustion it cannot demonstrate.
+    #[test]
+    fn frontier_rows_type_decode_budget_stops_with_their_allowance() {
+        use fln_core::diag::{ResourceReason, StructuralUnit};
+        use fln_core::outcome::{Inconclusive, InconclusiveCause};
+
+        let module = Name::from_components(["Planted"]);
+        let in_module = |error: OleanDecodeError| OleanCheckError::ModuleDecode {
+            module: module.clone(),
+            error,
+        };
+        let budget_cases = [
+            (
+                OleanCheckError::Decode(OleanDecodeError::Declaration(
+                    OleanDeclarationError::Budget {
+                        visited: 6,
+                        budget: 5,
+                    },
+                )),
+                StructuralUnit::ProducedNodes,
+                5,
+                6,
+            ),
+            (
+                in_module(OleanDecodeError::Region(
+                    OleanRegionError::BudgetExhausted {
+                        visited: 11,
+                        budget: 10,
+                    },
+                )),
+                StructuralUnit::ProducedNodes,
+                10,
+                11,
+            ),
+            (
+                in_module(OleanDecodeError::CompanionRegion {
+                    part: super::OleanCompanionPart::Server,
+                    error: OleanRegionError::PayloadBudgetExhausted {
+                        required: 300,
+                        budget: 256,
+                    },
+                }),
+                StructuralUnit::InputBytes,
+                256,
+                300,
+            ),
+            (
+                in_module(OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Private,
+                    error: OleanDeclarationError::Budget {
+                        visited: 9,
+                        budget: 8,
+                    },
+                }),
+                StructuralUnit::ProducedNodes,
+                8,
+                9,
+            ),
+            (
+                in_module(OleanDecodeError::ArtifactTooLarge {
+                    bytes: 2048,
+                    limit: 1024,
+                }),
+                StructuralUnit::InputBytes,
+                1024,
+                2048,
+            ),
+            (
+                in_module(OleanDecodeError::Declaration(
+                    OleanDeclarationError::ChainTooLarge {
+                        bytes: 4096,
+                        limit: 4000,
+                    },
+                )),
+                StructuralUnit::InputBytes,
+                4000,
+                4096,
+            ),
+        ];
+        for (error, unit, allowed, observed) in budget_cases {
+            let verdict = super::frontier_error_verdict(error);
+            match &verdict {
+                super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                    cause: InconclusiveCause::ResourceExhausted { usage },
+                    ..
+                }) => {
+                    assert_eq!(usage.reason, ResourceReason::StructuralBudget { unit });
+                    assert_eq!((usage.allowed, usage.observed), (allowed, observed));
+                    assert!(usage.is_genuine_exhaustion());
+                }
+                other => panic!("a decode budget stop must carry its allowance, got {other:?}"),
+            }
+        }
+
+        let refused = super::frontier_error_verdict(in_module(OleanDecodeError::Declaration(
+            OleanDeclarationError::AllocationRefused { requested: 7 },
+        )));
+        assert!(
+            matches!(
+                &refused,
+                super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                    cause: InconclusiveCause::DependencyUnavailable { what },
+                    ..
+                }) if what.text().starts_with("host memory: ")
+            ),
+            "a refused decode reservation is a host non-answer, got {refused:?}"
+        );
+
+        for error in [
+            in_module(OleanDecodeError::Region(OleanRegionError::BadMagic)),
+            in_module(OleanDecodeError::Declaration(
+                OleanDeclarationError::Shape {
+                    offset: 64,
+                    what: "planted shape",
+                },
+            )),
+            OleanCheckError::Decode(OleanDecodeError::UnexpectedCompanionParts),
+            // Numbers that do not show an overrun: never promoted to an exhaustion.
+            in_module(OleanDecodeError::ArtifactTooLarge {
+                bytes: 1024,
+                limit: 1024,
+            }),
+            in_module(OleanDecodeError::Declaration(
+                OleanDeclarationError::Budget {
+                    visited: 5,
+                    budget: 5,
+                },
+            )),
+        ] {
+            let verdict = super::frontier_error_verdict(error);
+            assert!(
+                matches!(verdict, super::OleanModuleVerdict::Failed(_)),
+                "malformed input, or a stop that cannot show its overrun, stays failed, got {verdict:?}"
+            );
+        }
+    }
+
+    /// The real frontier over a real artifact whose mutual definitions name a member
+    /// list the planner cannot rebuild: the row is an `Unsupported` non-answer naming
+    /// the declaration, and the well-formed control is accepted.
+    #[test]
+    fn a_planted_unbuildable_mutual_envelope_is_an_unsupported_frontier_row() {
+        use fln_core::outcome::{Inconclusive, InconclusiveCause};
+
+        let engine = Engine::from_environment(Environment::new());
+        let module = Name::from_components(["Planted"]);
+        let row = |constants: &[ConstantInfo]| {
+            let bytes = standalone_olean(constants);
+            let inputs = [OleanModuleInput {
+                name: &module,
+                artifact: &bytes,
+                server_artifact: None,
+                private_artifact: None,
+            }];
+            let frontier = engine
+                .check_olean_frontier(
+                    &inputs,
+                    &KVMap::new(),
+                    OleanCheckLimits::new(bytes.len(), test_budget()),
+                )
+                .expect("a one-module set is a frontier, not a whole-set refusal");
+            assert_eq!(frontier.rows.len(), 1);
+            frontier.rows.into_iter().next().expect("one row").verdict
+        };
+        let mut mismatched = mutual_olean_declarations();
+        let ConstantInfo::Defn(right) = &mut mismatched[0] else {
+            panic!("the fixture's first row is the right mutual definition")
+        };
+        right.all.reverse();
+        match row(&mismatched) {
+            super::OleanModuleVerdict::Inconclusive(Inconclusive {
+                cause: InconclusiveCause::Unsupported { construct },
+                ..
+            }) => assert!(
+                construct.text().contains("Fixture.mutualRight"),
+                "the row names the declaration: {construct:?}"
+            ),
+            other => panic!("an unbuildable envelope is not a failed module, got {other:?}"),
+        }
+        let control = row(&mutual_olean_declarations());
+        assert!(
+            matches!(control, super::OleanModuleVerdict::Accepted { .. }),
+            "the well-formed mutual block is accepted, got {control:?}"
         );
     }
 }

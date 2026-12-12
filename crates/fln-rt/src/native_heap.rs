@@ -39,6 +39,8 @@
 //! * **Total interning.** Values stored through `intern` dedup structurally:
 //!   the same value returns the same live handle (R10's dedup), and a freed
 //!   interned value leaves the index so a later intern allocates fresh.
+//!   Mutable access detaches that allocation from interning before returning
+//!   the reference: arbitrary caller mutation cannot leave a stale key behind.
 //! * **Close reclaims.** Closing the heap reclaims every allocation;
 //!   handles into a closed heap refuse, and so does allocation.
 
@@ -69,6 +71,8 @@ pub enum HeapError {
     TypeMismatch,
     /// A persistent allocation was offered to `get_mut` or `free`.
     PersistentMutation,
+    /// No additional slot can be represented by a handle's index.
+    SlotCapacity,
 }
 
 impl fmt::Display for HeapError {
@@ -85,6 +89,7 @@ impl fmt::Display for HeapError {
             Self::PersistentMutation => {
                 write!(f, "a persistent allocation is immutable and never freed")
             }
+            Self::SlotCapacity => write!(f, "the heap slot index space is exhausted"),
         }
     }
 }
@@ -182,6 +187,7 @@ enum Slot {
         value: Box<dyn Any + Send + Sync>,
         generation: u32,
         persistent: bool,
+        intern_key: Option<InternKey>,
     },
     /// A freed slot, on the free list, with the generation its NEXT occupant
     /// will carry. `None` for the tail.
@@ -196,6 +202,21 @@ enum Slot {
 /// collision can never silently fuse two values.
 struct InternEntry {
     slot: u32,
+}
+
+type InternKey = (TypeId, TypeId, u64);
+
+fn remove_intern_entry(
+    index: &mut HashMap<InternKey, Vec<InternEntry>>,
+    key: InternKey,
+    slot: u32,
+) {
+    if let Some(entries) = index.get_mut(&key) {
+        entries.retain(|entry| entry.slot != slot);
+        if entries.is_empty() {
+            index.remove(&key);
+        }
+    }
 }
 
 /// Opaque process-local heap identities are never rendered, hashed, or
@@ -221,7 +242,7 @@ pub struct NativeHeap {
     slots: Vec<Slot>,
     free_head: Option<u32>,
     live: usize,
-    intern: HashMap<(TypeId, u64), InternEntry>,
+    intern: HashMap<InternKey, Vec<InternEntry>>,
     closed: bool,
 }
 
@@ -262,9 +283,12 @@ impl NativeHeap {
         self.closed
     }
 
-    fn alloc_slot(&mut self, value: Box<dyn Any + Send + Sync>, persistent: bool) -> (u32, u32) {
-        self.live += 1;
-        if let Some(head) = self.free_head {
+    fn alloc_slot(
+        &mut self,
+        value: Box<dyn Any + Send + Sync>,
+        persistent: bool,
+    ) -> Result<(u32, u32), HeapError> {
+        let allocation = if let Some(head) = self.free_head {
             let (next_free, generation) = match &self.slots[head as usize] {
                 Slot::Vacant {
                     next_free,
@@ -277,26 +301,36 @@ impl NativeHeap {
                 value,
                 generation,
                 persistent,
+                intern_key: None,
             };
             (head, generation)
         } else {
-            let index = self.slots.len() as u32;
+            // A truncated index would issue a handle for an earlier live
+            // allocation. Fail before changing the heap's allocation state.
+            let index = u32::try_from(self.slots.len()).map_err(|_| HeapError::SlotCapacity)?;
             self.slots.push(Slot::Occupied {
                 value,
                 generation: 1,
                 persistent,
+                intern_key: None,
             });
             (index, 1)
-        }
+        };
+        self.live += 1;
+        Ok(allocation)
     }
 
     /// Allocate a value. The returned handle is the only way back to it.
+    /// Closed heaps and exhausted slot indices are caller invariant failures
+    /// here; untrusted conversion uses the fallible [`Self::intern`] API.
     pub fn alloc<T: Send + Sync + 'static>(&mut self, value: T) -> NativeHandle<T> {
         assert!(
             !self.closed,
             "alloc on a closed heap is a caller bug — the converters' region discipline, not a runtime state to model"
         );
-        let (index, generation) = self.alloc_slot(Box::new(value), false);
+        let (index, generation) = self
+            .alloc_slot(Box::new(value), false)
+            .expect("NativeHeap slot index space exhausted");
         self.handle(index, generation)
     }
 
@@ -309,7 +343,9 @@ impl NativeHeap {
             !self.closed,
             "alloc_persistent on a closed heap is a caller bug"
         );
-        let (index, generation) = self.alloc_slot(Box::new(value), true);
+        let (index, generation) = self
+            .alloc_slot(Box::new(value), true)
+            .expect("NativeHeap slot index space exhausted");
         self.handle(index, generation)
     }
 
@@ -317,7 +353,13 @@ impl NativeHeap {
     /// the heap returns its handle instead of a new allocation (R10's dedup
     /// — the dual-heap memory law). `key` extracts the interning key; the
     /// full value is compared on a hit, so a collision cannot fuse.
-    pub fn intern<T, K>(&mut self, value: T, key: impl Fn(&T) -> K) -> NativeHandle<T>
+    /// Closed heaps and an exhausted slot index return typed errors without
+    /// changing the allocation or interning state.
+    pub fn intern<T, K>(
+        &mut self,
+        value: T,
+        key: impl Fn(&T) -> K,
+    ) -> Result<NativeHandle<T>, HeapError>
     where
         T: Eq + Send + Sync + 'static,
         K: Hash + Eq + 'static,
@@ -325,47 +367,53 @@ impl NativeHeap {
         self.intern_by(value, key, |a, b| a == b)
     }
 
-    /// Intern with a caller-chosen equality — for value types without
-    /// `PartialEq` (like `Expr`, whose identity discipline is the computed
-    /// hash, upstream's own hash-consing). The equality on a hit is the
-    /// caller's declared one, never an implicit default.
+    /// Intern with a caller-chosen equality. The key hash only selects a
+    /// collision bucket; `eq` must compare full value identity, not just a
+    /// hash. Prefer `intern` for types that implement `Eq`, including `Expr`.
+    /// A closed heap refuses before evaluating either caller callback.
     pub fn intern_by<T, K>(
         &mut self,
         value: T,
         key: impl Fn(&T) -> K,
         eq: impl Fn(&T, &T) -> bool,
-    ) -> NativeHandle<T>
+    ) -> Result<NativeHandle<T>, HeapError>
     where
         T: Send + Sync + 'static,
         K: Hash + Eq + 'static,
     {
-        assert!(!self.closed, "intern on a closed heap is a caller bug");
+        if self.closed {
+            return Err(HeapError::Closed);
+        }
         let key_value = key(&value);
         let key_hash = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             key_value.hash(&mut hasher);
             std::hash::Hasher::finish(&hasher)
         };
-        let map_key = (TypeId::of::<K>(), key_hash);
-        if let Some(entry) = self.intern.get(&map_key) {
-            let slot = entry.slot;
-            if let Slot::Occupied { value: stored, .. } = &self.slots[slot as usize]
-                && let Some(stored) = stored.downcast_ref::<T>()
-                && eq(stored, &value)
-            {
-                let generation = match &self.slots[slot as usize] {
-                    Slot::Occupied { generation, .. } => *generation,
-                    Slot::Vacant { .. } => unreachable!(),
-                };
-                return self.handle(slot, generation);
+        let map_key = (TypeId::of::<T>(), TypeId::of::<K>(), key_hash);
+        if let Some(entries) = self.intern.get(&map_key) {
+            for entry in entries {
+                if let Slot::Occupied {
+                    value: stored,
+                    generation,
+                    ..
+                } = &self.slots[entry.slot as usize]
+                    && let Some(stored) = stored.downcast_ref::<T>()
+                    && eq(stored, &value)
+                {
+                    return Ok(self.handle(entry.slot, *generation));
+                }
             }
-            // The indexed slot died under the entry (freed) or holds a
-            // different value under a colliding hash: the index is stale,
-            // and the honest move is to replace it below.
         }
-        let (index, generation) = self.alloc_slot(Box::new(value), false);
-        self.intern.insert(map_key, InternEntry { slot: index });
-        self.handle(index, generation)
+        let (index, generation) = self.alloc_slot(Box::new(value), false)?;
+        if let Slot::Occupied { intern_key, .. } = &mut self.slots[index as usize] {
+            *intern_key = Some(map_key);
+        }
+        self.intern
+            .entry(map_key)
+            .or_default()
+            .push(InternEntry { slot: index });
+        Ok(self.handle(index, generation))
     }
 
     /// Resolve a handle for reading. Every refusal is typed.
@@ -393,7 +441,8 @@ impl NativeHeap {
     }
 
     /// Resolve a handle for writing. A persistent allocation refuses: the
-    /// persistent arm of the tri-state law is immutable.
+    /// persistent arm of the tri-state law is immutable. Successful mutable
+    /// access detaches an interned allocation; refusals leave its index intact.
     pub fn get_mut<T: 'static>(&mut self, handle: NativeHandle<T>) -> Result<&mut T, HeapError> {
         if self.closed {
             return Err(HeapError::Closed);
@@ -409,6 +458,7 @@ impl NativeHeap {
                 value,
                 generation,
                 persistent,
+                intern_key,
             } => {
                 if *generation != handle.generation {
                     return Err(HeapError::StaleHandle);
@@ -416,7 +466,11 @@ impl NativeHeap {
                 if *persistent {
                     return Err(HeapError::PersistentMutation);
                 }
-                value.downcast_mut::<T>().ok_or(HeapError::TypeMismatch)
+                let value = value.downcast_mut::<T>().ok_or(HeapError::TypeMismatch)?;
+                if let Some(key) = intern_key.take() {
+                    remove_intern_entry(&mut self.intern, key, handle.index);
+                }
+                Ok(value)
             }
             Slot::Vacant { .. } => Err(HeapError::StaleHandle),
         }
@@ -434,12 +488,13 @@ impl NativeHeap {
         let Some(slot) = self.slots.get_mut(handle.index as usize) else {
             return Err(HeapError::StaleHandle);
         };
-        let (value_generation, persistent) = match slot {
+        let (value_generation, persistent, same_type, intern_key) = match slot {
             Slot::Occupied {
+                value,
                 generation,
                 persistent,
-                ..
-            } => (*generation, *persistent),
+                intern_key,
+            } => (*generation, *persistent, value.is::<T>(), *intern_key),
             Slot::Vacant { .. } => return Err(HeapError::StaleHandle),
         };
         if value_generation != handle.generation {
@@ -447,6 +502,9 @@ impl NativeHeap {
         }
         if persistent {
             return Err(HeapError::PersistentMutation);
+        }
+        if !same_type {
+            return Err(HeapError::TypeMismatch);
         }
         let index = handle.index;
         // ABA retirement: the next occupant carries generation+1; at u32::MAX
@@ -463,10 +521,11 @@ impl NativeHeap {
             self.free_head = Some(index);
         }
         self.live -= 1;
-        // Any intern entry naming this slot is now stale; drop it so a
-        // later intern allocates fresh rather than resolving to a re-used
-        // slot's different value.
-        self.intern.retain(|_, entry| entry.slot != index);
+        // Only this slot leaves its bucket. Colliding peers keep their identity,
+        // and neither freeing nor mutation needs to scan the whole intern map.
+        if let Some(key) = intern_key {
+            remove_intern_entry(&mut self.intern, key, index);
+        }
         Ok(())
     }
 

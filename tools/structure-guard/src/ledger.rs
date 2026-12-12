@@ -143,6 +143,68 @@ fn raw_string_end(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 }
 
 fn rust_lexemes(text: &str) -> Vec<Lexeme> {
+    lex(text, None)
+}
+
+/// A character contains exactly one scalar or escape. A nearby apostrophe in
+/// `Active<'a>(&'a T)` closes no character: skipping between those apostrophes
+/// would also skip `(` and corrupt every subsequent delimiter depth.
+fn character_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = start + 1;
+    let character = text.get(cursor..)?.chars().next()?;
+    cursor += character.len_utf8();
+    match character {
+        '\\' => {
+            let escape = *bytes.get(cursor)?;
+            cursor += 1;
+            match escape {
+                b'0' | b'n' | b'r' | b't' | b'\\' | b'\'' | b'"' => {}
+                b'x' => {
+                    let digits = bytes.get(cursor..cursor + 2)?;
+                    if !matches!(digits[0], b'0'..=b'7') || !digits[1].is_ascii_hexdigit() {
+                        return None;
+                    }
+                    cursor += 2;
+                }
+                b'u' => {
+                    if bytes.get(cursor) != Some(&b'{') {
+                        return None;
+                    }
+                    cursor += 1;
+                    let mut digits = 0;
+                    let mut scalar = 0;
+                    while *bytes.get(cursor)? != b'}' {
+                        let byte = bytes[cursor];
+                        if byte == b'_' && digits != 0 {
+                            cursor += 1;
+                            continue;
+                        }
+                        let digit = char::from(byte).to_digit(16)?;
+                        digits += 1;
+                        if digits > 6 {
+                            return None;
+                        }
+                        scalar = scalar * 16 + digit;
+                        cursor += 1;
+                    }
+                    if digits == 0 || char::from_u32(scalar).is_none() {
+                        return None;
+                    }
+                    cursor += 1;
+                }
+                _ => return None,
+            }
+        }
+        '\'' | '\n' | '\r' | '\t' => return None,
+        _ => {}
+    }
+    (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
+}
+
+/// The lexemes of `text`, and, into `strings` when given, the raw contents of its
+/// string literals (escapes unprocessed). Comments contribute to neither.
+fn lex(text: &str, mut strings: Option<&mut Vec<String>>) -> Vec<Lexeme> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -186,6 +248,7 @@ fn rust_lexemes(text: &str) -> Vec<Lexeme> {
             continue;
         }
         if let Some((mut end, hashes)) = raw_string_end(bytes, cursor) {
+            let content = end;
             while end < bytes.len() {
                 if bytes[end] == b'\n' {
                     line += 1;
@@ -195,6 +258,9 @@ fn rust_lexemes(text: &str) -> Vec<Lexeme> {
                         .get(end + 1..end + 1 + hashes)
                         .is_some_and(|tail| tail.iter().all(|value| *value == b'#'))
                 {
+                    if let Some(strings) = strings.as_deref_mut() {
+                        strings.push(text[content..end].to_string());
+                    }
                     end += 1 + hashes;
                     break;
                 }
@@ -205,6 +271,7 @@ fn rust_lexemes(text: &str) -> Vec<Lexeme> {
         }
         if byte == b'"' {
             cursor += 1;
+            let content = cursor;
             let mut escaped = false;
             while cursor < bytes.len() {
                 let current = bytes[cursor];
@@ -217,33 +284,19 @@ fn rust_lexemes(text: &str) -> Vec<Lexeme> {
                 } else if current == b'\\' {
                     escaped = true;
                 } else if current == b'"' {
+                    if let Some(strings) = strings.as_deref_mut() {
+                        strings.push(text[content..cursor - 1].to_string());
+                    }
                     break;
                 }
             }
             continue;
         }
-        if byte == b'\'' {
-            // Skip a character literal when a closing quote is nearby. A Rust lifetime
-            // has no closing quote and is tokenized as punctuation + identifier instead.
-            let mut end = cursor + 1;
-            let mut escaped = false;
-            let mut closed = false;
-            while end < bytes.len() && end <= cursor + 8 && bytes[end] != b'\n' {
-                let current = bytes[end];
-                end += 1;
-                if escaped {
-                    escaped = false;
-                } else if current == b'\\' {
-                    escaped = true;
-                } else if current == b'\'' {
-                    closed = true;
-                    break;
-                }
-            }
-            if closed {
-                cursor = end;
-                continue;
-            }
+        if byte == b'\''
+            && let Some(end) = character_end(text, cursor)
+        {
+            cursor = end;
+            continue;
         }
         if bytes.get(cursor..cursor + 2) == Some(b"r#")
             && bytes
@@ -343,6 +396,73 @@ pub fn release_authority_source(text: &str) -> &str {
         }
     }
     text
+}
+
+/// Whether `parent` declares `module` out of line as exactly `#[cfg(test)] mod <module>;`
+/// at top level. The file behind such a declaration is compiled only for tests, so it is
+/// absent from the release build for the same reason [`release_authority_source`] drops a
+/// `#[cfg(test)] mod tests { ... }` tail. Any other spelling (an extra attribute, a
+/// visibility, a `#[path]`) is not recognised, so the file stays in scope.
+pub fn declares_test_only_module(parent: &str, module: &str) -> bool {
+    declares_test_only_module_with_path(parent, module, None)
+}
+
+/// Whether `parent` declares `#[cfg(test)] mod <module>;` or, when `expected_path`
+/// is provided, `#[cfg(test)] #[path = "<expected_path>"] mod <module>;`.
+///
+/// The `#[path = "..."]` string literal must match `expected_path` verbatim so an
+/// unrelated `#[path]` declaration cannot exempt a different file.
+pub fn declares_test_only_module_with_path(
+    parent: &str,
+    module: &str,
+    expected_path: Option<&str>,
+) -> bool {
+    let lexemes = rust_lexemes(parent);
+    for start in 0..lexemes.len() {
+        let Some(head) = lexemes.get(start..start + 7) else {
+            break;
+        };
+        if head[0].delimiter_depth != 0
+            || head[0].text != "#"
+            || head[1].text != "["
+            || head[2].text != "cfg"
+            || head[3].text != "("
+            || head[4].text != "test"
+            || head[5].text != ")"
+            || head[6].text != "]"
+        {
+            continue;
+        }
+        let mut cursor = start + 7;
+        // Optionally accept an exact `#[path = "<expected_path>"]` attribute.
+        if let Some(expected) = expected_path
+            && let Some(attr) = lexemes.get(cursor..cursor + 5)
+            && attr[0].delimiter_depth == 0
+            && attr[0].text == "#"
+            && attr[1].text == "["
+            && attr[2].text == "path"
+            && attr[3].text == "="
+            && attr[4].text == "]"
+        {
+            let literal = parent
+                .get(attr[3].offset + 1..attr[4].offset)
+                .map(str::trim);
+            if literal == Some(format!("\"{expected}\"").as_str()) {
+                cursor += 5;
+            } else {
+                continue;
+            }
+        }
+        if let Some(tail) = lexemes.get(cursor..cursor + 3)
+            && tail[0].delimiter_depth == 0
+            && tail[0].text == "mod"
+            && tail[1].text == module
+            && tail[2].text == ";"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn attributes(text: &str) -> Vec<Attribute> {
@@ -691,6 +811,113 @@ pub fn identifier_sites(text: &str, wanted: &[&str]) -> Vec<NamedMacroSite> {
     sites
 }
 
+/// The raw contents of every string literal in `text`, in source order. A string
+/// inside a comment is not a literal and is not reported.
+pub fn string_literals(text: &str) -> Vec<String> {
+    let mut strings = Vec::new();
+    lex(text, Some(&mut strings));
+    strings
+}
+
+/// Whether `text` spells the path `segments` (`a::b`) as code, not in a comment or
+/// a string.
+pub fn path_occurs(text: &str, segments: &[&str]) -> bool {
+    let mut spelled = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            spelled.extend([":", ":"]);
+        }
+        spelled.push(*segment);
+    }
+    !spelled.is_empty()
+        && rust_lexemes(text).windows(spelled.len()).any(|window| {
+            window
+                .iter()
+                .zip(&spelled)
+                .all(|(lexeme, wanted)| lexeme.text == *wanted)
+        })
+}
+
+/// The name of every inner attribute (`#![name ...]`) in `text`.
+pub fn inner_attribute_names(text: &str) -> Vec<String> {
+    attributes(text)
+        .into_iter()
+        .filter(|attribute| attribute.inner)
+        .filter_map(|attribute| attribute.lexemes.into_iter().next().map(|first| first.text))
+        .collect()
+}
+
+/// For each definition of a function named `name`, the source of its body, braces
+/// included. A definition whose body never closes yields the rest of the file.
+pub fn fn_bodies<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let lexemes = rust_lexemes(text);
+    let mut bodies = Vec::new();
+    for at in 1..lexemes.len() {
+        if lexemes[at].text != name || lexemes[at - 1].text != "fn" {
+            continue;
+        }
+        // The body opens at the first `{` at the definition's own depth; a `{` is
+        // recorded at the depth outside it and its closing `}` at the depth inside.
+        let depth = lexemes[at].delimiter_depth;
+        let Some(open) = (at..lexemes.len())
+            .find(|&index| lexemes[index].text == "{" && lexemes[index].delimiter_depth == depth)
+        else {
+            continue;
+        };
+        let close = (open + 1..lexemes.len())
+            .find(|&index| {
+                lexemes[index].text == "}" && lexemes[index].delimiter_depth == depth + 1
+            })
+            .map_or(text.len(), |index| lexemes[index].offset + 1);
+        bodies.push(&text[lexemes[open].offset..close]);
+    }
+    bodies
+}
+
+/// For each definition of a function named `name`, the names of the outer
+/// attributes written on it, in source order (`#[cfg_attr(..)]` is `cfg_attr`).
+/// Doc comments are comments, not attributes, and are not listed.
+pub fn fn_attribute_names(text: &str, name: &str) -> Vec<Vec<String>> {
+    let lexemes = rust_lexemes(text);
+    let mut definitions = Vec::new();
+    for at in 1..lexemes.len() {
+        if lexemes[at].text != name || lexemes[at - 1].text != "fn" {
+            continue;
+        }
+        // Step back over the qualifiers (`pub(crate)`, `async`, `unsafe`, ...) to
+        // where the attributes, if any, end.
+        let mut cursor = at - 1;
+        while cursor > 0 && !matches!(lexemes[cursor - 1].text.as_str(), "]" | ";" | "{" | "}") {
+            cursor -= 1;
+        }
+        let mut names = Vec::new();
+        while cursor > 0 && lexemes[cursor - 1].text == "]" {
+            let mut open = cursor - 1;
+            let mut depth = 0_usize;
+            loop {
+                match lexemes[open].text.as_str() {
+                    "]" => depth += 1,
+                    "[" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if depth == 0 || open == 0 {
+                    break;
+                }
+                open -= 1;
+            }
+            if depth != 0 || open == 0 || lexemes[open - 1].text != "#" {
+                break;
+            }
+            let first = lexemes.get(open + 1).filter(|first| first.text != "]");
+            names.push(first.map_or_else(String::new, |first| first.text.clone()));
+            cursor = open - 1;
+        }
+        names.reverse();
+        definitions.push(names);
+    }
+    definitions
+}
+
 /// One `.name(..)` method call, carrying the argument count that distinguishes
 /// same-named methods on different types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -791,6 +1018,188 @@ fn call_arity(lexemes: &[Lexeme], name_idx: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// One production subprocess-spawn reference detected by [`process_spawn_sites`]
+/// (Rule D2, bead `fln-7k0`, `FLN-STRUCT-043`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpawnSite {
+    pub line: usize,
+    pub shape: &'static str,
+}
+
+fn is_double_colon(lexemes: &[Lexeme], idx: usize) -> bool {
+    lexemes.get(idx).is_some_and(|l| l.text == ":")
+        && lexemes.get(idx + 1).is_some_and(|l| l.text == ":")
+}
+
+/// If `lexemes[start..]` begins an exact top-level `#[cfg(test)] mod <ident> { ... }`
+/// inline test module, return the index immediately after its matching `}`.
+///
+/// Fail-closed: compound `#[cfg(all(...))]`, `#[cfg(any(...))]`, `#[cfg(not(...))]`,
+/// non-module items, and unclosed braces return `None` so they remain in scope.
+fn skip_exact_cfg_test_inline_module(lexemes: &[Lexeme], start: usize) -> Option<usize> {
+    let head = lexemes.get(start..start + 7)?;
+    if head[0].delimiter_depth != 0
+        || head[0].text != "#"
+        || head[1].text != "["
+        || head[2].text != "cfg"
+        || head[3].text != "("
+        || head[4].text != "test"
+        || head[5].text != ")"
+        || head[6].text != "]"
+    {
+        return None;
+    }
+    let mut cursor = start + 7;
+    // Allow additional outer attributes between `#[cfg(test)]` and `mod <name> { ... }`.
+    while lexemes
+        .get(cursor)
+        .is_some_and(|l| l.delimiter_depth == 0 && l.text == "#")
+        && lexemes.get(cursor + 1).is_some_and(|l| l.text == "[")
+    {
+        cursor += 2;
+        while let Some(tok) = lexemes.get(cursor) {
+            cursor += 1;
+            if tok.delimiter_depth == 1 && tok.text == "]" {
+                break;
+            }
+        }
+    }
+    // Optional visibility (`pub`, `pub(crate)`, `pub(super)`, ...).
+    if lexemes.get(cursor).is_some_and(|l| l.text == "pub") {
+        cursor += 1;
+        if lexemes.get(cursor).is_some_and(|l| l.text == "(") {
+            cursor += 1;
+            while let Some(tok) = lexemes.get(cursor) {
+                cursor += 1;
+                if tok.delimiter_depth == 1 && tok.text == ")" {
+                    break;
+                }
+            }
+        }
+    }
+    if lexemes.get(cursor)?.text != "mod" {
+        return None;
+    }
+    let name = lexemes.get(cursor + 1)?;
+    if !name
+        .text
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    let open = lexemes.get(cursor + 2)?;
+    if open.delimiter_depth != 0 || open.text != "{" {
+        return None;
+    }
+    let mut scan = cursor + 3;
+    while let Some(tok) = lexemes.get(scan) {
+        if tok.delimiter_depth == 1 && tok.text == "}" {
+            return Some(scan + 1);
+        }
+        scan += 1;
+    }
+    None
+}
+
+/// Every production OS-subprocess spawn reference (`std::process::Command`,
+/// `std::process::{..., Command, ...}`, `std::process::*`, `Command::new`, or
+/// `ProcessGroupChild::spawn`) outside exact top-level `#[cfg(test)] mod <ident> { ... }`
+/// inline test modules.
+///
+/// Comments and string literals are ignored because scanning operates on
+/// [`rust_lexemes`].
+pub fn process_spawn_sites(text: &str) -> Vec<ProcessSpawnSite> {
+    let lexemes = rust_lexemes(text);
+    let mut sites = Vec::new();
+    let mut idx = 0;
+    while idx < lexemes.len() {
+        if let Some(after_mod) = skip_exact_cfg_test_inline_module(&lexemes, idx) {
+            idx = after_mod;
+            continue;
+        }
+        let tok = &lexemes[idx];
+        if tok.text == "process" && lexemes.get(idx + 1).is_some_and(|l| l.text == "as") {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "process-alias",
+            });
+        } else if tok.text == "process" && is_double_colon(&lexemes, idx + 1) {
+            if let Some(next) = lexemes.get(idx + 3) {
+                if next.text == "Command" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::Command",
+                    });
+                } else if next.text == "ProcessGroupChild" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::ProcessGroupChild",
+                    });
+                } else if next.text == "*" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::*",
+                    });
+                } else if next.text == "{" {
+                    let close_depth = next.delimiter_depth + 1;
+                    let mut scan = idx + 4;
+                    while let Some(inner) = lexemes.get(scan) {
+                        if inner.delimiter_depth == close_depth && inner.text == "}" {
+                            break;
+                        }
+                        if inner.text == "Command" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{Command}",
+                            });
+                        } else if inner.text == "ProcessGroupChild" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{ProcessGroupChild}",
+                            });
+                        } else if inner.text == "self"
+                            && lexemes.get(scan + 1).is_some_and(|l| l.text == "as")
+                        {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{self-alias}",
+                            });
+                        } else if inner.text == "*" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{*}",
+                            });
+                        }
+                        scan += 1;
+                    }
+                }
+            }
+        } else if tok.text == "Command"
+            && is_double_colon(&lexemes, idx + 1)
+            && lexemes.get(idx + 3).is_some_and(|l| l.text == "new")
+        {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "Command::new",
+            });
+        } else if tok.text == "ProcessGroupChild"
+            && is_double_colon(&lexemes, idx + 1)
+            && lexemes.get(idx + 3).is_some_and(|l| l.text == "spawn")
+        {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "ProcessGroupChild::spawn",
+            });
+        }
+        idx += 1;
+    }
+    sites.sort_by_key(|s| (s.line, s.shape));
+    sites.dedup();
+    sites
 }
 
 pub fn macro_invocations(text: &str) -> Vec<NamedMacroSite> {
@@ -1199,6 +1608,7 @@ pub fn public_item_sites(text: &str) -> Vec<PubItem> {
                     .iter()
                     .map(String::as_str)
                     .chain(in_scope.iter().copied())
+                    // ubs:ignore[rust.security.constant-time-compare] — these are public Rust type parameter identifiers, not secrets.
                     .find(|param| signature.ret_idents.iter().any(|ident| ident == param))
                     .map(str::to_string),
                 ret: signature.ret,
@@ -1566,6 +1976,73 @@ fn two() {}
 
         let decoy = "const DECOY: &str = \"#[cfg(test)] mod tests { assert_eq!(1, 1); }\";\n";
         assert_eq!(release_authority_source(decoy), decoy);
+    }
+
+    #[test]
+    fn adjacent_lifetimes_preserve_the_exact_test_tail_and_later_production() {
+        let production = "use std::sync::atomic::AtomicUsize;\n";
+        let tail = "#[cfg(test)] mod tests { struct Active<'a>(&'a AtomicUsize); }\n";
+        let source = format!("{production}{tail}");
+        assert_eq!(release_authority_source(&source), production);
+
+        let later = format!(
+            "{source}fn production(env: Environment, d: Declaration) {{ env.add_decl(d); }}\n"
+        );
+        assert_eq!(
+            release_authority_source(&later),
+            later,
+            "a lifetime in a test tail must not hide later production admission"
+        );
+        assert!(
+            method_call_sites(release_authority_source(&later), &["add_decl"])
+                .iter()
+                .any(|site| site.name == "add_decl" && site.arity == Some(1))
+        );
+    }
+
+    #[test]
+    fn characters_hide_only_their_own_scalar_or_escape() {
+        for literal in [
+            "'a'",
+            "'λ'",
+            "'💡'",
+            r"'\''",
+            r"'\\'",
+            r"'\n'",
+            r"'\x7f'",
+            r"'\u{1F4A1}'",
+            r"'\u{10_ffff}'",
+            "'{'",
+            "'}'",
+            "'('",
+            "')'",
+            "'['",
+            "']'",
+            "'\"'",
+        ] {
+            assert_eq!(character_end(literal, 0), Some(literal.len()), "{literal}");
+            let production = format!("const C: char = {literal};\n");
+            let source = format!("{production}#[cfg(test)] mod tests {{}}\n");
+            assert_eq!(release_authority_source(&source), production, "{literal}");
+        }
+        for not_a_character in [
+            "'a",
+            "'static",
+            "'_",
+            "'a, 'b",
+            "'a>(&'a T)",
+            "''",
+            "'ab'",
+            r"'\q'",
+            r"'\x80'",
+            r"'\u{}'",
+            r"'\u{D800}'",
+            r"'\u{110000}'",
+            r"'\u{0000000}'",
+            r"'\u{_61}'",
+        ] {
+            assert_eq!(character_end(not_a_character, 0), None, "{not_a_character}");
+        }
     }
 
     #[test]

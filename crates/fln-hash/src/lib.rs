@@ -23,12 +23,16 @@
 //! the registry law above.
 
 #![forbid(unsafe_code)]
+#![feature(portable_simd)]
 
 pub(crate) mod blake3;
 pub mod canon;
 pub mod cartridge;
 pub mod certificate;
 pub mod domain;
+pub mod ir_graph;
 pub mod product;
+pub mod receipt;
 pub mod root;
 pub mod shadow;
+pub mod transparency;

@@ -1,0 +1,1452 @@
+//! Resolve a closed native source library under the entry file's directory.
+//! Files are read once, bounded as a closure, and handed to the admission-only
+//! module checker. Import text never becomes an arbitrary filesystem path.
+//!
+//! An import with no source file under the root is looked up as an `.olean`
+//! on the search path (`LEAN_PATH`, else the pinned toolchain's `lib/lean`).
+//! Its closure is read as data and admitted through K1 and the independent
+//! checker before any source is checked: the `recheck` trust level. Under the
+//! `reuse-verified` posture (bead `fln-uyuz`) an earlier admission of the
+//! identical bytes by this binary is rebuilt and re-proved by logical root
+//! instead ([`fln::source_check::modules::reuse`]); every output names which.
+use super::*;
+pub(super) mod editor;
+pub(super) mod execution;
+pub(super) mod macros;
+mod metadata;
+mod reuse;
+use fln::source_check::modules::imported::SourceOleanImport;
+use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
+use fln::source_check::modules::{SourceModuleCheckLimits, parse_source_header};
+use fln::{LeafView, Name, Outcome, SourceFileCheck, SourceModuleInput};
+use std::collections::BTreeMap;
+
+const MAX_MODULES: usize = 256;
+const MAX_IMPORTS: usize = 4096;
+const MAX_NAME_DEPTH: usize = 128;
+const MAX_OLEAN_MODULES: usize = 4096;
+const MAX_OLEAN_BYTES: usize = 1 << 30;
+
+/// One `.olean` module of the import closure: exported, server and private parts.
+pub(super) struct OleanImport {
+    name: Name,
+    parts: [Vec<u8>; 3],
+    // The selected artifact's companion code must come from this same path.
+    artifact_path: PathBuf,
+}
+
+/// What the council admitted from `.olean` imports, for the report.
+pub(super) struct OleanBase {
+    pub(super) modules: usize,
+    pub(super) declarations: usize,
+    declaration_root: fln::LogicalRoot,
+    metadata: Vec<fln::source_check::modules::imported::SourceMetadataReport>,
+    receipt: SourceOleanImport,
+    /// The posture this closure was obtained under, and what it did.
+    pub(super) report: ImportPostureReport,
+}
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) class: &'static str,
+    pub(super) detail: String,
+    pub(super) authority: bool,
+    pub(super) exit: u8,
+}
+impl Failure {
+    pub(super) fn new(class: &'static str, detail: &str, authority: bool, exit: u8) -> Self {
+        Self {
+            class,
+            detail: detail.to_owned(),
+            authority,
+            exit,
+        }
+    }
+    fn input(detail: impl Into<String>) -> Self {
+        Self {
+            class: "input",
+            detail: detail.into(),
+            authority: false,
+            exit: 1,
+        }
+    }
+    fn resource(detail: impl Into<String>) -> Self {
+        Self {
+            class: "resource",
+            detail: detail.into(),
+            authority: false,
+            exit: 3,
+        }
+    }
+    fn io(path: &Path, error: std::io::Error) -> Self {
+        Self {
+            class: "io",
+            detail: format!("{}: {error}", path.display()),
+            authority: false,
+            exit: 2,
+        }
+    }
+}
+
+enum Inputs {
+    Files(Vec<Vec<u8>>),
+    Modules {
+        names: Vec<Name>,
+        sources: Vec<Vec<u8>>,
+    },
+}
+pub(super) struct Loaded {
+    inputs: Inputs,
+    pub(super) total_bytes: usize,
+    source_root: PathBuf,
+    oleans: std::sync::OnceLock<Vec<OleanImport>>,
+    olean_roots: Vec<Name>,
+}
+impl Loaded {
+    pub(super) fn has_external_imports(&self) -> bool {
+        !self.olean_roots.is_empty()
+    }
+
+    pub(super) fn oleans(&self) -> Result<&[OleanImport], Failure> {
+        if let Some(oleans) = self.oleans.get() {
+            return Ok(oleans);
+        }
+        let loaded = if self.olean_roots.is_empty() {
+            Vec::new()
+        } else {
+            load_olean_closure(&self.olean_roots, &self.source_root)?
+        };
+        let _ = self.oleans.set(loaded);
+        Ok(self.oleans.get().map_or(&[], Vec::as_slice))
+    }
+
+    /// Whether the `.olean` closure holds `module`. Every module here is reached from the
+    /// entry, so this is the entry's world.
+    pub(super) fn reaches(&self, module: &Name) -> bool {
+        self.oleans
+            .get()
+            .is_some_and(|oleans| oleans.iter().any(|olean| &olean.name == module))
+    }
+
+    /// Process-local content digest over every `.olean` byte and import root in
+    /// this closure. Used by `LeanImportBaseCache` so repeated read-only `lean`
+    /// captures over identical `.olean` bytes share the council-admitted receipt
+    /// in memory without weakening admission authority.
+    pub(super) fn closure_cache_key(&self) -> Result<Option<fln_hash::domain::Digest>, Failure> {
+        if !self.has_external_imports() {
+            return Ok(None);
+        }
+        let oleans = self.oleans()?;
+        if oleans.is_empty() {
+            return Ok(None);
+        }
+        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
+            .iter()
+            .map(|import| {
+                let [exported, server, private] = &import.parts;
+                fln::OleanModuleInput {
+                    name: &import.name,
+                    artifact: exported,
+                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
+                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
+                }
+            })
+            .collect();
+        let digest = fln::source_check::modules::reuse::ImportClosureKey::compute(
+            &inputs,
+            &self.olean_roots,
+            &fln::KVMap::new(),
+            fln::source_check::modules::reuse::CheckerIdentity::of_executable(
+                b"fln.lean-capture-import-world/1",
+            ),
+        )
+        .digest();
+        Ok(Some(digest))
+    }
+
+    /// The base engine source is checked against: the council-admitted
+    /// `.olean` closure when the source imports one, else `seed()`. `jobs`
+    /// closure modules are checked at once, each worker on a stack of the
+    /// `.olean` kernel depth budget; the result does not depend on it.
+    pub(super) fn base_engine(
+        &self,
+        seed: impl FnOnce() -> Result<fln::Engine, Failure>,
+        jobs: std::num::NonZeroUsize,
+        posture: ImportPosture,
+    ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
+        let oleans = self.oleans()?;
+        if oleans.is_empty() {
+            if matches!(&self.inputs, Inputs::Modules { sources, .. }
+                if sources.iter().any(|source| parse_source_header(source).is_ok_and(|header| header.module_system)))
+            {
+                return Ok((fln::Engine::builder().build_empty(), None));
+            }
+            return seed().map(|engine| (engine, None));
+        }
+        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
+            .iter()
+            .map(|import| {
+                let [exported, server, private] = &import.parts;
+                fln::OleanModuleInput {
+                    name: &import.name,
+                    artifact: exported,
+                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
+                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
+                }
+            })
+            .collect();
+        let limits = fln::OleanCheckLimits::new(
+            MAX_OLEAN_BYTES,
+            fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+        );
+        let resolved = reuse::Resolved::new(posture);
+        let checked = fln::Engine::from_environment(fln::Environment::new())
+            .import_olean_modules_with_posture(
+                &inputs,
+                &self.olean_roots,
+                &fln::KVMap::new(),
+                fln::source_check::modules::imported::SourceOleanImportLimits {
+                    max_roots: MAX_IMPORTS,
+                    jobs: fln::OleanFrontierJobs {
+                        threads: jobs,
+                        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+                    },
+                    // Work that is no council (re-proving a record, capturing each
+                    // module's extension payloads) is not held to the council's
+                    // worker count: the `lean` door keeps one council worker for a
+                    // cold Init, and a warm one decodes, measures and captures Init's
+                    // 601 modules in parallel.
+                    read_jobs: fln::OleanFrontierJobs {
+                        threads: jobs.max(crate::default_import_jobs()),
+                        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+                    },
+                    ..fln::source_check::modules::imported::SourceOleanImportLimits::new(limits)
+                },
+                resolved.request(),
+                None,
+            )
+            .map_err(metadata::failure)?;
+        match checked {
+            Outcome::Complete((checked, report)) => {
+                let declarations = checked
+                    .checked
+                    .modules
+                    .iter()
+                    .map(|module| module.declarations.len())
+                    .sum();
+                Ok((
+                    checked.engine.clone(),
+                    Some(OleanBase {
+                        modules: checked.checked.modules.len(),
+                        declarations,
+                        declaration_root: checked.checked.result_logical_root,
+                        metadata: checked.modules.clone(),
+                        receipt: checked,
+                        report,
+                    }),
+                ))
+            }
+            Outcome::Inconclusive(reason) => Err(Failure {
+                class: "inconclusive",
+                detail: format!("importing .olean modules did not finish: {reason:?}"),
+                authority: false,
+                exit: 3,
+            }),
+            Outcome::InternalFault(fault) => Err(Failure {
+                class: "internal-fault",
+                detail: format!("importing .olean modules faulted: {fault:?}"),
+                authority: false,
+                exit: 4,
+            }),
+        }
+    }
+
+    /// Refuse unparseable source before admitting imports. Native source modules
+    /// replay their dependency grammars before parsing consumers, just as the
+    /// actual checker does; independent files keep their separate grammars.
+    pub(super) fn preflight(&self, limits: fln::SourceCheckLimits) -> Result<(), Failure> {
+        match &self.inputs {
+            Inputs::Files(sources) => {
+                let inputs: Vec<_> = sources.iter().map(Vec::as_slice).collect();
+                fln::source_check::preflight_source_files(&inputs).map_err(|error| {
+                    let (class, authority, exit) = error.disposition();
+                    Failure {
+                        class,
+                        authority,
+                        exit,
+                        detail: error.to_string(),
+                    }
+                })
+            }
+            Inputs::Modules { names, sources } => {
+                let inputs: Vec<_> = names
+                    .iter()
+                    .zip(sources)
+                    .map(|(name, source)| SourceModuleInput { name, source })
+                    .collect();
+                fln::source_check::modules::execution::preflight_source_program(
+                    &inputs,
+                    SourceModuleCheckLimits::new(limits),
+                )
+                .map_err(|error| {
+                    let (class, authority, exit) = error.disposition();
+                    Failure {
+                        class,
+                        authority,
+                        exit,
+                        detail: error.to_string(),
+                    }
+                })
+            }
+        }
+    }
+
+    pub(super) fn check(
+        &self,
+        engine: &fln::Engine,
+        olean_base: Option<&OleanBase>,
+        limits: fln::SourceCheckLimits,
+    ) -> Result<Outcome<SourceFileCheck>, Failure> {
+        match &self.inputs {
+            Inputs::Files(sources) => {
+                let inputs: Vec<_> = sources.iter().map(Vec::as_slice).collect();
+                engine
+                    .check_source_files(&inputs, &fln::KVMap::new(), limits)
+                    .map_err(|error| {
+                        let (class, authority, exit) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            exit,
+                            detail: error.to_string(),
+                        }
+                    })
+            }
+            Inputs::Modules { names, sources } => {
+                let inputs: Vec<_> = names
+                    .iter()
+                    .zip(sources)
+                    .map(|(name, source)| SourceModuleInput { name, source })
+                    .collect();
+                // The receipt projects each module's exact external world and
+                // interleaves external journals with local source exports.
+                // A shared ambient engine cannot preserve these semantics.
+                let checked = if let Some(base) = olean_base {
+                    base.receipt.check_source_modules(
+                        &inputs,
+                        &names[0],
+                        &fln::KVMap::new(),
+                        SourceModuleCheckLimits::new(limits),
+                        None,
+                    )
+                } else {
+                    engine.check_source_modules(
+                        &inputs,
+                        &names[0],
+                        &fln::KVMap::new(),
+                        SourceModuleCheckLimits::new(limits),
+                    )
+                };
+                checked
+                    .map(|outcome| outcome.map_complete(|result| result.checked))
+                    .map_err(|error| {
+                        let (class, authority, exit) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            exit,
+                            detail: error.to_string(),
+                        }
+                    })
+            }
+        }
+    }
+}
+
+pub(super) fn load(
+    paths: &[PathBuf],
+    sources: Vec<Vec<u8>>,
+    total_bytes: usize,
+    max_bytes: usize,
+) -> Result<Loaded, Failure> {
+    load_with_implicit_init(
+        paths,
+        sources,
+        total_bytes,
+        max_bytes,
+        false,
+        EntryOrigin::File,
+        false,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum EntryOrigin {
+    File,
+    StandardInput,
+}
+
+/// Ordinary Lean execution gives every non-prelude source module an implicit
+/// Init edge. Keep the actual bytes intact for budgets and diagnostic offsets.
+pub(super) fn load_lean(
+    paths: &[PathBuf],
+    sources: Vec<Vec<u8>>,
+    total_bytes: usize,
+    max_bytes: usize,
+) -> Result<Loaded, Failure> {
+    load_with_implicit_init(
+        paths,
+        sources,
+        total_bytes,
+        max_bytes,
+        true,
+        EntryOrigin::File,
+        false,
+    )
+}
+
+/// Artifact output requires the input's real module identity. The pin only
+/// permits the `_stdin` fallback when no compiled output was requested.
+fn load_lean_output(
+    paths: &[PathBuf],
+    sources: Vec<Vec<u8>>,
+    total_bytes: usize,
+    max_bytes: usize,
+) -> Result<Loaded, Failure> {
+    load_with_implicit_init(
+        paths,
+        sources,
+        total_bytes,
+        max_bytes,
+        true,
+        EntryOrigin::File,
+        true,
+    )
+}
+
+/// Standard input is a retained virtual module rooted at the current directory.
+/// The pin names this module `_stdin`; a real `stdin.lean` remains importable.
+/// Its source bytes never come from, or replace, a file on disk.
+fn load_lean_stdin(source: Vec<u8>, max_bytes: usize) -> Result<Loaded, Failure> {
+    let total_bytes = source.len();
+    load_with_implicit_init(
+        &[PathBuf::from("_stdin.lean")],
+        vec![source],
+        total_bytes,
+        max_bytes,
+        true,
+        EntryOrigin::StandardInput,
+        false,
+    )
+}
+
+/// `Lean/Shell.lean:546-553` + `Lean/Util/Path.lean:146-160`: without `-o`/`-c` or a package
+/// setup, `moduleNameOfFileName` derives the module name relative to the canonical current
+/// directory and falls back to `_stdin` when the file lies outside it.
+fn lean_entry_module_name(entry_path: &Path, canonical_cwd: Option<&Path>) -> Name {
+    required_lean_entry_module_name(entry_path, canonical_cwd)
+        .unwrap_or_else(|_| Name::from_components(["_stdin"]))
+}
+
+fn required_lean_entry_module_name(
+    entry_path: &Path,
+    canonical_cwd: Option<&Path>,
+) -> Result<Name, Failure> {
+    let cwd = canonical_cwd
+        .ok_or_else(|| Failure::input("could not resolve the current module root directory"))?;
+    let relative = entry_path.strip_prefix(cwd).map_err(|_| {
+        Failure::input(format!(
+            "input file '{}' must be contained in root directory ({})",
+            entry_path.display(),
+            cwd.display(),
+        ))
+    })?;
+    let without_ext = relative.with_extension("");
+    let mut components = Vec::new();
+    for part in without_ext.components() {
+        let std::path::Component::Normal(text) = part else {
+            return Err(Failure::input(
+                "source module path has an invalid component",
+            ));
+        };
+        let text = text
+            .to_str()
+            .ok_or_else(|| Failure::input("source module path requires UTF-8 components"))?;
+        validate_component(text)?;
+        components.push(text.to_owned());
+    }
+    if components.is_empty() || components.len() > MAX_NAME_DEPTH {
+        return Err(Failure::input("source module path has an invalid depth"));
+    }
+    Ok(Name::from_components(components.iter().map(String::as_str)))
+}
+
+fn load_with_implicit_init(
+    paths: &[PathBuf],
+    mut sources: Vec<Vec<u8>>,
+    mut total_bytes: usize,
+    max_bytes: usize,
+    implicit_init: bool,
+    origin: EntryOrigin,
+    require_module_identity: bool,
+) -> Result<Loaded, Failure> {
+    let mut has_headers = implicit_init;
+    for (path, source) in paths.iter().zip(&sources) {
+        let header = parse_source_header(source)
+            .map_err(|error| Failure::input(format!("{}: {error}", path.display())))?;
+        has_headers |= !header.imports.is_empty() || header.prelude || header.module_system;
+    }
+    if !has_headers {
+        return Ok(Loaded {
+            inputs: Inputs::Files(sources),
+            total_bytes,
+            source_root: PathBuf::new(),
+            oleans: std::sync::OnceLock::from(Vec::new()),
+            olean_roots: Vec::new(),
+        });
+    }
+    if paths.len() != 1 {
+        return Err(Failure::input(
+            "source imports require one entry file; pass that file alone to resolve its dependency closure",
+        ));
+    }
+    let entry = &paths[0];
+    if entry.extension().and_then(|s| s.to_str()) != Some("lean") {
+        return Err(Failure::input(
+            "a source module entry must have a .lean extension",
+        ));
+    }
+    // An empty parent denotes the current directory for a relative entry name.
+    let parent = entry
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root = std::fs::canonicalize(parent).map_err(|e| Failure::io(parent, e))?;
+    let entry_path = match origin {
+        EntryOrigin::File => std::fs::canonicalize(entry).map_err(|e| Failure::io(entry, e))?,
+        EntryOrigin::StandardInput => root.join("_stdin.lean"),
+    };
+    if !entry_path.starts_with(&root) {
+        return Err(Failure::input("source entry escaped its module root"));
+    }
+    let entry_name = if implicit_init && matches!(origin, EntryOrigin::File) {
+        let canonical_cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+        if require_module_identity {
+            required_lean_entry_module_name(&entry_path, canonical_cwd.as_deref())?
+        } else {
+            lean_entry_module_name(&entry_path, canonical_cwd.as_deref())
+        }
+    } else {
+        let stem = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Failure::input("the source module entry needs a UTF-8 file name"))?;
+        validate_component(stem)?;
+        Name::from_components([stem])
+    };
+    let mut names = vec![entry_name.clone()];
+    let mut by_name = BTreeMap::from([(entry_name.clone(), 0usize)]);
+    let mut by_path = BTreeMap::from([(entry_path, entry_name)]);
+    let mut cursor = 0usize;
+    let mut import_rows = 0usize;
+    let mut olean_roots: Vec<Name> = Vec::new();
+    let mut source_imports = BTreeMap::new();
+    while cursor < sources.len() {
+        let mut header = parse_source_header(&sources[cursor]).map_err(|error| {
+            Failure::input(format!(
+                "module `{}`: {error}",
+                names[cursor].to_display_string()
+            ))
+        })?;
+        fln::source_check::modules::validate_source_header(&names[cursor], &header).map_err(
+            |error| {
+                let (class, authority, exit) = error.disposition();
+                Failure::new(class, &error.to_string(), authority, exit)
+            },
+        )?;
+        if (implicit_init || header.module_system) && !header.prelude {
+            header.imports.insert(0, Name::from_components(["Init"]));
+        }
+        import_rows = import_rows
+            .checked_add(header.imports.len())
+            .filter(|n| *n <= MAX_IMPORTS)
+            .ok_or_else(|| Failure::resource("source import count exceeds 4096"))?;
+        source_imports.insert(names[cursor].clone(), header.imports.clone());
+        for name in header.imports {
+            if by_name.contains_key(&name) || olean_roots.contains(&name) {
+                continue;
+            }
+            if !local_source_exists(&root, &name)? {
+                olean_roots.push(name);
+                continue;
+            }
+            if sources.len() >= MAX_MODULES {
+                return Err(Failure::resource("source module count exceeds 256"));
+            }
+            let path = module_path(&root, &name)?;
+            let canonical = std::fs::canonicalize(&path).map_err(|e| Failure::io(&path, e))?;
+            if !canonical.starts_with(&root) {
+                return Err(Failure::input(
+                    "resolved source import escaped the module root",
+                ));
+            }
+            if let Some(previous) = by_path.get(&canonical) {
+                return Err(Failure::input(format!(
+                    "source modules `{}` and `{}` resolve to the same file",
+                    previous.to_display_string(),
+                    name.to_display_string(),
+                )));
+            }
+            let remaining = max_bytes
+                .checked_sub(total_bytes)
+                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
+            let bytes =
+                read_bounded(&path, remaining, "imported Lean source").map_err(|error| {
+                    Failure {
+                        class: error.class(),
+                        detail: error.to_string(),
+                        authority: false,
+                        exit: error.exit_code(),
+                    }
+                })?;
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .filter(|n| *n <= max_bytes)
+                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
+            by_name.insert(name.clone(), sources.len());
+            by_path.insert(canonical, name.clone());
+            names.push(name);
+            sources.push(bytes);
+        }
+        cursor += 1;
+    }
+    // Discovery order is breadth-first filesystem work, not Lean import order.
+    // Resolve external roots by walking the source headers left-to-right first;
+    // reading `.olean` bytes waits until preflight or user-macro discovery needs them.
+    let olean_roots = metadata::ordered_roots(&source_imports, &names[..1]);
+    require_olean_roots_present(&olean_roots, &root)?;
+    Ok(Loaded {
+        inputs: Inputs::Modules { names, sources },
+        total_bytes,
+        source_root: root,
+        oleans: std::sync::OnceLock::new(),
+        olean_roots,
+    })
+}
+
+/// Retain the package planner's exact module names and captured source bytes.
+/// This is the same ordinary Lean import world as `load_lean`; only filesystem
+/// discovery has already happened under the package's declared source roots.
+fn load_package(
+    names: Vec<Name>,
+    sources: Vec<Vec<u8>>,
+    root: &Path,
+    max_bytes: usize,
+) -> Result<Loaded, Failure> {
+    if names.is_empty() || names.len() != sources.len() {
+        return Err(Failure::input(
+            "a package program needs one source per module",
+        ));
+    }
+    if names.len() > MAX_MODULES {
+        return Err(Failure::resource("source module count exceeds 256"));
+    }
+    let mut total_bytes = 0usize;
+    let mut import_rows = 0usize;
+    let mut source_imports = BTreeMap::new();
+    for (name, source) in names.iter().zip(&sources) {
+        total_bytes = total_bytes
+            .checked_add(source.len())
+            .filter(|bytes| *bytes <= max_bytes)
+            .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
+        let mut header = parse_source_header(source).map_err(|error| {
+            Failure::input(format!("module `{}`: {error}", name.to_display_string()))
+        })?;
+        fln::source_check::modules::validate_source_header(name, &header).map_err(|error| {
+            let (class, authority, exit) = error.disposition();
+            Failure::new(class, &error.to_string(), authority, exit)
+        })?;
+        if !header.prelude {
+            header.imports.insert(0, Name::from_components(["Init"]));
+        }
+        import_rows = import_rows
+            .checked_add(header.imports.len())
+            .filter(|rows| *rows <= MAX_IMPORTS)
+            .ok_or_else(|| Failure::resource("source import count exceeds 4096"))?;
+        if source_imports
+            .insert(name.clone(), header.imports)
+            .is_some()
+        {
+            return Err(Failure::input(
+                "a package program contains a duplicate module",
+            ));
+        }
+    }
+    let olean_roots = metadata::ordered_roots(&source_imports, &names[..1]);
+    Ok(Loaded {
+        inputs: Inputs::Modules { names, sources },
+        total_bytes,
+        source_root: root.to_path_buf(),
+        oleans: std::sync::OnceLock::new(),
+        olean_roots,
+    })
+}
+
+/// Whether `name` resolves to a source file under `root`. A missing component
+/// anywhere means "not a local module"; a present one must pass the same
+/// symlink and file-kind checks as any source import.
+fn local_source_exists(root: &Path, name: &Name) -> Result<bool, Failure> {
+    let (path, present) = module_file(root, name, "lean")?;
+    if !present {
+        return Ok(false);
+    }
+    module_path(root, name)?;
+    Ok(path.is_file())
+}
+
+/// `root/A/B.<extension>` for module `A.B`, and whether it exists. Components
+/// are validated exactly as source import names are.
+fn module_file(root: &Path, name: &Name, extension: &str) -> Result<(PathBuf, bool), Failure> {
+    let mut cursor = name.clone();
+    let mut components = Vec::new();
+    while !cursor.is_anonymous() {
+        if components.len() >= MAX_NAME_DEPTH {
+            return Err(Failure::resource("source module name depth exceeds 128"));
+        }
+        let LeafView::Str(component) = cursor.leaf_view() else {
+            return Err(Failure::input(
+                "source module names require textual components",
+            ));
+        };
+        validate_component(component)?;
+        components.push(component.to_owned());
+        cursor = cursor.parent();
+    }
+    let Some(last) = components.first().cloned() else {
+        return Err(Failure::input("source module name must not be anonymous"));
+    };
+    components.reverse();
+    let mut path = root.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        path.push(component);
+    }
+    path.push(format!("{last}.{extension}"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok((path, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((path, false)),
+        Err(error) => Err(Failure::io(&path, error)),
+    }
+}
+
+fn default_toolchain_olean_dir() -> Option<PathBuf> {
+    std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan")))
+        .map(|elan| {
+            elan.join("toolchains")
+                .join(format!("leanprover--lean4---{}", fln::OLEAN_PIN_TAG))
+                .join("lib")
+                .join("lean")
+        })
+}
+
+/// `LEAN_PATH` entries, else the pinned toolchain's `lib/lean`.
+pub(super) fn olean_search_path() -> Vec<PathBuf> {
+    if let Some(value) = std::env::var_os("LEAN_PATH") {
+        let entries: Vec<PathBuf> = std::env::split_paths(&value)
+            .filter(|entry| !entry.as_os_str().is_empty())
+            .collect();
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    default_toolchain_olean_dir().into_iter().collect()
+}
+
+pub(super) fn search_has_non_toolchain_olean(search: &[PathBuf]) -> bool {
+    const MAX_SCAN_ENTRIES: usize = 4096;
+    let toolchain = default_toolchain_olean_dir();
+    let toolchain_canon = toolchain
+        .as_ref()
+        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    let mut budget = MAX_SCAN_ENTRIES;
+    for root in search {
+        if toolchain.as_ref() == Some(root) {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if toolchain_canon.as_ref() == Some(&canon) {
+            continue;
+        }
+        let mut stack = vec![canon];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(dir) = stack.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                if budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "olean") && path.is_file() {
+                    return true;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn find_olean(search: &[PathBuf], name: &Name) -> Result<Option<PathBuf>, Failure> {
+    for root in search {
+        let (path, present) = module_file(root, name, "olean")?;
+        if present && path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn missing_import(name: &Name, source_root: &Path, search: &[PathBuf]) -> Result<Failure, Failure> {
+    let searched: Vec<String> = search.iter().map(|p| p.display().to_string()).collect();
+    let (expected, _) = module_file(source_root, name, "lean")?;
+    Ok(Failure::input(format!(
+        "import `{}` is neither a source file ({}) nor an .olean on the search path [{}]",
+        name.to_display_string(),
+        expected.display(),
+        searched.join(", ")
+    )))
+}
+
+/// The pin processes the header before any command and stops when it fails
+/// (`Lean/Language/Lean.lean:505-506`: `result? := none` once the header's message
+/// log has errors), so a missing import is the error even when the body cannot
+/// parse. Finding each root is a path probe that reads no `.olean` bytes, which
+/// keeps the parse-before-imports preflight's cost bound (`fln-parse-before-imports-j8p6`).
+fn require_olean_roots_present(roots: &[Name], source_root: &Path) -> Result<(), Failure> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let search = olean_search_path();
+    for name in roots {
+        if find_olean(&search, name)?.is_none() {
+            return Err(missing_import(name, source_root, &search)?);
+        }
+    }
+    Ok(())
+}
+
+fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImport>, Failure> {
+    let search = olean_search_path();
+    let decode = fln::OleanCheckLimits::new(
+        MAX_OLEAN_BYTES,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    )
+    .decode;
+    let mut pending: Vec<Name> = roots.to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut loaded = Vec::new();
+    let mut total = 0usize;
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if loaded.len() >= MAX_OLEAN_MODULES {
+            return Err(Failure::resource(format!(
+                ".olean import closure exceeds {MAX_OLEAN_MODULES} modules"
+            )));
+        }
+        let Some(base) = find_olean(&search, &name)? else {
+            return Err(missing_import(&name, source_root, &search)?);
+        };
+        let mut parts: [Vec<u8>; 3] = Default::default();
+        for (slot, path) in parts.iter_mut().zip([
+            base.clone(),
+            base.with_extension("olean.server"),
+            base.with_extension("olean.private"),
+        ]) {
+            if !path.is_file() && path != base {
+                continue;
+            }
+            let remaining = MAX_OLEAN_BYTES
+                .checked_sub(total)
+                .ok_or_else(|| Failure::resource(".olean import closure exceeds 1 GiB"))?;
+            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| Failure {
+                class: error.class(),
+                detail: error.to_string(),
+                authority: false,
+                exit: error.exit_code(),
+            })?;
+            total += slot.len();
+        }
+        let imports = fln::olean_module_imports(&parts[0], decode).map_err(|error| {
+            Failure::input(format!(
+                "{}: cannot read its imports: {error}",
+                base.display()
+            ))
+        })?;
+        pending.extend(imports);
+        loaded.push(OleanImport {
+            name,
+            parts,
+            artifact_path: base,
+        });
+    }
+    Ok(loaded)
+}
+
+/// Builds use the same bounded import loader, posture and dual-checker admission
+/// as source checking, but never substitute a synthetic seed for missing imports.
+pub(super) fn load_build_base(
+    roots: &[Name],
+    source_root: &Path,
+    jobs: std::num::NonZeroUsize,
+    posture: ImportPosture,
+) -> Result<Option<(SourceOleanImport, ImportPostureReport)>, Failure> {
+    let loaded = Loaded {
+        inputs: Inputs::Files(Vec::new()),
+        total_bytes: 0,
+        source_root: source_root.to_path_buf(),
+        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root)?),
+        olean_roots: roots.to_vec(),
+    };
+    loaded
+        .base_engine(
+            || Ok(fln::Engine::from_environment(fln::Environment::new())),
+            jobs,
+            posture,
+        )
+        .map(|(_, base)| base.map(|base| (base.receipt, base.report)))
+}
+
+/// Immutable macro compilation inputs captured from the same artifacts as the
+/// checked receipt. Source module records do not include these executable
+/// inputs and therefore cannot be consulted by this build path.
+pub(super) struct MacroBuildBase {
+    pub(super) receipt: SourceOleanImport,
+    pub(super) input: fln::source_check::modules::SourceModuleDeferredMacroInputs,
+    pub(super) ir_bytes: usize,
+}
+
+pub(super) enum ModuleBuildBase {
+    Ordinary(Option<Box<(SourceOleanImport, ImportPostureReport)>>),
+    ImportedMacros(Box<(MacroBuildBase, ImportPostureReport)>),
+}
+
+pub(super) fn load_module_build_base(
+    roots: &[Name],
+    source_root: &Path,
+    jobs: std::num::NonZeroUsize,
+    posture: ImportPosture,
+    config: Option<&macros::Config>,
+    preflight_native: impl FnOnce() -> Result<(), Failure>,
+) -> Result<ModuleBuildBase, Failure> {
+    let mut preflight_native = Some(preflight_native);
+    if config.is_none()
+        && !macros::roots_may_provide_user_extensions(roots)?
+        && let Some(preflight) = preflight_native.take()
+    {
+        preflight()?;
+    }
+    let loaded = Loaded {
+        inputs: Inputs::Files(Vec::new()),
+        total_bytes: 0,
+        source_root: source_root.to_path_buf(),
+        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root)?),
+        olean_roots: roots.to_vec(),
+    };
+    // Capture code beside the selected artifacts before admission. No later
+    // search-path lookup can substitute a different module's executable bytes.
+    let prepared = loaded.resolve_artifact_macros(config)?;
+    if prepared.is_none()
+        && let Some(preflight) = preflight_native.take()
+    {
+        preflight()?;
+    }
+    let (_, base) = loaded.base_engine(
+        || Ok(fln::Engine::from_environment(fln::Environment::new())),
+        jobs,
+        posture,
+    )?;
+    let Some(prepared) = prepared else {
+        return Ok(ModuleBuildBase::Ordinary(
+            base.map(|base| Box::new((base.receipt, base.report))),
+        ));
+    };
+    let mut base =
+        base.ok_or_else(|| Failure::input("imported macros require an admitted artifact receipt"))?;
+    prepared.enable_syntax(&mut base.receipt)?;
+    let (input, ir_bytes) = prepared.into_inputs(&base.receipt, None)?;
+    Ok(ModuleBuildBase::ImportedMacros(Box::new((
+        MacroBuildBase {
+            receipt: base.receipt,
+            input,
+            ir_bytes,
+        },
+        base.report,
+    ))))
+}
+
+/// An editor session's `.olean` import world (bead `fln-uyuz`): the closure as
+/// `check-source` resolves it, read afresh, with an identity over every byte.
+pub(in crate::source_check) struct EditorWorld {
+    /// Process-local: the closure's bytes and roots, under a fixed label in place of
+    /// a checker identity. It decides only whether the session's world is the same
+    /// world; the record store keys and checks admissions separately.
+    pub(in crate::source_check) identity: fln_hash::domain::Digest,
+    loaded: Loaded,
+}
+
+impl EditorWorld {
+    /// Encoded bytes retained by this closure, including server/private parts.
+    /// The loader has already checked their total against `MAX_OLEAN_BYTES`.
+    pub(in crate::source_check) fn artifact_bytes(&self) -> usize {
+        self.loaded
+            .oleans
+            .get()
+            .into_iter()
+            .flatten()
+            .flat_map(|module| &module.parts)
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub(in crate::source_check) fn read(roots: &[Name], root: &Path) -> Result<Self, Failure> {
+        let oleans = load_olean_closure(roots, root)?;
+        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
+            .iter()
+            .map(|import| {
+                let [exported, server, private] = &import.parts;
+                fln::OleanModuleInput {
+                    name: &import.name,
+                    artifact: exported,
+                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
+                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
+                }
+            })
+            .collect();
+        let identity = fln::source_check::modules::reuse::ImportClosureKey::compute(
+            &inputs,
+            roots,
+            &fln::KVMap::new(),
+            fln::source_check::modules::reuse::CheckerIdentity::of_executable(
+                b"fln.editor-import-world/1",
+            ),
+        )
+        .digest();
+        drop(inputs);
+        Ok(Self {
+            identity,
+            loaded: Loaded {
+                inputs: Inputs::Files(Vec::new()),
+                total_bytes: 0,
+                source_root: root.to_path_buf(),
+                oleans: std::sync::OnceLock::from(oleans),
+                olean_roots: roots.to_vec(),
+            },
+        })
+    }
+
+    /// Admit the world, or re-prove an earlier admission's record, under `posture`.
+    pub(in crate::source_check) fn admit(
+        &self,
+        jobs: std::num::NonZeroUsize,
+        posture: ImportPosture,
+    ) -> Result<(SourceOleanImport, ImportPostureReport), Failure> {
+        let (_, base) = self.loaded.base_engine(
+            || Err(Failure::input("an .olean world has no seed")),
+            jobs,
+            posture,
+        )?;
+        let base = base.ok_or_else(|| Failure::input("an .olean world has no modules"))?;
+        Ok((base.receipt, base.report))
+    }
+}
+
+/// One external `.olean` module as a build input (bead `franken_lean-z8j.1.2`).
+pub(crate) struct ExternalInput {
+    pub(crate) name: Name,
+    /// `Domain::ArtifactClosureComponent` over every part, each length-prefixed and
+    /// marked present or absent.
+    pub(crate) digest: fln_hash::domain::Digest,
+    pub(crate) imports: Vec<Name>,
+}
+
+/// The external `.olean` closure of `roots`, as `lake build` resolves it: read and
+/// digested, never admitted. Build provenance and `fln build explain` compare these.
+pub(crate) fn external_inputs(
+    roots: &[Name],
+    source_root: &Path,
+) -> Result<Vec<ExternalInput>, String> {
+    let decode = fln::OleanCheckLimits::new(
+        MAX_OLEAN_BYTES,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    )
+    .decode;
+    let loaded = load_olean_closure(roots, source_root).map_err(|failure| failure.detail)?;
+    loaded
+        .into_iter()
+        .map(|module| {
+            let imports = fln::olean_module_imports(&module.parts[0], decode)
+                .map_err(|error| format!("{}: {error}", module.name.to_display_string()))?;
+            let mut hasher = fln_hash::domain::DomainHasher::new(
+                fln_hash::domain::Domain::ArtifactClosureComponent,
+            );
+            hasher.update(b"fln.lake-external-olean/1\0");
+            for (index, part) in module.parts.iter().enumerate() {
+                // The base part is always read; companions are absent when empty.
+                let present = index == 0 || !part.is_empty();
+                hasher.update(&[u8::from(present)]);
+                hasher.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(part);
+            }
+            Ok(ExternalInput {
+                name: module.name,
+                digest: hasher.finalize(),
+                imports,
+            })
+        })
+        .collect()
+}
+
+/// The source module records a build under `posture` consults (bead `franken_lean-z8j.1.1`).
+pub(crate) fn module_records(posture: ImportPosture) -> reuse::ModuleRecords {
+    reuse::ModuleRecords::new(posture)
+}
+
+/// The posture fields of an import report, for the Lake build report.
+pub(crate) fn posture_json(report: &ImportPostureReport) -> String {
+    reuse::json_fields(report)
+}
+
+/// One human sentence naming the posture an import was obtained under.
+pub(crate) fn posture_sentence(report: &ImportPostureReport) -> String {
+    reuse::sentence(report)
+}
+
+fn validate_component(component: &str) -> Result<(), Failure> {
+    if component.is_empty()
+        || matches!(component, "." | "..")
+        || component.ends_with(['.', ' '])
+        || component.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err(Failure::input(
+            "source module name contains an unsafe filesystem component",
+        ));
+    }
+    let mut parts = Path::new(component).components();
+    if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
+        return Err(Failure::input(
+            "source module name is not a single filesystem component",
+        ));
+    }
+    Ok(())
+}
+
+fn module_path(root: &Path, name: &Name) -> Result<PathBuf, Failure> {
+    checked_module_path(root, name, false)
+}
+
+fn checked_module_path(
+    root: &Path,
+    name: &Name,
+    allow_missing_final: bool,
+) -> Result<PathBuf, Failure> {
+    let mut cursor = name.clone();
+    let mut components = Vec::new();
+    while !cursor.is_anonymous() {
+        if components.len() >= MAX_NAME_DEPTH {
+            return Err(Failure::resource("source module name depth exceeds 128"));
+        }
+        let LeafView::Str(component) = cursor.leaf_view() else {
+            return Err(Failure::input(
+                "source module names require textual components",
+            ));
+        };
+        validate_component(component)?;
+        components.push(component.to_owned());
+        cursor = cursor.parent();
+    }
+    if components.is_empty() {
+        return Err(Failure::input("source module name must not be anonymous"));
+    }
+    components.reverse();
+    let last = components.len() - 1;
+    let mut path = root.to_path_buf();
+    for (index, component) in components.into_iter().enumerate() {
+        // Append, do not replace an extension: «A.B» names the literal A.B.lean.
+        path.push(if index == last {
+            format!("{component}.lean")
+        } else {
+            component
+        });
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if allow_missing_final
+                    && index == last
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(path);
+            }
+            Err(error) => return Err(Failure::io(&path, error)),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(Failure::input(format!(
+                "refusing symlink in source import {}",
+                path.display()
+            )));
+        }
+        if (index == last && !metadata.is_file()) || (index != last && !metadata.is_dir()) {
+            return Err(Failure::input(format!(
+                "source import has the wrong file kind: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fln_olean::region::OleanView;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn create(path: PathBuf) -> std::io::Result<Self> {
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_fixture_creation_preserves_an_existing_directory() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = Directory::create(std::env::temp_dir().join(format!(
+            "fln-main-import-owner-{}-{stamp}",
+            std::process::id()
+        )))
+        .unwrap();
+        let marker = directory.0.join("retained");
+        std::fs::write(&marker, b"original owner").unwrap();
+        let error = Directory::create(directory.0.clone())
+            .err()
+            .expect("an existing directory cannot become a new fixture's property");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"original owner");
+    }
+
+    #[test]
+    fn main_loader_keeps_original_sources_and_implicit_init_edges_per_module() {
+        // This checks filesystem discovery only. The empty local Init module
+        // supplies no declarations and is never used as a native IO fixture.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            Directory::create(std::env::temp_dir().join(format!("fln-main-import-{nonce}")))
+                .unwrap();
+        let path = directory.0.join("Main.lean");
+        let init = b"prelude\n".to_vec();
+        let local = b"-- ordinary dependency\n".to_vec();
+        std::fs::write(directory.0.join("Init.lean"), &init).unwrap();
+        std::fs::write(directory.0.join("Local.lean"), &local).unwrap();
+
+        let source = b"-- original UTF-8: \xce\xbb\n".to_vec();
+        std::fs::write(&path, &source).unwrap();
+        let loaded = load_lean(
+            std::slice::from_ref(&path),
+            vec![source.clone()],
+            source.len(),
+            4096,
+        )
+        .unwrap_or_else(|error| panic!("{}: {}", error.class, error.detail));
+        let Inputs::Modules {
+            ref names,
+            ref sources,
+        } = loaded.inputs
+        else {
+            panic!("main needs a module graph");
+        };
+        assert_eq!(
+            *names,
+            [
+                Name::from_components(["_stdin"]),
+                Name::from_components(["Init"])
+            ]
+        );
+        let canonical_dir = std::fs::canonicalize(&directory.0).unwrap();
+        let canonical_entry = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(
+            lean_entry_module_name(&canonical_entry, Some(&canonical_dir)),
+            Name::from_components(["Main"])
+        );
+        assert_eq!(
+            lean_entry_module_name(&canonical_entry, None),
+            Name::from_components(["_stdin"])
+        );
+        assert!(required_lean_entry_module_name(&canonical_entry, None).is_err());
+        assert_eq!(
+            required_lean_entry_module_name(
+                &canonical_dir.join("_stdin.lean"),
+                Some(&canonical_dir)
+            )
+            .unwrap(),
+            Name::from_components(["_stdin"])
+        );
+        assert_eq!(*sources, [source.clone(), init.clone()]);
+        assert_eq!(loaded.total_bytes, source.len() + init.len());
+        assert!(loaded.oleans().unwrap().is_empty());
+        assert!(matches!(
+            load(
+                std::slice::from_ref(&path),
+                vec![source.clone()],
+                source.len(),
+                4096
+            )
+            .unwrap_or_else(|error| panic!("{}: {}", error.class, error.detail))
+            .inputs,
+            Inputs::Files(_)
+        ));
+
+        // Prelude applies to this file; its ordinary dependency still imports
+        // Init. No prefix is inserted into either file's byte stream.
+        let source = b"prelude\nimport Local\n".to_vec();
+        std::fs::write(&path, &source).unwrap();
+        let loaded = load_lean(
+            std::slice::from_ref(&path),
+            vec![source.clone()],
+            source.len(),
+            4096,
+        )
+        .unwrap_or_else(|error| panic!("{}: {}", error.class, error.detail));
+        let Inputs::Modules { names, sources } = loaded.inputs else {
+            panic!("expected graph");
+        };
+        assert_eq!(
+            names,
+            [
+                Name::from_components(["_stdin"]),
+                Name::from_components(["Local"]),
+                Name::from_components(["Init"])
+            ]
+        );
+        assert_eq!(sources, [source.clone(), local.clone(), init.clone()]);
+        let error = load_lean(
+            &[path],
+            vec![source.clone()],
+            source.len(),
+            source.len() + local.len() + init.len() - 1,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.class, "resource");
+        assert_eq!(error.exit, 3);
+    }
+
+    /// The capture ceiling check-source gives the importer must hold the
+    /// pinned `Init` closure's extension payloads, or `import Init` is a
+    /// resource refusal that no flag can lift.
+    #[test]
+    fn the_source_import_capture_ceiling_holds_the_pinned_init_closure() {
+        let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| {
+                    std::path::PathBuf::from(home)
+                        .join(".elan/toolchains")
+                        .join(format!("leanprover--lean4---{}", fln::OLEAN_PIN_TAG))
+                        .join("lib/lean")
+                })
+            })
+            .filter(|lib| lib.join("Init/Prelude.olean").is_file())
+        else {
+            assert!(
+                std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+                "FLN_REQUIRE_REFERENCE is set but the pinned Reference Init is absent"
+            );
+            eprintln!("SKIP: pinned Reference lib/lean absent");
+            return;
+        };
+        let limits = fln::source_check::modules::imported::SourceOleanImportLimits::new(
+            fln::OleanCheckLimits::new(
+                MAX_OLEAN_BYTES,
+                fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+            ),
+        );
+        let mut modules = vec![lib.join("Init.olean")];
+        let mut directories = vec![lib.join("Init")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(&directory).expect("pinned Init directory") {
+                let path = entry.expect("pinned Init entry").path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "olean")
+                {
+                    modules.push(path);
+                }
+            }
+        }
+        let mut captured = 0usize;
+        for module in &modules {
+            let exported = std::fs::read(module).expect("pinned .olean");
+            let parts = (
+                std::fs::read(module.with_extension("olean.server")),
+                std::fs::read(module.with_extension("olean.private")),
+            );
+            let blocks = match parts {
+                (Ok(server), Ok(private)) => {
+                    OleanView::parse_with_dependencies(&private, &[&exported, &server])
+                        .and_then(|view| view.extension_payloads(limits.capture, usize::MAX))
+                }
+                _ => OleanView::parse(&exported)
+                    .and_then(|view| view.extension_payloads(limits.capture, usize::MAX)),
+            }
+            .unwrap_or_else(|error| panic!("{}: {error}", module.display()));
+            captured += blocks
+                .iter()
+                .flat_map(|block| &block.entries)
+                .map(Vec::len)
+                .sum::<usize>();
+        }
+        assert!(modules.len() > 500, "found {} Init modules", modules.len());
+        assert!(
+            captured > 64 * 1024 * 1024,
+            "Init captures {captured} bytes; the former fixed 64 MiB ceiling held more"
+        );
+        assert!(
+            captured <= limits.max_capture_bytes,
+            "Init captures {captured} bytes but the ceiling is {}",
+            limits.max_capture_bytes
+        );
+    }
+}

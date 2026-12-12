@@ -17,8 +17,8 @@ use fln_checker::infer::{
 use fln_checker::term::{TermBudget, TermLimit, TermStop};
 use fln_checker::whnf::{ProjectionRule, WhnfBudget, WhnfContext, WhnfStop};
 use fln_checker::wire::{
-    DecodeBudget, DecodeOutcome, ExprId, ExprNode, LevelId, LevelNode, WireExpr, WireName,
-    decode_expr, decode_name,
+    DecodeBudget, DecodeOutcome, EXPR_APP, EXPR_FVAR, ExprId, ExprNode, LevelId, LevelNode,
+    SCHEMA_EXPR_DAG, WireExpr, WireName, decode_expr, decode_expr_dag, decode_name,
 };
 use fln_core::expr::{BinderInfo, Expr, FVarId, Literal, MVarId, NatLit};
 use fln_core::level::{LMVarId, Level};
@@ -367,10 +367,13 @@ fn constant_arity_universe_and_safety_quarantines_are_mode_exact() {
     let context = InferenceContext::new(Vec::new(), vec![p.clone()], constants)
         .expect("unique checking context");
     let safe_mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let unsafe_mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Unsafe,
+        declaration_safety: DefinitionSafety::Unsafe,
+    };
+    let partial_mode = InferenceMode::Checking {
+        declaration_safety: DefinitionSafety::Partial,
     };
 
     for (levels, actual) in [(Vec::new(), 0), (vec![Level::zero(), Level::one()], 2)] {
@@ -534,6 +537,31 @@ fn constant_arity_universe_and_safety_quarantines_are_mode_exact() {
         ),
         InferenceOutcome::Complete(_)
     ));
+
+    // The pin's partial checker (a mutual block at partial safety) sits between:
+    // it refuses an unsafe constant and accepts a partial one (vendored
+    // type_checker.cpp:120-127).
+    assert!(matches!(
+        infer(
+            &unsafe_constant,
+            &context,
+            partial_mode,
+            InferenceBudget::unlimited()
+        ),
+        InferenceOutcome::Refused {
+            refusal: InferenceRefusal::UnsafeConstant { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        infer(
+            &partial_constant,
+            &context,
+            partial_mode,
+            InferenceBudget::unlimited()
+        ),
+        InferenceOutcome::Complete(_)
+    ));
 }
 
 #[test]
@@ -593,7 +621,7 @@ fn generated_level_constructors_preserve_sort_successor_and_constant_instantiati
         );
 
         let checking = InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         };
         if index + 1 == levels.len() {
             for candidate in [&source, &constant] {
@@ -635,7 +663,7 @@ fn forall_telescope_infers_dependent_imax_in_both_modes_and_ignores_binder_style
     let modes = [
         InferenceMode::InferOnly,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
     ];
     let styles = [
@@ -733,7 +761,7 @@ fn forall_domain_and_codomain_sort_validation_is_mode_exact_and_reducible() {
     let modes = [
         InferenceMode::InferOnly,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
     ];
     for mode in modes {
@@ -803,7 +831,7 @@ fn forall_domain_and_codomain_sort_validation_is_mode_exact_and_reducible() {
         &decoded(&reducible),
         &reducible_context,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
         InferenceBudget::unlimited(),
     ));
@@ -963,7 +991,7 @@ fn forall_composes_inside_lambda_and_application_continuations() {
         &decoded(&nested),
         &InferenceContext::empty(ConstantEnvironment::empty()),
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
         InferenceBudget::unlimited(),
     ));
@@ -1026,7 +1054,7 @@ fn forall_resources_cancellation_and_recovery_remain_typed_and_failure_atomic() 
         BinderInfo::StrictImplicit,
     ));
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let baseline = complete(infer(&forall, &context, mode, InferenceBudget::unlimited()));
     assert_eq!(baseline.progress.forall_binders, 1);
@@ -1262,7 +1290,7 @@ fn lambda_telescope_infers_dependent_types_and_preserves_every_binder_style() {
         for mode in [
             InferenceMode::InferOnly,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe,
+                declaration_safety: DefinitionSafety::Safe,
             },
         ] {
             let checking = matches!(mode, InferenceMode::Checking { .. });
@@ -1382,7 +1410,7 @@ fn lambda_domain_validation_is_mode_exact_and_uses_checker_whnf() {
             &decoded(&missing_lambda),
             &empty,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe,
+                declaration_safety: DefinitionSafety::Safe,
             },
             InferenceBudget::unlimited(),
         ),
@@ -1430,7 +1458,7 @@ fn lambda_domain_validation_is_mode_exact_and_uses_checker_whnf() {
             &decoded(&invalid),
             &invalid_context,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe,
+                declaration_safety: DefinitionSafety::Safe,
             },
             InferenceBudget::unlimited(),
         ),
@@ -1475,7 +1503,7 @@ fn lambda_domain_validation_is_mode_exact_and_uses_checker_whnf() {
         &decoded(&reducible),
         &reducible_context,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
         InferenceBudget::unlimited(),
     ));
@@ -1528,7 +1556,7 @@ fn lambda_domain_validation_is_mode_exact_and_uses_checker_whnf() {
             &decoded(&overflow),
             &overflow_context,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe,
+                declaration_safety: DefinitionSafety::Safe,
             },
             InferenceBudget::unlimited(),
         ),
@@ -1677,7 +1705,7 @@ fn lambda_heads_compose_with_nested_application_continuations() {
         &decoded(&application),
         &context,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
         InferenceBudget::unlimited(),
     ));
@@ -1720,7 +1748,7 @@ fn lambda_resources_cancellation_and_recovery_remain_typed_and_failure_atomic() 
         BinderInfo::Default,
     ));
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let baseline = complete(infer(&lambda, &context, mode, InferenceBudget::unlimited()));
     let exact_steps = baseline.progress.steps;
@@ -1910,7 +1938,7 @@ fn application_checking_instantiates_dependent_and_nondependent_codomains() {
         Vec::new(),
     );
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
 
     let dependent_application = decoded(&Expr::app(
@@ -1944,6 +1972,154 @@ fn application_checking_instantiates_dependent_and_nondependent_codomains() {
         sort_model(&nondependent.type_),
         LevelModel::Succ(Box::new(LevelModel::Zero))
     );
+}
+
+#[test]
+fn application_free_telescope_preserves_order_under_binders_and_concrete_fallback() {
+    let free = |text| Expr::fvar(FVarId(primary_name(text)));
+    let bound = |index| Expr::bvar(index).expect("small telescope index");
+    let pi = |domain, body| Expr::forall_e(primary_name("x"), domain, body, BinderInfo::Default);
+    let type_ = Expr::sort(Level::one());
+    // (A B : Type) -> A -> B -> (x : A) -> B. The result's A and B
+    // cross four application binders and one retained codomain binder.
+    let function_type = pi(
+        type_.clone(),
+        pi(
+            type_.clone(),
+            pi(bound(1), pi(bound(1), pi(bound(3), bound(3)))),
+        ),
+    );
+    let context = built_context(
+        vec![
+            LocalDeclaration::assumption(checker_name("A"), decoded(&type_)),
+            LocalDeclaration::assumption(checker_name("B"), decoded(&type_)),
+            LocalDeclaration::assumption(checker_name("a"), decoded(&free("A"))),
+            LocalDeclaration::assumption(checker_name("b"), decoded(&free("B"))),
+            LocalDeclaration::assumption(checker_name("p"), sort(Level::zero())),
+            LocalDeclaration::assumption(checker_name("f"), decoded(&function_type)),
+        ],
+        vec![],
+        vec![],
+    );
+    let apply = |arguments: Vec<Expr>| arguments.into_iter().fold(free("f"), Expr::app);
+    let checking = InferenceMode::Checking {
+        declaration_safety: DefinitionSafety::Safe,
+    };
+    for mode in [InferenceMode::InferOnly, checking] {
+        for (arguments, domain) in [
+            (vec![free("A"), free("B"), free("a"), free("b")], free("A")),
+            (
+                vec![Expr::sort(Level::zero()), free("B"), free("p"), free("b")],
+                Expr::sort(Level::zero()),
+            ),
+        ] {
+            let result = complete(infer(
+                &decoded(&apply(arguments)),
+                &context,
+                mode,
+                InferenceBudget::unlimited(),
+            ));
+            assert_eq!(result.type_, decoded(&pi(domain, free("B"))));
+            assert_eq!(result.progress.application_arguments, 4);
+        }
+    }
+    let wrong_argument = infer(
+        // B := Prop makes the final argument require a proof. A itself is a
+        // type, so this is a definite sort mismatch rather than an open A/B
+        // conversion query that the independent checker may leave deferred.
+        &decoded(&apply(vec![
+            free("A"),
+            Expr::sort(Level::zero()),
+            free("a"),
+            free("A"),
+        ])),
+        &context,
+        checking,
+        InferenceBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            wrong_argument,
+            InferenceOutcome::Refused {
+                refusal: InferenceRefusal::ApplicationTypeMismatch { argument: 3, .. },
+                ..
+            }
+        ),
+        "wrong argument must be refused: {wrong_argument:?}"
+    );
+}
+
+#[test]
+fn application_concrete_telescope_preserves_dependent_results_in_nested_local_contexts() {
+    let free = |text| Expr::fvar(FVarId(primary_name(text)));
+    let bound = |index| Expr::bvar(index).expect("small telescope index");
+    let pi = |domain, body| Expr::forall_e(primary_name("x"), domain, body, BinderInfo::Default);
+    let lambda = |domain, body| Expr::lam(primary_name("x"), domain, body, BinderInfo::Default);
+    let prop = Expr::sort(Level::zero());
+    let type_ = Expr::sort(Level::one());
+    let function_type = pi(
+        type_.clone(),
+        pi(
+            type_.clone(),
+            pi(bound(1), pi(bound(1), pi(bound(3), bound(3)))),
+        ),
+    );
+    let context = built_context(
+        vec![LocalDeclaration::assumption(
+            checker_name("f"),
+            decoded(&function_type),
+        )],
+        vec![],
+        vec![],
+    );
+    let proposition = pi(prop.clone(), bound(0));
+    let apply = |arguments: Vec<Expr>| arguments.into_iter().fold(free("f"), Expr::app);
+    let closed_arguments = apply(vec![
+        prop.clone(),
+        prop.clone(),
+        proposition.clone(),
+        proposition.clone(),
+    ]);
+    let under_binders = lambda(
+        type_.clone(),
+        lambda(
+            bound(0),
+            apply(vec![bound(1), prop.clone(), bound(0), proposition]),
+        ),
+    );
+    for mode in [
+        InferenceMode::InferOnly,
+        InferenceMode::Checking {
+            declaration_safety: DefinitionSafety::Safe,
+        },
+    ] {
+        for (input, expected) in [
+            (closed_arguments.clone(), pi(prop.clone(), prop.clone())),
+            (
+                under_binders.clone(),
+                pi(type_.clone(), pi(bound(0), pi(bound(1), prop.clone()))),
+            ),
+        ] {
+            let result = complete(infer(
+                &decoded(&input),
+                &context,
+                mode,
+                InferenceBudget::unlimited(),
+            ));
+            // Conversion compares the independent arenas structurally and
+            // semantically, without imposing an output sharing arrangement.
+            assert!(matches!(
+                def_eq(
+                    &result.type_,
+                    &decoded(&expected),
+                    &WhnfContext::default(),
+                    DefEqBudget::unlimited()
+                ),
+                DefEqOutcome::Equal(_)
+            ));
+            assert_eq!(result.progress.application_arguments, 4);
+        }
+    }
 }
 
 #[test]
@@ -1992,7 +2168,7 @@ fn infer_only_peels_the_spine_without_inferring_or_converting_arguments() {
             &application,
             &context,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe,
+                declaration_safety: DefinitionSafety::Safe,
             },
             InferenceBudget::unlimited(),
         ),
@@ -2008,7 +2184,7 @@ fn application_outcomes_separate_function_mismatch_conversion_and_nested_rules()
     let sort_zero = Expr::sort(Level::zero());
     let sort_one = Expr::sort(Level::one());
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
 
     let nonfunction_context = built_context(
@@ -2132,15 +2308,20 @@ fn application_outcomes_separate_function_mismatch_conversion_and_nested_rules()
         mode,
         InferenceBudget::unlimited(),
     );
+    // A lambda of type (Prop → Prop) cannot inhabit the Prop domain of f.
+    // Its Pi head is now a decisive mismatch with that domain's Sort head.
     assert!(
         matches!(
             nested_outcome,
-            InferenceOutcome::Deferred {
-                requirement: InferenceDeferred::ApplicationConversion { argument: 0, .. },
+            InferenceOutcome::Refused {
+                refusal: InferenceRefusal::ApplicationTypeMismatch {
+                    argument: 0,
+                    mismatch: fln_checker::defeq::DefEqMismatch::SortForall { .. },
+                },
                 ..
             }
         ),
-        "nested lambda outcome drifted: {nested_outcome:?}"
+        "a lambda supplied where a proposition is expected: {nested_outcome:?}"
     );
 }
 
@@ -2155,7 +2336,7 @@ fn application_whnf_uses_safe_definitions_shared_lets_and_validated_projections(
         BinderInfo::Default,
     );
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let definition_context = built_context(
         vec![LocalDeclaration::assumption(
@@ -2311,7 +2492,7 @@ fn eager_reduce_recognition_is_exact_and_query_local() {
         )],
     );
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let eager_argument = Expr::app(
         Expr::app(
@@ -2487,7 +2668,7 @@ fn eager_reduce_drives_open_nat_conversion_without_widening_ordinary_queries() {
         ],
     );
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let wrapped = |head: &str| {
         Expr::app(
@@ -2556,7 +2737,7 @@ fn nested_applications_use_heap_continuations() {
         )),
         &context,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
         InferenceBudget::unlimited(),
     ));
@@ -2595,7 +2776,7 @@ fn application_nested_resources_and_cancellation_are_typed_and_recover_cleanly()
         Expr::fvar(FVarId(primary_name("x"))),
     ));
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let baseline = complete(infer(
         &application,
@@ -2604,6 +2785,8 @@ fn application_nested_resources_and_cancellation_are_typed_and_recover_cleanly()
         InferenceBudget::unlimited(),
     ));
 
+    // Subterms are inferred in place, so the first materialization is the copy
+    // of the head local's type.
     assert!(matches!(
         infer(
             &application,
@@ -2617,7 +2800,7 @@ fn application_nested_resources_and_cancellation_are_typed_and_recover_cleanly()
             ),
         ),
         InferenceOutcome::Inconclusive(InferenceStop::Materialization {
-            phase: InferencePhase::ApplicationTerm,
+            phase: InferencePhase::LocalType,
             stop: TermStop::Resource { .. },
             ..
         })
@@ -2994,7 +3177,7 @@ fn every_resource_boundary_is_typed_and_the_exact_budget_recovers() {
     )
     .expect("unique level context");
     let checking_mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let baseline = complete(infer(
         &checking_sort,
@@ -3058,7 +3241,7 @@ fn cancellation_reaches_each_phase_without_partial_output_and_cleanly_recovers()
     )
     .expect("unique level context");
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
     let baseline = complete(infer(
         &wrapped,
@@ -3650,7 +3833,7 @@ fn let_modes() -> [InferenceMode; 2] {
     [
         InferenceMode::InferOnly,
         InferenceMode::Checking {
-            declaration_safety: ConstantSafety::Safe,
+            declaration_safety: DefinitionSafety::Safe,
         },
     ]
 }
@@ -3769,6 +3952,112 @@ fn kr109_sequential_and_nested_lets_flatten_and_substitute_innermost_first() {
 }
 
 #[test]
+fn one_pass_telescope_opening_preserves_sparse_locals_and_mixed_lets() {
+    let type_ = || Expr::sort(Level::one());
+    // Repeated display names must not collapse the distinct query-local
+    // identities for A, unused and x. x's domain skips the unused binder.
+    let telescope = |body| {
+        Expr::lam(
+            primary_name("same"),
+            type_(),
+            Expr::lam(
+                primary_name("same"),
+                type_(),
+                Expr::lam(
+                    primary_name("same"),
+                    bvar(1),
+                    body,
+                    BinderInfo::StrictImplicit,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Implicit,
+        )
+    };
+    let expected_telescope = |body| {
+        Expr::forall_e(
+            primary_name("same"),
+            type_(),
+            Expr::forall_e(
+                primary_name("same"),
+                type_(),
+                Expr::forall_e(
+                    primary_name("same"),
+                    bvar(1),
+                    body,
+                    BinderInfo::StrictImplicit,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Implicit,
+        )
+    };
+    // fun A unused x => x
+    // Only the innermost suffix is needed to open the final body.
+    let sparse = telescope(bvar(0));
+    let sparse_type = expected_telescope(bvar(2));
+
+    // fun A unused x =>
+    //   let alias : A := x
+    //   let B : Type := A
+    //   let dead : Type := unused
+    //   fun (y : B) => alias
+    // The let value/type scopes differ from their bodies. The final lambda
+    // mentions B and alias while skipping dead, and every let then disappears
+    // from the inferred type through ordinary value substitution.
+    let mixed = telescope(Expr::let_e(
+        primary_name("same"),
+        bvar(2),
+        bvar(0),
+        Expr::let_e(
+            primary_name("same"),
+            type_(),
+            bvar(3),
+            Expr::let_e(
+                primary_name("same"),
+                type_(),
+                bvar(3),
+                Expr::lam(primary_name("same"), bvar(1), bvar(3), BinderInfo::Default),
+                false,
+            ),
+            false,
+        ),
+        false,
+    ));
+    let mixed_type = expected_telescope(Expr::forall_e(
+        primary_name("same"),
+        bvar(2),
+        bvar(3),
+        BinderInfo::Default,
+    ));
+    let context = built_context(Vec::new(), Vec::new(), Vec::new());
+    let pristine = context.clone();
+    for (label, term, expected) in [
+        ("sparse suffix", sparse, sparse_type),
+        ("mixed lets", mixed, mixed_type),
+    ] {
+        for mode in let_modes() {
+            let result = complete(infer(
+                &decoded(&term),
+                &context,
+                mode,
+                InferenceBudget::unlimited(),
+            ));
+            assert_eq!(
+                expr_model(&result.type_),
+                expr_model(&decoded(&expected)),
+                "{label}, {mode:?}"
+            );
+            assert!(
+                free_names(&result.type_).is_empty(),
+                "a query-local identity escaped: {label}, {mode:?}"
+            );
+            assert_eq!(context, pristine);
+        }
+    }
+}
+
+#[test]
 fn kr109_a_declared_type_that_is_not_a_sort_is_rejected_at_its_binder() {
     // let x : (fun (a : Sort 0) => a) := Sort 0; Sort 0
     // The annotation is a lambda, whose type is a Pi and not a Sort.
@@ -3855,7 +4144,7 @@ fn kr109_let_resources_and_cancellation_stay_typed_and_recover_cleanly() {
     let decoded_term = decoded(&term);
     let context = built_context(Vec::new(), Vec::new(), Vec::new());
     let mode = InferenceMode::Checking {
-        declaration_safety: ConstantSafety::Safe,
+        declaration_safety: DefinitionSafety::Safe,
     };
 
     let baseline = complete(infer(
@@ -4179,6 +4468,236 @@ fn kr112_projection_infers_the_field_type_in_both_modes() {
                 "field {field} must infer Nat ({mode:?})"
             );
         }
+    }
+}
+
+#[test]
+fn kr112_explicit_rules_cannot_supply_a_missing_or_noninductive_structure() {
+    for kind in [None, Some(ConstantKind::Axiom)] {
+        let mut entries = flat_structure_env();
+        entries.retain(|entry| entry.name() != &checker_name("S"));
+        if let Some(kind) = kind {
+            entries.push(header(
+                "S",
+                vec![],
+                sort(Level::one()),
+                kind,
+                ConstantSafety::Safe,
+            ));
+        }
+        let context = projection_context(entries, vec![flat_rule()]);
+        let term = decoded(&Expr::proj(primary_name("S"), 0, scrutinee()));
+        let outcome = infer(
+            &term,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+        );
+        assert!(match (kind, outcome) {
+            (
+                None,
+                InferenceOutcome::Refused {
+                    refusal: InferenceRefusal::UnknownConstant { name },
+                    ..
+                },
+            ) => name == checker_name("S"),
+            (
+                Some(_),
+                InferenceOutcome::Refused {
+                    refusal: InferenceRefusal::ProjectionStructureKind { structure },
+                    ..
+                },
+            ) => structure == checker_name("S"),
+            _ => false,
+        });
+        // Structure identity still wins before header lookup: the term claims
+        // to project another structure from a scrutinee whose type is S.
+        let other = decoded(&Expr::proj(primary_name("Other"), 0, scrutinee()));
+        assert!(matches!(
+            infer(
+                &other,
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited()
+            ),
+            InferenceOutcome::Refused {
+                refusal: InferenceRefusal::ProjectionStructureMismatch { .. },
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn kr112_prop_projections_refuse_data_and_dependent_leaks_but_retain_proof_fields() {
+    use fln_checker::admit::{AdmissionBudget, AdmissionRejection, Verdict, admit};
+    use fln_checker::environment::{ConstructorDeclaration, InductiveDeclaration};
+
+    let constant = |name: &str| Expr::const_(primary_name(name), Vec::new());
+    let forall = |name: &str, domain, body| {
+        Expr::forall_e(primary_name(name), domain, body, BinderInfo::Default)
+    };
+    for dependent in [false, true] {
+        // S : Prop, mk : (a : Nat) -> (b : Q) -> S, or (b : P a) -> S.
+        let safe = ConstantSafety::Safe;
+        let proof = if dependent {
+            Expr::app(constant("P"), bvar(0))
+        } else {
+            constant("Q")
+        };
+        let constants = environment(vec![
+            header("Nat", vec![], sort(Level::one()), ConstantKind::Axiom, safe),
+            header("Q", vec![], sort(Level::zero()), ConstantKind::Axiom, safe),
+            header(
+                "P",
+                vec![],
+                decoded(&forall("a", constant("Nat"), Expr::sort(Level::zero()))),
+                ConstantKind::Axiom,
+                safe,
+            ),
+            ConstantEntry::new(
+                checker_name("S"),
+                ConstantDeclaration::inductive(
+                    vec![],
+                    sort(Level::zero()),
+                    safe,
+                    InductiveDeclaration::new(
+                        0,
+                        0,
+                        vec![checker_name("S")],
+                        vec![checker_name("mk")],
+                        0,
+                        false,
+                        false,
+                    ),
+                ),
+            ),
+            ConstantEntry::new(
+                checker_name("mk"),
+                ConstantDeclaration::constructor(
+                    vec![],
+                    decoded(&forall(
+                        "a",
+                        constant("Nat"),
+                        forall("b", proof, constant("S")),
+                    )),
+                    safe,
+                    ConstructorDeclaration::new(checker_name("S"), 0, 0, 2),
+                ),
+            ),
+            header(
+                "s",
+                vec![],
+                decoded(&constant("S")),
+                ConstantKind::Axiom,
+                safe,
+            ),
+        ]);
+        // Derive the projection rule from staged constructor metadata, as in admission.
+        let context = InferenceContext::new(vec![], vec![], constants.clone()).unwrap();
+        let proj = |index| decoded(&Expr::proj(primary_name("S"), index, constant("s")));
+        for mode in let_modes() {
+            for field in [0, 1] {
+                let outcome = infer(&proj(field), &context, mode, InferenceBudget::unlimited());
+                if field == 1 && !dependent {
+                    assert_eq!(complete(outcome).type_, decoded(&constant("Q")));
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            InferenceOutcome::Refused {
+                                refusal: InferenceRefusal::ProjectionFromProp { field: 0, .. },
+                                ..
+                            }
+                        ),
+                        "unexpected projection verdict: {outcome:?}"
+                    );
+                }
+            }
+        }
+        // Through the declaration checker, a putative Nat-valued witness extractor
+        // must fail during body typing even though its claimed result type is Nat.
+        let candidate = definition_with_body(
+            "extract",
+            decoded(&constant("Nat")),
+            proj(0),
+            safe,
+            DefinitionSafety::Safe,
+            1,
+        );
+        assert!(matches!(
+            admit(&constants, &candidate, AdmissionBudget::unlimited()),
+            Verdict::Rejected(AdmissionRejection::BodyTypeRefused { refusal, .. })
+                if matches!(*refusal, InferenceRefusal::ProjectionFromProp { field: 0, .. })
+        ));
+    }
+}
+
+#[test]
+fn kr112_projection_reduces_a_constructor_telescope_before_each_field() {
+    let constant = |name: &str| Expr::const_(primary_name(name), Vec::new());
+    let field = |body| {
+        Expr::forall_e(
+            primary_name("a"),
+            constant("Nat"),
+            body,
+            BinderInfo::Default,
+        )
+    };
+    let safe = ConstantSafety::Safe;
+    let entries = vec![
+        header("Nat", vec![], sort(Level::one()), ConstantKind::Axiom, safe),
+        header(
+            "S",
+            vec![],
+            sort(Level::one()),
+            ConstantKind::Inductive,
+            safe,
+        ),
+        definition_with_body(
+            "Rest",
+            sort(Level::one()),
+            decoded(&field(constant("S"))),
+            safe,
+            DefinitionSafety::Safe,
+            1,
+        ),
+        definition_with_body(
+            "Start",
+            sort(Level::one()),
+            decoded(&field(constant("Rest"))),
+            safe,
+            DefinitionSafety::Safe,
+            2,
+        ),
+        header(
+            "mk",
+            vec![],
+            decoded(&constant("Start")),
+            ConstantKind::Constructor,
+            safe,
+        ),
+    ];
+    let context = projection_context(entries, vec![flat_rule()]);
+    for mode in let_modes() {
+        for index in [0, 1] {
+            let projected = decoded(&Expr::proj(primary_name("S"), index, scrutinee()));
+            let result = complete(infer(
+                &projected,
+                &context,
+                mode,
+                InferenceBudget::unlimited(),
+            ));
+            assert_eq!(result.type_, decoded(&constant("Nat")));
+        }
+        let past_end = decoded(&Expr::proj(primary_name("S"), 2, scrutinee()));
+        assert!(matches!(
+            infer(&past_end, &context, mode, InferenceBudget::unlimited()),
+            InferenceOutcome::Refused {
+                refusal: InferenceRefusal::ProjectionArityExceeded { available: 2, .. },
+                ..
+            }
+        ));
     }
 }
 
@@ -4524,4 +5043,246 @@ fn kr112_a_rule_naming_a_non_constructor_is_refused() {
         ),
         "the control must still infer -- otherwise the refusal above proves nothing"
     );
+}
+
+#[test]
+fn scoped_let_values_are_visible_during_dependent_application_conversion() {
+    let a_type = Expr::fvar(FVarId(primary_name("A")));
+    let a = Expr::fvar(FVarId(primary_name("a")));
+    let b = Expr::fvar(FVarId(primary_name("b")));
+    let p_family = Expr::fvar(FVarId(primary_name("P")));
+    let p = Expr::fvar(FVarId(primary_name("p")));
+    let expected = Expr::app(p_family.clone(), a.clone());
+    let context = built_context(
+        vec![
+            LocalDeclaration::assumption(checker_name("A"), sort(Level::one())),
+            LocalDeclaration::assumption(checker_name("a"), decoded(&a_type)),
+            LocalDeclaration::assumption(checker_name("b"), decoded(&a_type)),
+            LocalDeclaration::assumption(
+                checker_name("P"),
+                decoded(&Expr::forall_e(
+                    primary_name("t"),
+                    a_type.clone(),
+                    Expr::sort(Level::one()),
+                    BinderInfo::Default,
+                )),
+            ),
+            LocalDeclaration::assumption(checker_name("p"), decoded(&expected)),
+            LocalDeclaration::definition(checker_name("alias"), decoded(&a_type), decoded(&a)),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let before = context.clone();
+    let term = |value: Expr| {
+        Expr::let_e(
+            primary_name("y"),
+            a_type.clone(),
+            value,
+            Expr::let_e(
+                primary_name("y"),
+                a_type.clone(),
+                bvar(0),
+                Expr::app(
+                    Expr::lam(
+                        primary_name("q"),
+                        Expr::app(p_family.clone(), bvar(0)),
+                        bvar(0),
+                        BinderInfo::Default,
+                    ),
+                    p.clone(),
+                ),
+                false,
+            ),
+            false,
+        )
+    };
+    for mode in let_modes() {
+        let result = complete(infer(
+            &decoded(&term(a.clone())),
+            &context,
+            mode,
+            InferenceBudget::unlimited(),
+        ));
+        assert!(matches!(
+            def_eq(
+                &result.type_,
+                &decoded(&expected),
+                context.reduction(),
+                DefEqBudget::unlimited()
+            ),
+            DefEqOutcome::Equal(_)
+        ));
+        assert_eq!(
+            context, before,
+            "a scoped let must never mutate the caller's reduction context"
+        );
+        // InferOnly deliberately omits argument validation; only Checking
+        // may reject the mismatched dependent argument.
+        if mode != InferenceMode::InferOnly {
+            assert!(
+                !matches!(
+                    infer(
+                        &decoded(&term(b.clone())),
+                        &context,
+                        mode,
+                        InferenceBudget::unlimited()
+                    ),
+                    InferenceOutcome::Complete(_)
+                ),
+                "the overlay must use the actual let value, not any equally typed local"
+            );
+        }
+        assert_eq!(context, before);
+        let alias = decoded(&Expr::fvar(FVarId(primary_name("alias"))));
+        assert!(
+            matches!(
+                def_eq(
+                    &alias,
+                    &decoded(&a),
+                    context.reduction(),
+                    DefEqBudget::unlimited()
+                ),
+                DefEqOutcome::Equal(_)
+            ),
+            "original local definitions must survive nested scoped reductions"
+        );
+    }
+}
+
+#[test]
+fn scoped_reduction_overlay_is_discarded_on_cancellation_and_resource_stop() {
+    // let A := Prop; (fun (x : A) => x) p, where p : Prop.
+    let context = built_context(
+        vec![LocalDeclaration::assumption(
+            checker_name("p"),
+            sort(Level::zero()),
+        )],
+        Vec::new(),
+        Vec::new(),
+    );
+    let before = context.clone();
+    let term = decoded(&Expr::let_e(
+        primary_name("A"),
+        Expr::sort(Level::one()),
+        Expr::sort(Level::zero()),
+        Expr::app(
+            Expr::lam(primary_name("x"), bvar(0), bvar(0), BinderInfo::Default),
+            Expr::fvar(FVarId(primary_name("p"))),
+        ),
+        false,
+    ));
+    let mut polls = 0_usize;
+    complete(infer_with(
+        &term,
+        &context,
+        InferenceMode::InferOnly,
+        InferenceBudget::unlimited(),
+        || {
+            polls += 1;
+            false
+        },
+    ));
+    for stop_at in [1, polls / 2, polls.saturating_sub(1)] {
+        let mut observed = 0_usize;
+        let result = infer_with(
+            &term,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            || {
+                observed += 1;
+                observed >= stop_at
+            },
+        );
+        assert!(
+            !matches!(result, InferenceOutcome::Complete(_)),
+            "cancellation cannot be success"
+        );
+        assert_eq!(context, before);
+    }
+    let mut budget = InferenceBudget::unlimited();
+    budget.max_steps = 1;
+    assert!(matches!(
+        infer(&term, &context, InferenceMode::InferOnly, budget),
+        InferenceOutcome::Inconclusive(_)
+    ));
+    assert_eq!(context, before);
+    complete(infer(
+        &term,
+        &context,
+        InferenceMode::InferOnly,
+        InferenceBudget::unlimited(),
+    ));
+}
+
+/// `t_0 = x`, `t_(k+1) = g t_k t_k`, written in the shared transport so each
+/// `t_k` is one record: `levels` levels are 2^levels occurrences of `x`.
+fn doubling_tree(levels: u32) -> WireExpr {
+    let mut w = CanonWriter::new();
+    w.schema(SCHEMA_EXPR_DAG);
+    w.u64(2 + 2 * u64::from(levels));
+    for label in ["x", "g"] {
+        w.u8(EXPR_FVAR);
+        primary_name(label).write_body(&mut w);
+    }
+    let mut previous = 0u32;
+    for level in 0..levels {
+        let partial = 2 + 2 * level;
+        w.u8(EXPR_APP);
+        w.u32(1);
+        w.u32(previous);
+        w.u8(EXPR_APP);
+        w.u32(partial);
+        w.u32(previous);
+        previous = partial + 1;
+    }
+    match decode_expr_dag(&w.into_bytes(), DecodeBudget::unlimited()) {
+        DecodeOutcome::Complete(Ok(value)) => value,
+        other => panic!("hand-written shared records did not decode: {other:?}"),
+    }
+}
+
+#[test]
+fn a_shared_subterm_is_inferred_once() {
+    // Forty levels are 2^40 occurrences over 82 records. Checking each
+    // occurrence could not finish inside this step budget; checking each
+    // subterm once, with its argument comparisons, takes a few thousand steps.
+    let carrier = Expr::fvar(FVarId(primary_name("A")));
+    let binary = Expr::forall_e(
+        Name::anonymous(),
+        carrier.clone(),
+        Expr::forall_e(
+            Name::anonymous(),
+            carrier.clone(),
+            carrier.clone(),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let context = built_context(
+        vec![
+            LocalDeclaration::assumption(checker_name("A"), decoded(&Expr::sort(Level::one()))),
+            LocalDeclaration::assumption(checker_name("x"), decoded(&carrier)),
+            LocalDeclaration::assumption(checker_name("g"), decoded(&binary)),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let term = doubling_tree(40);
+    assert_eq!(term.nodes().len(), 82);
+    let result = complete(infer(
+        &term,
+        &context,
+        InferenceMode::Checking {
+            declaration_safety: DefinitionSafety::Safe,
+        },
+        InferenceBudget::new(
+            100_000,
+            u64::MAX,
+            TermBudget::unlimited(),
+            TermBudget::unlimited(),
+        ),
+    ));
+    assert_eq!(result.type_, decoded(&carrier));
 }

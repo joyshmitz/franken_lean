@@ -7,12 +7,17 @@
 //! inference with checker-owned right-associated `imax`. Later rule families
 //! are named by [`InferenceDeferred`] instead of being misreported as rejection.
 
+mod proof_conversion;
+pub(crate) use proof_conversion::{ProofConversionOutcome, proof_conversion_with};
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::defeq::{
-    DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide, DefEqStop,
-    QuickDefEqBudget, def_eq_eager_with, def_eq_with,
+    ArgumentMemo, DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide,
+    DefEqStop, QuickDefEqBudget, QuickDefEqStop, def_eq_before_typed_with,
+    def_eq_before_typed_with_memo, def_eq_eager_with, untyped_preflight_budget,
 };
 use crate::environment::{ConstantEnvironment, ConstantKind, ConstantSafety, DefinitionSafety};
 use crate::instantiate::{
@@ -20,9 +25,12 @@ use crate::instantiate::{
     instantiate_term_parameters_from_level_roots_with,
 };
 use crate::term::{
-    TermBudget, TermFault, TermInput, TermLimit, TermOutcome, TermStop,
-    abstract_free_telescope_with, copy_compact_subterm_with, copy_subterm_with, inspect_with,
-    substitute_bound_subterms_with, substitute_free_with,
+    TermBudget, TermFacts, TermFault, TermInput, TermLimit, TermOutcome, TermStop,
+    abstract_free_telescope_with, copy_compact_subterm_with,
+    copy_compact_subterm_with_closed_origins, copy_subterm_with, inspect_nodes_with, inspect_with,
+    instantiate_bound_telescope_with, open_bound_telescope_subterm_with_closed_origins,
+    open_bound_telescope_with, substitute_bound_subterms_with,
+    substitute_bound_telescope_subterms_with, substitute_free_with,
 };
 use crate::whnf::{
     FreeBinding, ProjectionRule, WhnfBudget, WhnfContext, WhnfFault, WhnfOutcome, WhnfRefusal,
@@ -40,12 +48,20 @@ use crate::wire::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDeclaration {
     name: WireName,
-    type_: WireExpr,
+    type_: Arc<WireExpr>,
     value: Option<Arc<WireExpr>>,
 }
 
 impl LocalDeclaration {
     pub fn assumption(name: WireName, type_: WireExpr) -> LocalDeclaration {
+        LocalDeclaration {
+            name,
+            type_: Arc::new(type_),
+            value: None,
+        }
+    }
+
+    pub(crate) fn assumption_shared(name: WireName, type_: Arc<WireExpr>) -> LocalDeclaration {
         LocalDeclaration {
             name,
             type_,
@@ -56,8 +72,20 @@ impl LocalDeclaration {
     pub fn definition(name: WireName, type_: WireExpr, value: WireExpr) -> LocalDeclaration {
         LocalDeclaration {
             name,
-            type_,
+            type_: Arc::new(type_),
             value: Some(Arc::new(value)),
+        }
+    }
+
+    pub(crate) fn definition_shared(
+        name: WireName,
+        type_: Arc<WireExpr>,
+        value: Arc<WireExpr>,
+    ) -> LocalDeclaration {
+        LocalDeclaration {
+            name,
+            type_,
+            value: Some(value),
         }
     }
 
@@ -99,9 +127,34 @@ pub enum InferenceContextRefusal {
 pub struct InferenceContext {
     locals: Arc<Vec<LocalDeclaration>>,
     local_indexes: Arc<BTreeMap<WireName, usize>>,
+    /// Every local name and free variable occurring in any local's type or value,
+    /// maintained incrementally so nested probes do not re-walk all local types.
+    reserved_local_names: Arc<BTreeSet<WireName>>,
     level_parameters: Arc<Vec<WireName>>,
     level_parameter_set: Arc<BTreeSet<WireName>>,
     reduction: Arc<WhnfContext>,
+}
+
+fn collect_free_names_into(term: &WireExpr, set: &mut BTreeSet<WireName>) {
+    for node in term.nodes() {
+        if let ExprNode::Free { name } = node
+            && !set.contains(name)
+        {
+            set.insert(name.clone());
+        }
+    }
+}
+
+fn collect_locals_reserved_names(locals: &[LocalDeclaration]) -> BTreeSet<WireName> {
+    let mut names = BTreeSet::new();
+    for local in locals {
+        names.insert(local.name().clone());
+        collect_free_names_into(local.type_(), &mut names);
+        if let Some(value) = local.value() {
+            collect_free_names_into(value, &mut names);
+        }
+    }
+    names
 }
 
 impl InferenceContext {
@@ -165,9 +218,11 @@ impl InferenceContext {
             .collect();
         let reduction = Arc::new(WhnfContext::new(free_bindings, projection_rules, constants));
 
+        let reserved_local_names = Arc::new(collect_locals_reserved_names(&locals));
         Ok(InferenceContext {
             locals: Arc::new(locals),
             local_indexes: Arc::new(local_indexes),
+            reserved_local_names,
             level_parameters: Arc::new(level_parameters),
             level_parameter_set: Arc::new(level_parameter_set),
             reduction,
@@ -178,10 +233,47 @@ impl InferenceContext {
         InferenceContext {
             locals: Arc::new(Vec::new()),
             local_indexes: Arc::new(BTreeMap::new()),
+            reserved_local_names: Arc::new(BTreeSet::new()),
             level_parameters: Arc::new(Vec::new()),
             level_parameter_set: Arc::new(BTreeSet::new()),
             reduction: Arc::new(WhnfContext::new(Vec::new(), Vec::new(), constants)),
         }
+    }
+
+    /// A context with no locals over `reduction`: exact for closed terms. For
+    /// the KR-317 gate's typed conversion in WHNF, which has a reduction context
+    /// but no local declarations. It declares no universe parameter: the typed
+    /// conversion only infers, and universes are validated in checking mode.
+    pub(crate) fn closed_over(reduction: &WhnfContext) -> InferenceContext {
+        let mut reserved = BTreeSet::new();
+        for binding in reduction.free_bindings() {
+            reserved.insert(binding.name().clone());
+            collect_free_names_into(binding.value(), &mut reserved);
+        }
+        InferenceContext {
+            locals: Arc::new(Vec::new()),
+            local_indexes: Arc::new(BTreeMap::new()),
+            reserved_local_names: Arc::new(reserved),
+            level_parameters: Arc::new(Vec::new()),
+            level_parameter_set: Arc::new(BTreeSet::new()),
+            reduction: Arc::new(reduction.clone()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_reserved_local_name(&self, name: &WireName) -> bool {
+        self.reserved_local_names.contains(name)
+    }
+
+    /// This context for checking a declaration of safety `scope`; see
+    /// [`WhnfContext::admitting`].
+    pub fn admitting(mut self, scope: DefinitionSafety) -> InferenceContext {
+        self.reduction = Arc::new(self.reduction.admitting(scope));
+        self
+    }
+
+    pub fn scope(&self) -> DefinitionSafety {
+        self.reduction.scope()
     }
 
     pub fn locals(&self) -> &[LocalDeclaration] {
@@ -219,14 +311,93 @@ impl InferenceContext {
     pub fn reduction(&self) -> &WhnfContext {
         &self.reduction
     }
+
+    /// Extend this context with a fresh assumption (`value: None`) while
+    /// sharing `self.reduction` (and therefore its `WhnfMemo`, `free_bindings`,
+    /// `projection_rules`, `constants`, and `scope`) in `O(1)`, matching the
+    /// pin's checker-lifetime `m_whnf` (`vendor/lean4-src/src/kernel/type_checker.cpp`)
+    /// when opening binders in the typed conversion lane.
+    pub(crate) fn push_assumption(
+        &self,
+        name: WireName,
+        type_: WireExpr,
+    ) -> Result<InferenceContext, InferenceContextRefusal> {
+        if let Some(&first) = self.local_indexes.get(&name) {
+            return Err(InferenceContextRefusal::DuplicateLocal {
+                name,
+                first,
+                second: self.locals.len(),
+            });
+        }
+        let second = self.locals.len();
+        let mut reserved_local_names = Arc::clone(&self.reserved_local_names);
+        if !reserved_local_names.contains(&name) {
+            Arc::make_mut(&mut reserved_local_names).insert(name.clone());
+        }
+        for node in type_.nodes() {
+            if let ExprNode::Free { name: free_name } = node
+                && !reserved_local_names.contains(free_name)
+            {
+                Arc::make_mut(&mut reserved_local_names).insert(free_name.clone());
+            }
+        }
+        let mut locals = (*self.locals).clone();
+        locals.push(LocalDeclaration::assumption(name.clone(), type_));
+        let mut local_indexes = (*self.local_indexes).clone();
+        local_indexes.insert(name, second);
+        Ok(InferenceContext {
+            locals: Arc::new(locals),
+            local_indexes: Arc::new(local_indexes),
+            reserved_local_names,
+            level_parameters: Arc::clone(&self.level_parameters),
+            level_parameter_set: Arc::clone(&self.level_parameter_set),
+            reduction: Arc::clone(&self.reduction),
+        })
+    }
+
+    /// Build a scoped child context sharing an already-populated `WhnfContext`
+    /// and incrementally maintained `reserved_local_names` so repeated
+    /// `proof_conversion` calls do not re-walk all scoped `let` values.
+    fn with_shared_reduction_and_reserved(
+        &self,
+        locals: Vec<LocalDeclaration>,
+        reduction: Arc<WhnfContext>,
+        reserved_local_names: Arc<BTreeSet<WireName>>,
+    ) -> Result<InferenceContext, InferenceContextRefusal> {
+        let mut local_indexes = BTreeMap::new();
+        for (index, local) in locals.iter().enumerate() {
+            if let Some(first) = local_indexes.insert(local.name().clone(), index) {
+                return Err(InferenceContextRefusal::DuplicateLocal {
+                    name: local.name().clone(),
+                    first,
+                    second: index,
+                });
+            }
+        }
+        Ok(InferenceContext {
+            locals: Arc::new(locals),
+            local_indexes: Arc::new(local_indexes),
+            reserved_local_names,
+            level_parameters: Arc::clone(&self.level_parameters),
+            level_parameter_set: Arc::clone(&self.level_parameter_set),
+            reduction,
+        })
+    }
 }
 
 /// `InferOnly` omits admission-only quarantine checks. Constant arity remains
 /// exact in both modes.
+///
+/// `Checking` carries the safety the pin's type checker runs at
+/// (`m_definition_safety`, vendored type_checker.cpp:120-127): a safe checker
+/// refuses unsafe constants and partial definitions, a partial one refuses
+/// unsafe constants only, and an unsafe one refuses neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InferenceMode {
     InferOnly,
-    Checking { declaration_safety: ConstantSafety },
+    Checking {
+        declaration_safety: DefinitionSafety,
+    },
 }
 
 impl InferenceMode {
@@ -234,11 +405,20 @@ impl InferenceMode {
         matches!(self, InferenceMode::Checking { .. })
     }
 
-    const fn checks_safe_declaration(self) -> bool {
+    const fn refuses_unsafe_references(self) -> bool {
         matches!(
             self,
             InferenceMode::Checking {
-                declaration_safety: ConstantSafety::Safe
+                declaration_safety: DefinitionSafety::Safe | DefinitionSafety::Partial
+            }
+        )
+    }
+
+    const fn refuses_partial_references(self) -> bool {
+        matches!(
+            self,
+            InferenceMode::Checking {
+                declaration_safety: DefinitionSafety::Safe
             }
         )
     }
@@ -249,6 +429,8 @@ impl InferenceMode {
 pub struct InferenceBudget {
     pub max_steps: u64,
     pub max_level_nodes: u64,
+    /// Node allowance for the memo of pending proof conversion obligations.
+    pub max_proof_conversion_memo_nodes: usize,
     pub inspection: TermBudget,
     pub materialization: TermBudget,
     pub whnf: WhnfBudget,
@@ -266,6 +448,7 @@ impl InferenceBudget {
         InferenceBudget {
             max_steps,
             max_level_nodes,
+            max_proof_conversion_memo_nodes: 1 << 21,
             inspection,
             materialization,
             whnf,
@@ -463,6 +646,20 @@ pub enum InferenceStop {
     },
 }
 
+impl InferenceStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            InferenceStop::Whnf { stop, .. } | InferenceStop::SortWhnf { stop, .. } => {
+                stop.missing_theorem_body()
+            }
+            InferenceStop::DefEq { stop, .. } | InferenceStop::LetValueDefEq { stop, .. } => {
+                stop.missing_theorem_body()
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferenceRefusal {
     ExpressionMetavariable,
@@ -527,6 +724,15 @@ pub enum InferenceRefusal {
     /// constructor. Caller-supplied metadata, so this is untrusted input.
     ProjectionConstructorKind {
         constructor: WireName,
+    },
+    /// KR-112: a projection from Prop would extract a non-propositional field.
+    ProjectionFromProp {
+        structure: WireName,
+        field: usize,
+    },
+    /// A supplied rule named an existing constant that is not an inductive.
+    ProjectionStructureKind {
+        structure: WireName,
     },
     /// KR-112: the rule's parameter_count exceeds the arguments the scrutinee's
     /// type actually supplies, or the constructor telescope is shorter than the
@@ -633,6 +839,7 @@ pub enum InferenceFault {
     RetainedSortExpected {
         position: usize,
     },
+    ProjectionUniverse(crate::universe::UniverseError),
     EmptyWorklist,
 }
 
@@ -1013,13 +1220,13 @@ fn materialize_halted(halt: MaterializeHalt) -> TermOutcome<WireExpr> {
     }
 }
 
-fn map_materialization(
-    outcome: TermOutcome<WireExpr>,
+fn map_materialization<T>(
+    outcome: TermOutcome<T>,
     phase: InferencePhase,
     progress: InferenceProgress,
-) -> Result<WireExpr, LeafHalt> {
+) -> Result<T, LeafHalt> {
     match outcome {
-        TermOutcome::Complete(term) => Ok(term),
+        TermOutcome::Complete(value) => Ok(value),
         TermOutcome::Inconclusive(stop) => Err(LeafHalt::stop(InferenceStop::Materialization {
             phase,
             stop,
@@ -1055,36 +1262,33 @@ fn map_assembly<T>(
     }
 }
 
-fn materialize_free(
+// Charge the same one-node free variable that opening the telescope inserts.
+// The binder already owns its name, so no standalone expression arena is needed.
+fn check_local_identity(
     name: &WireName,
     budget: TermBudget,
     cancelled: &mut dyn FnMut() -> bool,
-) -> TermOutcome<WireExpr> {
+) -> Result<(), MaterializeHalt> {
     let mut control = MaterializationControl::new(budget, cancelled);
-    if let Err(halt) = control.step(0) {
-        return materialize_halted(halt);
-    }
-    let output_units = 1u64.saturating_add(name_owned_units(name));
-    if let Err(halt) = control.output(output_units, 0) {
-        return materialize_halted(halt);
-    }
-    if let Err(halt) = control.arena_node(1, 0) {
-        return materialize_halted(halt);
-    }
-    let Some(root) = ExprId::from_index(0) else {
-        return TermOutcome::Inconclusive(TermStop::Resource {
-            limit: TermLimit::ArenaNodes,
-            allowed: budget.max_arena_nodes.min(u64::from(u32::MAX)),
-            observed: 1,
-            at: 0,
-            completed_steps: control.steps,
-        });
+    control.step(0)?;
+    control.output(1u64.saturating_add(name_owned_units(name)), 0)?;
+    control.arena_node(1, 0)
+}
+
+/// Bound zero denotes the last binder. Select the reachable suffix before
+/// looking up local names, so closed types do no work proportional to scope depth.
+fn active_telescope_binders<B>(
+    binders: &[B],
+    external_bound_span: u32,
+) -> Result<&[B], InferenceFault> {
+    let loose = InferenceFault::LooseBoundVariables {
+        external_bound_span,
     };
-    TermOutcome::Complete(WireExpr::from_parts(
-        vec![ExprNode::Free { name: name.clone() }],
-        Vec::new(),
-        root,
-    ))
+    let needed = usize::try_from(external_bound_span).ok();
+    let first = needed
+        .and_then(|count| binders.len().checked_sub(count))
+        .ok_or(loose)?;
+    Ok(&binders[first..])
 }
 
 struct ArenaAssembler<'a> {
@@ -1278,7 +1482,7 @@ impl<'a> ArenaAssembler<'a> {
                     levels: levels
                         .iter()
                         .map(|level| map_level(*level))
-                        .collect::<Result<Vec<_>, _>>()?,
+                        .collect::<Result<crate::wire::SmallLevels, _>>()?,
                 },
                 ExprNode::Apply { function, argument } => ExprNode::Apply {
                     function: map_expression(*function)?,
@@ -1512,13 +1716,13 @@ impl<'a> ArenaAssembler<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ArenaSource {
     Input,
     Generated(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TermReference {
     source: ArenaSource,
     root: ExprId,
@@ -1534,7 +1738,6 @@ struct TelescopeBinder {
     display_name: WireName,
     style: BinderStyle,
     local_name: WireName,
-    local_reference: TermReference,
     domain: Arc<WireExpr>,
 }
 
@@ -1563,8 +1766,6 @@ struct LetBinderSource {
 /// typing rather than abstracted over like a lambda.
 struct LetBinder {
     local_name: WireName,
-    local_reference: TermReference,
-    declared_type: Arc<WireExpr>,
     value: Arc<WireExpr>,
 }
 
@@ -1588,6 +1789,7 @@ struct LetState {
     body: TermReference,
     binders: Vec<LetBinder>,
     next: usize,
+    gen_mark: usize,
     /// The binder currently being checked.
     ///
     /// This lives INSIDE the boxed state rather than in the continuation on
@@ -1609,12 +1811,31 @@ struct ProjectionState {
     scrutinee: TermReference,
 }
 
+/// The checked structure and constructor telescope, ready to peel once the
+/// scrutinee type's sort determines whether Prop elimination is restricted.
+struct ProjectionTelescope {
+    state: ProjectionState,
+    constructor_type: WireExpr,
+    parameters: usize,
+    arguments: Vec<ExprId>,
+    reduced_reference: TermReference,
+}
+
+/// Sort queries for the fields used by a projection from a proposition. The
+/// requested field is last, after any earlier field needed by the telescope.
+struct ProjectionChecks {
+    structure: WireName,
+    enclosing_mode: InferenceMode,
+    domains: std::vec::IntoIter<(usize, TermReference)>,
+    result: WireExpr,
+}
+
 /// KR-109: the in-flight binder's materialized parts.
 struct LetPending {
     declared_type: Arc<WireExpr>,
     value: Arc<WireExpr>,
+    value_origins: Vec<Option<TermReference>>,
     local_name: WireName,
-    local_reference: TermReference,
 }
 
 struct TelescopeState {
@@ -1624,6 +1845,7 @@ struct TelescopeState {
     binders: Vec<TelescopeBinder>,
     domain_sorts: Vec<WireExpr>,
     next: usize,
+    gen_mark: usize,
 }
 
 enum Dispatch {
@@ -1650,6 +1872,12 @@ enum Dispatch {
 }
 
 enum Continuation {
+    /// The reference beneath has just been inferred: remember its type, so
+    /// another occurrence of the same subterm is not inferred again.
+    Record {
+        reference: TermReference,
+        steps_before: u64,
+    },
     ApplicationHead {
         arguments: Vec<TermReference>,
     },
@@ -1665,7 +1893,6 @@ enum Continuation {
         state: Box<TelescopeState>,
         domain: Arc<WireExpr>,
         local_name: WireName,
-        local_reference: TermReference,
     },
     TelescopeBody {
         state: Box<TelescopeState>,
@@ -1691,16 +1918,28 @@ enum Continuation {
     ProjectionScrutinee {
         state: Box<ProjectionState>,
     },
+    ProjectionSort(Box<(ProjectionTelescope, InferenceMode)>),
+    ProjectionFieldSort {
+        checks: Box<ProjectionChecks>,
+        field: usize,
+    },
+}
+
+/// What one worklist step leaves for the next: a finished type, or a subterm
+/// to infer first.
+enum Advance {
+    Inferred(Arc<WireExpr>),
+    Query(TermReference),
 }
 
 struct FunctionState {
-    term: WireExpr,
+    term: Arc<WireExpr>,
     root: ExprId,
     instantiations: Vec<TermReference>,
 }
 
 impl FunctionState {
-    fn new(term: WireExpr) -> FunctionState {
+    fn new(term: Arc<WireExpr>) -> FunctionState {
         let root = term.root();
         FunctionState {
             term,
@@ -1708,6 +1947,841 @@ impl FunctionState {
             instantiations: Vec::new(),
         }
     }
+}
+
+/// Bounded two-generation structural cache of inferred types for closed-under-bvar
+/// compound subterms in one `InferenceEngine` run (mirroring the pin's structural
+/// `m_infer_type_check` table).
+///
+/// Keyed by bottom-up structural hash; hits always verify exact structural
+/// equality (including binder names/styles, `non_dependent`, `Metadata`, and
+/// exact `LevelNode` syntax) and confirm that every reachable `Free` variable is
+/// currently in scope, plus `remaining_steps >= steps_needed`.
+/// Bounded two-generation cache of inferred types keyed by `TermReference`.
+/// Keeps memory bounded on gigantic proofs while preserving full sharing inside
+/// active working sets.
+#[derive(Default)]
+struct BoundedInferredTypes {
+    // Projection sort queries use infer-only inside a checking run. A result
+    // that skipped argument or safety checks cannot discharge a checking query.
+    input: crate::whnf::memo::FastHashMap<(ExprId, bool), Arc<WireExpr>>,
+    input_accounted: crate::whnf::memo::FastHashSet<usize>,
+    input_nodes: usize,
+    current: crate::whnf::memo::FastHashMap<(TermReference, bool), Arc<WireExpr>>,
+    current_accounted: crate::whnf::memo::FastHashSet<usize>,
+    previous: crate::whnf::memo::FastHashMap<(TermReference, bool), Arc<WireExpr>>,
+    current_nodes: usize,
+}
+
+impl BoundedInferredTypes {
+    const MAX_INPUT_NODES: usize = 8 << 20;
+    const MAX_GENERATION_NODES: usize = 4 << 20;
+    const MAX_GENERATION_ENTRIES: usize = 1 << 18;
+
+    #[inline]
+    fn get(&self, key: TermReference, checking: bool) -> Option<&Arc<WireExpr>> {
+        match key.source {
+            ArenaSource::Input => self.input.get(&(key.root, checking)),
+            ArenaSource::Generated(_) => self
+                .current
+                .get(&(key, checking))
+                .or_else(|| self.previous.get(&(key, checking))),
+        }
+    }
+
+    fn insert(&mut self, key: TermReference, checking: bool, value: Arc<WireExpr>) {
+        let addr = value.data_addr();
+        match key.source {
+            ArenaSource::Input => {
+                if self.input.contains_key(&(key.root, checking)) {
+                    return;
+                }
+                let nodes = if self.input_accounted.contains(&addr) {
+                    1
+                } else {
+                    value.nodes().len().max(1)
+                };
+                if self.input_nodes.saturating_add(nodes) > Self::MAX_INPUT_NODES {
+                    return;
+                }
+                self.input.insert((key.root, checking), value);
+                self.input_accounted.insert(addr);
+                self.input_nodes = self.input_nodes.saturating_add(nodes);
+            }
+            ArenaSource::Generated(_) => {
+                if self.current.contains_key(&(key, checking)) {
+                    return;
+                }
+                let nodes = if self.current_accounted.contains(&addr) {
+                    1
+                } else {
+                    value.nodes().len().max(1)
+                };
+                if self.current.len() >= Self::MAX_GENERATION_ENTRIES
+                    || self.current_nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES
+                {
+                    self.previous = std::mem::take(&mut self.current);
+                    self.current_accounted.clear();
+                    self.current_nodes = 0;
+                }
+                let nodes = value.nodes().len().max(1);
+                if nodes > Self::MAX_GENERATION_NODES {
+                    return;
+                }
+                let charged = if self.current_accounted.contains(&addr) {
+                    1
+                } else {
+                    nodes
+                };
+                self.current.insert((key, checking), value);
+                self.current_accounted.insert(addr);
+                self.current_nodes = self.current_nodes.saturating_add(charged);
+            }
+        }
+    }
+}
+
+/// Two-tier bounded structural inference cache:
+/// - `heavy`: refuse-not-evict tier for binder nodes (`Lambda`/`Forall`/`Let`) and
+///   expensive compound subterms (`steps_needed >= HEAVY_MIN_STEPS`), ensuring
+///   high-cost outer subterms in deep DAGs are never evicted by cheap inner churn.
+/// - `fast_current` / `fast_previous`: two-generation rotating tier for cheap
+///   compound subterms.
+#[derive(Default)]
+struct StructuralInferredCache {
+    heavy: StructuralInferredTable,
+    fast_current: StructuralInferredTable,
+    fast_previous: StructuralInferredTable,
+}
+
+type StructuralInferredEntry = (TermReference, bool, Arc<WireExpr>, u64);
+type RetainedGeneratedArena = (usize, Arc<WireExpr>, Arc<Vec<u64>>);
+
+#[derive(Default)]
+struct StructuralInferredTable {
+    buckets: crate::whnf::memo::PrehashedMap<StructuralBucket>,
+    /// Retained `(arena, hashes)` for generated arenas referenced by entries in
+    /// this table so `sweep_generated_scope` cannot invalidate cross-sibling hits.
+    retained_arenas: crate::whnf::memo::FastHashMap<usize, (Arc<WireExpr>, Arc<Vec<u64>>)>,
+    /// Distinct `WireExprData` `Arc` addresses already charged into `nodes`
+    /// for cached inferred types in this table.
+    accounted_types: crate::whnf::memo::FastHashSet<usize>,
+    entries: usize,
+    nodes: usize,
+}
+
+enum StructuralBucket {
+    One(StructuralInferredEntry),
+    Many(Vec<StructuralInferredEntry>),
+}
+
+impl StructuralBucket {
+    #[inline]
+    fn as_slice(&self) -> &[StructuralInferredEntry] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(entries) => entries.len(),
+        }
+    }
+
+    fn push(&mut self, entry: StructuralInferredEntry) {
+        match self {
+            Self::Many(entries) => entries.push(entry),
+            Self::One(_) => {
+                let placeholder = Self::Many(Vec::new());
+                let Self::One(first) = std::mem::replace(self, placeholder) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, entry]);
+            }
+        }
+    }
+}
+
+impl StructuralInferredTable {
+    fn incremental_nodes(
+        &self,
+        type_: &WireExpr,
+        generated_arena: &Option<RetainedGeneratedArena>,
+    ) -> usize {
+        let ty_nodes = if self.accounted_types.contains(&type_.data_addr()) {
+            1
+        } else {
+            type_.nodes().len().max(1)
+        };
+        let arena_nodes = match generated_arena {
+            Some((generation, arena, _)) if !self.retained_arenas.contains_key(generation) => {
+                arena.nodes().len()
+            }
+            _ => 0,
+        };
+        ty_nodes.saturating_add(arena_nodes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert(
+        &mut self,
+        hash: u64,
+        reference: TermReference,
+        checking: bool,
+        type_: Arc<WireExpr>,
+        steps_needed: u64,
+        generated_arena: Option<RetainedGeneratedArena>,
+        max_entries: usize,
+        max_nodes: usize,
+        max_bucket: usize,
+    ) -> bool {
+        let needed = self.incremental_nodes(&type_, &generated_arena);
+        if self.entries >= max_entries || self.nodes.saturating_add(needed) > max_nodes {
+            return false;
+        }
+        let type_addr = type_.data_addr();
+        let inserted = match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(StructuralBucket::One((
+                    reference,
+                    checking,
+                    type_,
+                    steps_needed,
+                )));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < max_bucket
+                    && !bucket
+                        .as_slice()
+                        .iter()
+                        .any(|(existing, c, _, _)| *existing == reference && *c == checking)
+                {
+                    bucket.push((reference, checking, type_, steps_needed));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted {
+            self.entries += 1;
+            self.nodes = self.nodes.saturating_add(needed);
+            self.accounted_types.insert(type_addr);
+            if let Some((generation, arena, hashes)) = generated_arena {
+                self.retained_arenas
+                    .entry(generation)
+                    .or_insert((arena, hashes));
+            }
+        }
+        true
+    }
+}
+
+impl StructuralInferredCache {
+    const HEAVY_MIN_STEPS: u64 = 32;
+    const MAX_HEAVY_ENTRIES: usize = 1 << 17;
+    const MAX_HEAVY_NODES: usize = 8 << 20;
+    const MAX_FAST_ENTRIES: usize = 1 << 17;
+    const MAX_FAST_NODES: usize = 4 << 20;
+    const MAX_BUCKET: usize = 8;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.heavy.entries == 0 && self.fast_current.entries == 0 && self.fast_previous.entries == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        hash: u64,
+        reference: TermReference,
+        checking: bool,
+        type_: Arc<WireExpr>,
+        steps_needed: u64,
+        is_binder: bool,
+        generated_arena: Option<RetainedGeneratedArena>,
+    ) {
+        if is_binder || steps_needed >= Self::HEAVY_MIN_STEPS {
+            let needed = self.heavy.incremental_nodes(&type_, &generated_arena);
+            if self.heavy.entries < Self::MAX_HEAVY_ENTRIES
+                && self.heavy.nodes.saturating_add(needed) <= Self::MAX_HEAVY_NODES
+            {
+                let _ = self.heavy.try_insert(
+                    hash,
+                    reference,
+                    checking,
+                    type_,
+                    steps_needed,
+                    generated_arena,
+                    Self::MAX_HEAVY_ENTRIES,
+                    Self::MAX_HEAVY_NODES,
+                    Self::MAX_BUCKET,
+                );
+                return;
+            }
+        }
+        let needed_before = self
+            .fast_current
+            .incremental_nodes(&type_, &generated_arena);
+        if self.fast_current.entries >= Self::MAX_FAST_ENTRIES
+            || self.fast_current.nodes.saturating_add(needed_before) > Self::MAX_FAST_NODES
+        {
+            self.fast_previous = std::mem::take(&mut self.fast_current);
+        }
+        let _ = self.fast_current.try_insert(
+            hash,
+            reference,
+            checking,
+            type_,
+            steps_needed,
+            generated_arena,
+            Self::MAX_FAST_ENTRIES,
+            Self::MAX_FAST_NODES,
+            Self::MAX_BUCKET,
+        );
+    }
+}
+
+/// Bounded pool of reusable assumption local names keyed by exact domain type.
+///
+/// Every pooled name is minted once via [`InferenceEngine::fresh_local_name`]
+/// (disjoint from all constants, input free variables, outer context locals,
+/// and `let` bindings) and is bound exclusively to one exact `domain` with
+/// `value = None` for the entire `InferenceEngine` run. `let` binders never
+/// enter this pool. A pooled name is reused only when it is neither currently
+/// in `scoped_locals` nor in `in_flight_assumptions`.
+#[derive(Default)]
+struct AssumptionPool {
+    buckets: crate::whnf::memo::PrehashedMap<Vec<(Arc<WireExpr>, Vec<WireName>)>>,
+    domain_entries: usize,
+    domain_nodes: usize,
+}
+
+impl AssumptionPool {
+    const MAX_DOMAIN_ENTRIES: usize = 4096;
+    const MAX_DOMAIN_NODES: usize = 2 << 20;
+    const MAX_BUCKET: usize = 8;
+    const MAX_NAMES_PER_DOMAIN: usize = 32;
+
+    fn find_available(
+        &self,
+        hash: u64,
+        domain: &WireExpr,
+        scoped_locals: &BTreeMap<WireName, Arc<WireExpr>>,
+        in_flight: &crate::whnf::memo::FastHashSet<WireName>,
+    ) -> Option<WireName> {
+        let bucket = self.buckets.get(&hash)?;
+        let (_, names) = bucket.iter().find(|(stored, _)| **stored == *domain)?;
+        names
+            .iter()
+            .find(|name| !scoped_locals.contains_key(*name) && !in_flight.contains(*name))
+            .cloned()
+    }
+
+    fn record(&mut self, hash: u64, domain: &Arc<WireExpr>, name: WireName) {
+        let nodes = domain.nodes().len().max(1);
+        match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if let Some((_, names)) = bucket.iter_mut().find(|(stored, _)| **stored == **domain)
+                {
+                    if names.len() < Self::MAX_NAMES_PER_DOMAIN && !names.contains(&name) {
+                        names.push(name);
+                    }
+                    return;
+                }
+                if bucket.len() >= Self::MAX_BUCKET
+                    || self.domain_entries >= Self::MAX_DOMAIN_ENTRIES
+                    || self.domain_nodes.saturating_add(nodes) > Self::MAX_DOMAIN_NODES
+                {
+                    return;
+                }
+                bucket.push((Arc::clone(domain), vec![name]));
+                self.domain_entries += 1;
+                self.domain_nodes = self.domain_nodes.saturating_add(nodes);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if self.domain_entries >= Self::MAX_DOMAIN_ENTRIES
+                    || self.domain_nodes.saturating_add(nodes) > Self::MAX_DOMAIN_NODES
+                {
+                    return;
+                }
+                slot.insert(vec![(Arc::clone(domain), vec![name])]);
+                self.domain_entries += 1;
+                self.domain_nodes = self.domain_nodes.saturating_add(nodes);
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_compound_expr_node(node: Option<&ExprNode>) -> bool {
+    matches!(
+        node,
+        Some(
+            ExprNode::Apply { .. }
+                | ExprNode::Lambda { .. }
+                | ExprNode::Forall { .. }
+                | ExprNode::Let { .. }
+                | ExprNode::Projection { .. }
+                | ExprNode::Metadata { .. }
+        )
+    )
+}
+
+/// Bottom-up structural hash for every node in a validated backward-referencing
+/// `WireExpr` arena (runs once per arena after `inspect_nodes_with`).
+fn compute_arena_structural_hashes(arena: &WireExpr) -> Result<Vec<u64>, LeafHalt> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let levels = arena.levels();
+    let mut level_hashes = Vec::with_capacity(levels.len());
+    for (index, node) in levels.iter().enumerate() {
+        let mut h = crate::whnf::memo::Fingerprinter::default();
+        match node {
+            LevelNode::Zero => h.write_u8(0),
+            LevelNode::Succ(a) => {
+                h.write_u8(1);
+                let ah = *level_hashes
+                    .get(a.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(ah);
+            }
+            LevelNode::Max(a, b) => {
+                h.write_u8(2);
+                let ah = *level_hashes
+                    .get(a.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let bh = *level_hashes
+                    .get(b.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(ah);
+                h.write_u64(bh);
+            }
+            LevelNode::IMax(a, b) => {
+                h.write_u8(3);
+                let ah = *level_hashes
+                    .get(a.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let bh = *level_hashes
+                    .get(b.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(ah);
+                h.write_u64(bh);
+            }
+            LevelNode::Parameter(name) => {
+                h.write_u8(4);
+                h.write_u64(name.cached_hash());
+            }
+            LevelNode::Meta(name) => {
+                h.write_u8(5);
+                h.write_u64(name.cached_hash());
+            }
+        }
+        level_hashes.push(h.finish());
+    }
+
+    let nodes = arena.nodes();
+    let mut expr_hashes = Vec::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        let mut h = crate::whnf::memo::Fingerprinter::default();
+        match node {
+            ExprNode::Bound { index: bvar } => {
+                h.write_u8(0);
+                h.write_u32(*bvar);
+            }
+            ExprNode::Free { name } => {
+                h.write_u8(1);
+                h.write_u64(name.cached_hash());
+            }
+            ExprNode::Meta { name } => {
+                h.write_u8(2);
+                h.write_u64(name.cached_hash());
+            }
+            ExprNode::Sort { level } => {
+                h.write_u8(3);
+                let lh = *level_hashes
+                    .get(level.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(lh);
+            }
+            ExprNode::Constant { name, levels } => {
+                h.write_u8(4);
+                h.write_u64(name.cached_hash());
+                h.write_usize(levels.len());
+                for level in levels {
+                    let lh = *level_hashes
+                        .get(level.index())
+                        .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                    h.write_u64(lh);
+                }
+            }
+            ExprNode::Apply { function, argument } => {
+                h.write_u8(5);
+                let fh = *expr_hashes
+                    .get(function.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let ah = *expr_hashes
+                    .get(argument.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(fh);
+                h.write_u64(ah);
+            }
+            ExprNode::Lambda {
+                binder_name,
+                binder_type,
+                body,
+                style,
+            } => {
+                h.write_u8(6);
+                h.write_u64(binder_name.cached_hash());
+                style.hash(&mut h);
+                let th = *expr_hashes
+                    .get(binder_type.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let bh = *expr_hashes
+                    .get(body.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(th);
+                h.write_u64(bh);
+            }
+            ExprNode::Forall {
+                binder_name,
+                binder_type,
+                body,
+                style,
+            } => {
+                h.write_u8(7);
+                h.write_u64(binder_name.cached_hash());
+                style.hash(&mut h);
+                let th = *expr_hashes
+                    .get(binder_type.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let bh = *expr_hashes
+                    .get(body.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(th);
+                h.write_u64(bh);
+            }
+            ExprNode::Let {
+                declaration_name,
+                type_,
+                value,
+                body,
+                non_dependent,
+            } => {
+                h.write_u8(8);
+                h.write_u64(declaration_name.cached_hash());
+                h.write_u8(u8::from(*non_dependent));
+                let th = *expr_hashes
+                    .get(type_.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let vh = *expr_hashes
+                    .get(value.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                let bh = *expr_hashes
+                    .get(body.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(th);
+                h.write_u64(vh);
+                h.write_u64(bh);
+            }
+            ExprNode::NatLiteral { limbs_le } => {
+                h.write_u8(9);
+                limbs_le.hash(&mut h);
+            }
+            ExprNode::StringLiteral(text) => {
+                h.write_u8(10);
+                text.hash(&mut h);
+            }
+            ExprNode::Metadata {
+                entries,
+                expression,
+            } => {
+                h.write_u8(11);
+                entries.hash(&mut h);
+                let eh = *expr_hashes
+                    .get(expression.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(eh);
+            }
+            ExprNode::Projection {
+                structure_name,
+                index: field_index,
+                expression,
+            } => {
+                h.write_u8(12);
+                h.write_u64(structure_name.cached_hash());
+                h.write_u64(*field_index);
+                let eh = *expr_hashes
+                    .get(expression.index())
+                    .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression { index }))?;
+                h.write_u64(eh);
+            }
+        }
+        expr_hashes.push(h.finish());
+    }
+    Ok(expr_hashes)
+}
+
+fn levels_syntactically_equal(
+    levels_a: &[LevelNode],
+    root_a: LevelId,
+    levels_b: &[LevelNode],
+    root_b: LevelId,
+) -> bool {
+    match (levels_a.get(root_a.index()), levels_b.get(root_b.index())) {
+        (Some(LevelNode::Zero), Some(LevelNode::Zero)) => return true,
+        (Some(LevelNode::Parameter(a)), Some(LevelNode::Parameter(b))) => return a == b,
+        (Some(LevelNode::Meta(a)), Some(LevelNode::Meta(b))) => return a == b,
+        (None, _) | (_, None) => return false,
+        _ => {}
+    }
+    let mut stack = vec![(root_a, root_b)];
+    let mut seen: Option<crate::whnf::memo::FastHashSet<(usize, usize)>> = None;
+    let mut steps = 0usize;
+    while let Some((la, lb)) = stack.pop() {
+        if std::ptr::eq(levels_a.as_ptr(), levels_b.as_ptr()) && la == lb {
+            continue;
+        }
+        steps += 1;
+        if steps > 16 {
+            let set = seen.get_or_insert_with(crate::whnf::memo::FastHashSet::default);
+            if !set.insert((la.index(), lb.index())) {
+                continue;
+            }
+        }
+        match (levels_a.get(la.index()), levels_b.get(lb.index())) {
+            (Some(LevelNode::Zero), Some(LevelNode::Zero)) => {}
+            (Some(LevelNode::Succ(a)), Some(LevelNode::Succ(b))) => stack.push((*a, *b)),
+            (Some(LevelNode::Max(a1, a2)), Some(LevelNode::Max(b1, b2)))
+            | (Some(LevelNode::IMax(a1, a2)), Some(LevelNode::IMax(b1, b2))) => {
+                stack.push((*a2, *b2));
+                stack.push((*a1, *b1));
+            }
+            (Some(LevelNode::Parameter(a)), Some(LevelNode::Parameter(b)))
+            | (Some(LevelNode::Meta(a)), Some(LevelNode::Meta(b))) => {
+                if a != b {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subterms_structurally_equal_and_in_scope(
+    arena_a: &WireExpr,
+    facts_a: &[TermFacts],
+    hashes_a: &[u64],
+    root_a: ExprId,
+    arena_b: &WireExpr,
+    hashes_b: &[u64],
+    root_b: ExprId,
+    scoped_locals: &BTreeMap<WireName, Arc<WireExpr>>,
+    context: &InferenceContext,
+    cancelled: &mut dyn FnMut() -> bool,
+    progress: InferenceProgress,
+) -> Result<bool, LeafHalt> {
+    if hashes_a.get(root_a.index()) != hashes_b.get(root_b.index()) {
+        return Ok(false);
+    }
+    let same_arena = std::ptr::eq(arena_a, arena_b);
+    let mut stack = vec![(root_a, root_b)];
+    let mut seen: Option<crate::whnf::memo::FastHashSet<(usize, usize)>> = None;
+    let mut visited = 0usize;
+    while let Some((id_a, id_b)) = stack.pop() {
+        if visited & 63 == 0 && cancelled() {
+            return Err(LeafHalt::stop(InferenceStop::Cancelled {
+                phase: InferencePhase::Dispatch,
+                at: id_a.index(),
+                polls: 1,
+                progress,
+            }));
+        }
+        visited += 1;
+        let idx_a = id_a.index();
+        let idx_b = id_b.index();
+        if same_arena && id_a == id_b && facts_a.get(idx_a).is_some_and(|fact| !fact.contains_free)
+        {
+            continue;
+        }
+        if hashes_a.get(idx_a) != hashes_b.get(idx_b) {
+            return Ok(false);
+        }
+        if visited > 8 {
+            let set = seen.get_or_insert_with(crate::whnf::memo::FastHashSet::default);
+            if !set.insert((idx_a, idx_b)) {
+                continue;
+            }
+        }
+        match (arena_a.node(id_a), arena_b.node(id_b)) {
+            (Some(ExprNode::Bound { index: a }), Some(ExprNode::Bound { index: b })) => {
+                if a != b {
+                    return Ok(false);
+                }
+            }
+            (Some(ExprNode::Free { name: a }), Some(ExprNode::Free { name: b })) => {
+                if a != b || (!scoped_locals.contains_key(a) && context.local(a).is_none()) {
+                    return Ok(false);
+                }
+            }
+            (Some(ExprNode::Meta { name: a }), Some(ExprNode::Meta { name: b })) => {
+                if a != b {
+                    return Ok(false);
+                }
+            }
+            (Some(ExprNode::Sort { level: a }), Some(ExprNode::Sort { level: b })) => {
+                if !levels_syntactically_equal(arena_a.levels(), *a, arena_b.levels(), *b) {
+                    return Ok(false);
+                }
+            }
+            (
+                Some(ExprNode::Constant {
+                    name: na,
+                    levels: la,
+                }),
+                Some(ExprNode::Constant {
+                    name: nb,
+                    levels: lb,
+                }),
+            ) => {
+                if na != nb || la.len() != lb.len() {
+                    return Ok(false);
+                }
+                for (a, b) in la.iter().zip(lb) {
+                    if !levels_syntactically_equal(arena_a.levels(), *a, arena_b.levels(), *b) {
+                        return Ok(false);
+                    }
+                }
+            }
+            (
+                Some(ExprNode::Apply {
+                    function: fa,
+                    argument: aa,
+                }),
+                Some(ExprNode::Apply {
+                    function: fb,
+                    argument: ab,
+                }),
+            ) => {
+                stack.push((*aa, *ab));
+                stack.push((*fa, *fb));
+            }
+            (
+                Some(ExprNode::Lambda {
+                    binder_name: na,
+                    binder_type: ta,
+                    body: ba,
+                    style: sa,
+                }),
+                Some(ExprNode::Lambda {
+                    binder_name: nb,
+                    binder_type: tb,
+                    body: bb,
+                    style: sb,
+                }),
+            )
+            | (
+                Some(ExprNode::Forall {
+                    binder_name: na,
+                    binder_type: ta,
+                    body: ba,
+                    style: sa,
+                }),
+                Some(ExprNode::Forall {
+                    binder_name: nb,
+                    binder_type: tb,
+                    body: bb,
+                    style: sb,
+                }),
+            ) => {
+                if na != nb || sa != sb {
+                    return Ok(false);
+                }
+                stack.push((*ba, *bb));
+                stack.push((*ta, *tb));
+            }
+            (
+                Some(ExprNode::Let {
+                    declaration_name: na,
+                    type_: ta,
+                    value: va,
+                    body: ba,
+                    non_dependent: nda,
+                }),
+                Some(ExprNode::Let {
+                    declaration_name: nb,
+                    type_: tb,
+                    value: vb,
+                    body: bb,
+                    non_dependent: ndb,
+                }),
+            ) => {
+                if na != nb || nda != ndb {
+                    return Ok(false);
+                }
+                stack.push((*ba, *bb));
+                stack.push((*va, *vb));
+                stack.push((*ta, *tb));
+            }
+            (
+                Some(ExprNode::NatLiteral { limbs_le: a }),
+                Some(ExprNode::NatLiteral { limbs_le: b }),
+            ) => {
+                if a != b {
+                    return Ok(false);
+                }
+            }
+            (Some(ExprNode::StringLiteral(a)), Some(ExprNode::StringLiteral(b))) => {
+                if a != b {
+                    return Ok(false);
+                }
+            }
+            (
+                Some(ExprNode::Metadata {
+                    entries: ea,
+                    expression: xa,
+                }),
+                Some(ExprNode::Metadata {
+                    entries: eb,
+                    expression: xb,
+                }),
+            ) => {
+                if ea != eb {
+                    return Ok(false);
+                }
+                stack.push((*xa, *xb));
+            }
+            (
+                Some(ExprNode::Projection {
+                    structure_name: sa,
+                    index: ia,
+                    expression: xa,
+                }),
+                Some(ExprNode::Projection {
+                    structure_name: sb,
+                    index: ib,
+                    expression: xb,
+                }),
+            ) => {
+                if sa != sb || ia != ib {
+                    return Ok(false);
+                }
+                stack.push((*xa, *xb));
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1718,19 +2792,17 @@ enum ConversionMode {
 
 fn inference_arena<'a>(
     input: &'a WireExpr,
-    generated: &'a [Arc<WireExpr>],
+    generated: &'a [Option<Arc<WireExpr>>],
     source: ArenaSource,
 ) -> Result<&'a WireExpr, LeafHalt> {
     match source {
         ArenaSource::Input => Ok(input),
-        ArenaSource::Generated(generation) => {
-            generated
-                .get(generation)
-                .map(Arc::as_ref)
-                .ok_or(LeafHalt::Fault(InferenceFault::MissingGeneratedArena {
-                    generation,
-                }))
-        }
+        ArenaSource::Generated(generation) => generated
+            .get(generation)
+            .and_then(Option::as_deref)
+            .ok_or(LeafHalt::Fault(InferenceFault::MissingGeneratedArena {
+                generation,
+            })),
     }
 }
 
@@ -1998,7 +3070,7 @@ fn literal_type(
         .map_err(|_| LeafHalt::Fault(InferenceFault::LiteralTypeAllocation))?;
     nodes.push(ExprNode::Constant {
         name,
-        levels: Vec::new(),
+        levels: crate::wire::SmallLevels::new(),
     });
     let root =
         ExprId::from_index(0).ok_or(LeafHalt::Fault(InferenceFault::LiteralTypeAllocation))?;
@@ -2009,11 +3081,136 @@ fn literal_type(
     )))
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SimpleLevel {
+    Zero,
+    One,
+    Two,
+    Param(WireName),
+}
+
+type ConstInstCache =
+    crate::whnf::memo::FastHashMap<(WireName, u8, [Option<SimpleLevel>; 4]), WireExpr>;
+
+fn simple_level_key(
+    term_levels: &[LevelNode],
+    roots: &[LevelId],
+) -> Option<(u8, [Option<SimpleLevel>; 4])> {
+    if roots.is_empty() || roots.len() > 4 {
+        return None;
+    }
+    let mut key: [Option<SimpleLevel>; 4] = [None, None, None, None];
+    for (slot, &root) in roots.iter().enumerate() {
+        let simple = match term_levels.get(root.index())? {
+            LevelNode::Zero => SimpleLevel::Zero,
+            LevelNode::Parameter(name) => SimpleLevel::Param(name.clone()),
+            LevelNode::Succ(child) => match term_levels.get(child.index())? {
+                LevelNode::Zero => SimpleLevel::One,
+                LevelNode::Succ(grandchild) => match term_levels.get(grandchild.index())? {
+                    LevelNode::Zero => SimpleLevel::Two,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        key[slot] = Some(simple);
+    }
+    Some((roots.len() as u8, key))
+}
+
+fn try_leaf_wire_expr(
+    term: &WireExpr,
+    root: ExprId,
+    budget: TermBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<WireExpr>, TermStop> {
+    if budget.max_steps < 2 || budget.max_arena_nodes < 1 {
+        return Ok(None);
+    }
+    let Some(node) = term.node(root) else {
+        return Ok(None);
+    };
+    let built = match node {
+        ExprNode::Sort { level } => match term.level(*level) {
+            Some(LevelNode::Zero) => {
+                if budget.max_output_units < 2 {
+                    return Ok(None);
+                }
+                static PROP_SORT: std::sync::OnceLock<WireExpr> = std::sync::OnceLock::new();
+                PROP_SORT
+                    .get_or_init(|| {
+                        WireExpr::from_parts(
+                            vec![ExprNode::Sort {
+                                level: LevelId::ZERO,
+                            }],
+                            vec![LevelNode::Zero],
+                            ExprId::ZERO,
+                        )
+                    })
+                    .clone()
+            }
+            Some(LevelNode::Succ(child)) if matches!(term.level(*child), Some(LevelNode::Zero)) => {
+                if budget.max_steps < 3 || budget.max_arena_nodes < 2 || budget.max_output_units < 3
+                {
+                    return Ok(None);
+                }
+                static TYPE0_SORT: std::sync::OnceLock<WireExpr> = std::sync::OnceLock::new();
+                TYPE0_SORT
+                    .get_or_init(|| {
+                        WireExpr::from_parts(
+                            vec![ExprNode::Sort {
+                                level: LevelId::from_index(1).expect("index 1"),
+                            }],
+                            vec![LevelNode::Zero, LevelNode::Succ(LevelId::ZERO)],
+                            ExprId::ZERO,
+                        )
+                    })
+                    .clone()
+            }
+            _ => return Ok(None),
+        },
+        ExprNode::Free { .. } | ExprNode::NatLiteral { .. } | ExprNode::StringLiteral(_) => {
+            if expression_owned_units(node) > budget.max_output_units {
+                return Ok(None);
+            }
+            WireExpr::from_parts(vec![node.clone()], Vec::new(), ExprId::ZERO)
+        }
+        ExprNode::Constant { levels, .. } if levels.is_empty() => {
+            if expression_owned_units(node) > budget.max_output_units {
+                return Ok(None);
+            }
+            WireExpr::from_parts(vec![node.clone()], Vec::new(), ExprId::ZERO)
+        }
+        _ => return Ok(None),
+    };
+    if cancelled() {
+        return Err(TermStop::Cancelled {
+            at: root.index(),
+            polls: 1,
+            completed_steps: 0,
+        });
+    }
+    Ok(Some(built))
+}
+
+fn wire_expr_fits_materialization(term: &WireExpr, budget: TermBudget) -> bool {
+    let items = usize_units(term.nodes().len()).saturating_add(usize_units(term.levels().len()));
+    if items > budget.max_steps || items > budget.max_arena_nodes.min(u64::from(u32::MAX)) {
+        return false;
+    }
+    term.owned_units() <= budget.max_output_units
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_reference(
     input: &WireExpr,
-    generated: &[Arc<WireExpr>],
+    generated: &[Option<Arc<WireExpr>>],
     reference: TermReference,
+    facts: &[TermFacts],
     scope: DispatchScope<'_>,
+    const_cache: &mut ConstInstCache,
+    constant_lookup: &mut crate::environment::ConstantLookupCache,
     control: &mut Control,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Dispatch, LeafHalt> {
@@ -2029,18 +3226,17 @@ fn dispatch_reference(
         )
         .map_err(LeafHalt::stop)?;
 
-    let facts = match inspect_with(term, control.budget.inspection, &mut *cancelled) {
-        TermOutcome::Complete(facts) => facts,
-        TermOutcome::Inconclusive(stop) => {
-            return Err(LeafHalt::stop(InferenceStop::Inspection {
-                stop,
-                progress: control.progress,
-            }));
-        }
-        TermOutcome::InternalFault(fault) => {
-            return Err(LeafHalt::Fault(InferenceFault::Inspection(fault)));
-        }
-    };
+    // The facts of the referenced node itself: a subterm is dispatched in place,
+    // so the arena's root says nothing about it.
+    let facts = facts
+        .get(reference.root.index())
+        .copied()
+        .ok_or(LeafHalt::Fault(InferenceFault::Inspection(
+            TermFault::MissingExpression {
+                input: TermInput::Subject,
+                index: reference.root.index(),
+            },
+        )))?;
     if facts.external_bound_span != 0 {
         return Err(LeafHalt::Fault(InferenceFault::LooseBoundVariables {
             external_bound_span: facts.external_bound_span,
@@ -2077,24 +3273,40 @@ fn dispatch_reference(
             external_bound_span: index.saturating_add(1),
         })),
         ExprNode::Free { name } => {
-            let local_type = scoped_locals
-                .get(name)
-                .map(Arc::as_ref)
+            let scoped = scoped_locals.get(name).map(Arc::as_ref);
+            let local_type = scoped
                 .or_else(|| context.local(name).map(LocalDeclaration::type_))
                 .ok_or_else(|| {
                     LeafHalt::Refused(InferenceRefusal::UnknownFreeVariable { name: name.clone() })
                 })?;
-            map_materialization(
-                copy_subterm_with(
-                    local_type,
-                    local_type.root(),
-                    control.budget.materialization,
-                    cancelled,
-                ),
-                InferencePhase::LocalType,
-                control.progress,
-            )
-            .map(Dispatch::Type)
+            if scoped.is_some()
+                && wire_expr_fits_materialization(local_type, control.budget.materialization)
+            {
+                if cancelled() {
+                    return Err(LeafHalt::stop(InferenceStop::Materialization {
+                        phase: InferencePhase::LocalType,
+                        stop: TermStop::Cancelled {
+                            at: local_type.root().index(),
+                            polls: 1,
+                            completed_steps: 0,
+                        },
+                        progress: control.progress,
+                    }));
+                }
+                Ok(Dispatch::Type(local_type.clone()))
+            } else {
+                map_materialization(
+                    copy_subterm_with(
+                        local_type,
+                        local_type.root(),
+                        control.budget.materialization,
+                        cancelled,
+                    ),
+                    InferencePhase::LocalType,
+                    control.progress,
+                )
+                .map(Dispatch::Type)
+            }
         }
         ExprNode::Meta { .. } => Err(LeafHalt::Refused(InferenceRefusal::ExpressionMetavariable)),
         ExprNode::Sort { level } => {
@@ -2109,9 +3321,11 @@ fn dispatch_reference(
             .map(Dispatch::Type)
         }
         ExprNode::Constant { name, levels } => {
-            let declaration = context.constants().find(name).ok_or_else(|| {
-                LeafHalt::Refused(InferenceRefusal::UnknownConstant { name: name.clone() })
-            })?;
+            let declaration = constant_lookup
+                .find(context.constants(), name)
+                .ok_or_else(|| {
+                    LeafHalt::Refused(InferenceRefusal::UnknownConstant { name: name.clone() })
+                })?;
             let expected = declaration.level_parameters().len();
             if levels.len() != expected {
                 return Err(LeafHalt::Refused(InferenceRefusal::ConstantUniverseArity {
@@ -2123,51 +3337,103 @@ fn dispatch_reference(
             if mode.is_checking() {
                 validate_level_roots(term, levels, context, control, cancelled)?;
             }
-            if mode.checks_safe_declaration() {
-                let definition_safety = declaration
-                    .definition_body()
-                    .map(|definition| definition.safety());
-                if declaration.safety() == ConstantSafety::Unsafe
-                    || definition_safety == Some(DefinitionSafety::Unsafe)
-                {
-                    return Err(LeafHalt::Refused(InferenceRefusal::UnsafeConstant {
-                        name: name.clone(),
-                    }));
-                }
-                if definition_safety == Some(DefinitionSafety::Partial) {
-                    return Err(LeafHalt::Refused(InferenceRefusal::PartialConstant {
-                        name: name.clone(),
-                    }));
-                }
+            let definition_safety = declaration
+                .definition_body()
+                .map(|definition| definition.safety());
+            if mode.refuses_unsafe_references()
+                && (declaration.safety() == ConstantSafety::Unsafe
+                    || definition_safety == Some(DefinitionSafety::Unsafe))
+            {
+                return Err(LeafHalt::Refused(InferenceRefusal::UnsafeConstant {
+                    name: name.clone(),
+                }));
+            }
+            if mode.refuses_partial_references()
+                && definition_safety == Some(DefinitionSafety::Partial)
+            {
+                return Err(LeafHalt::Refused(InferenceRefusal::PartialConstant {
+                    name: name.clone(),
+                }));
             }
 
-            match instantiate_term_parameters_from_level_roots_with(
-                declaration.type_(),
-                declaration.level_parameters(),
-                term.levels(),
-                levels,
-                control.budget.materialization,
-                cancelled,
-            ) {
-                InstantiationOutcome::Complete(type_) => Ok(Dispatch::Type(type_)),
-                InstantiationOutcome::Refused(refusal) => Err(LeafHalt::Fault(
-                    InferenceFault::ConstantInstantiationRefusal {
-                        name: name.clone(),
-                        refusal,
-                    },
-                )),
-                InstantiationOutcome::Inconclusive(stop) => {
-                    Err(LeafHalt::stop(InferenceStop::Materialization {
+            if levels.is_empty()
+                && declaration
+                    .type_()
+                    .spine_heads(declaration.type_().root())
+                    .is_some()
+                && wire_expr_fits_materialization(
+                    declaration.type_(),
+                    control.budget.materialization,
+                )
+            {
+                if cancelled() {
+                    return Err(LeafHalt::stop(InferenceStop::Materialization {
                         phase: InferencePhase::ConstantType,
-                        stop,
+                        stop: TermStop::Cancelled {
+                            at: declaration.type_().root().index(),
+                            polls: 1,
+                            completed_steps: 0,
+                        },
                         progress: control.progress,
-                    }))
+                    }));
                 }
-                InstantiationOutcome::InternalFault(fault) => {
-                    Err(LeafHalt::Fault(InferenceFault::ConstantInstantiation {
-                        name: name.clone(),
-                        fault,
-                    }))
+                Ok(Dispatch::Type(declaration.type_().clone()))
+            } else {
+                let cache_key = simple_level_key(term.levels(), levels)
+                    .map(|(len, arr)| (name.clone(), len, arr));
+                if let Some(ref key) = cache_key
+                    && let Some(cached) = const_cache.get(key)
+                    && wire_expr_fits_materialization(cached, control.budget.materialization)
+                {
+                    if cancelled() {
+                        return Err(LeafHalt::stop(InferenceStop::Materialization {
+                            phase: InferencePhase::ConstantType,
+                            stop: TermStop::Cancelled {
+                                at: cached.root().index(),
+                                polls: 1,
+                                completed_steps: 0,
+                            },
+                            progress: control.progress,
+                        }));
+                    }
+                    Ok(Dispatch::Type(cached.clone()))
+                } else {
+                    match instantiate_term_parameters_from_level_roots_with(
+                        declaration.type_(),
+                        declaration.level_parameters(),
+                        term.levels(),
+                        levels,
+                        control.budget.materialization,
+                        cancelled,
+                    ) {
+                        InstantiationOutcome::Complete(type_) => {
+                            if let Some(key) = cache_key
+                                && const_cache.len() < 4096
+                            {
+                                const_cache.insert(key, type_.clone());
+                            }
+                            Ok(Dispatch::Type(type_))
+                        }
+                        InstantiationOutcome::Refused(refusal) => Err(LeafHalt::Fault(
+                            InferenceFault::ConstantInstantiationRefusal {
+                                name: name.clone(),
+                                refusal,
+                            },
+                        )),
+                        InstantiationOutcome::Inconclusive(stop) => {
+                            Err(LeafHalt::stop(InferenceStop::Materialization {
+                                phase: InferencePhase::ConstantType,
+                                stop,
+                                progress: control.progress,
+                            }))
+                        }
+                        InstantiationOutcome::InternalFault(fault) => {
+                            Err(LeafHalt::Fault(InferenceFault::ConstantInstantiation {
+                                name: name.clone(),
+                                fault,
+                            }))
+                        }
+                    }
                 }
             }
         }
@@ -2253,16 +3519,75 @@ fn dispatch_reference(
 }
 
 struct InferenceEngine<'a> {
+    allow_proof_conversion: bool,
+    // The initial context stays borrowed. Only a scoped let needs a private
+    // reduction overlay; push/pop are amortized O(1), not a context clone per binder.
+    reduction: Cow<'a, WhnfContext>,
     input: &'a WireExpr,
     context: &'a InferenceContext,
     mode: InferenceMode,
     control: &'a mut Control,
     cancelled: &'a mut dyn FnMut() -> bool,
-    generated: Vec<Arc<WireExpr>>,
+    generated: Vec<Option<Arc<WireExpr>>>,
+    generated_origins: Vec<Option<Vec<Option<TermReference>>>>,
+    live_generated_nodes: usize,
     scoped_locals: BTreeMap<WireName, Arc<WireExpr>>,
+    in_flight_assumptions: crate::whnf::memo::FastHashSet<WireName>,
+    assumption_pool: AssumptionPool,
+    /// Compact materialized `WireExpr` cache for closed (`external_bound_span == 0`)
+    /// telescope domains keyed by canonical origin, avoiding repeated full-subterm
+    /// copies across sibling binders over the same domain.
+    closed_domains: crate::whnf::memo::FastHashMap<TermReference, Arc<WireExpr>>,
+    closed_domains_nodes: usize,
     reserved_names: Option<BTreeSet<WireName>>,
     next_local_identity: u64,
     continuations: Vec<Continuation>,
+    /// Per-node facts of each arena, derived once per arena rather than once
+    /// per subterm dispatched from it.
+    arena_facts: crate::whnf::memo::FastHashMap<ArenaSource, Arc<Vec<TermFacts>>>,
+    /// Bottom-up structural hashes for each arena, derived lazily once per arena.
+    arena_hashes: crate::whnf::memo::FastHashMap<ArenaSource, Arc<Vec<u64>>>,
+    /// The type of every reference already inferred in this run. Arenas are
+    /// immutable and append-only, so a reference denotes one term for the whole
+    /// run, and it is dispatched only inside the scope of the locals it names:
+    /// a subterm shared in the input is inferred once, not once per occurrence.
+    // Projection sort queries use infer-only inside a checking run. A result
+    // that skipped argument or safety checks cannot discharge a checking query.
+    inferred_types: BoundedInferredTypes,
+    /// Bounded structural cache of inferred types for closed-under-bvar compound
+    /// subterms (handles identical subterms opened from different de Bruijn depths).
+    structural_inferred: StructuralInferredCache,
+    /// Bounded positive conversion memo across `compare_domain` / `compare_let_value`
+    /// queries of this run (eliminates repeated proof-conversion work on shared
+    /// instance diamonds).
+    domain_conversions: proof_conversion::DomainEqualityCache,
+    /// Congruence- and transitivity-closed positive equivalence manager persisted
+    /// across `def_eq` and `proof_conversion` calls of this run (mirroring the
+    /// pin's `type_checker::m_eqv_manager`).
+    proof_conv_equiv: proof_conversion::EquivManager,
+    /// Monotonic fresh-local counter shared across all `proof_conversion` calls
+    /// of this run so `_fln_proof_conversion.<N>` names are never reused with
+    /// different binder types while `proof_conv_equiv` retains prior merges.
+    proof_conv_next_local: u64,
+    /// Persistent type-inference and WHNF caches shared across all
+    /// `proof_conversion` calls of one inference run.
+    proof_conv_caches: proof_conversion::ProofConvCaches,
+    /// Shared argument comparison memo for `def_eq` calls, scoped to `argument_memo_bindings`.
+    argument_memo: ArgumentMemo,
+    argument_memo_bindings: Vec<FreeBinding>,
+    /// Cached instantiated constant types for simple universe level arguments.
+    const_type_cache: ConstInstCache,
+    /// Direct-mapped constant lookup cache for this immutable environment.
+    constant_lookup: crate::environment::ConstantLookupCache,
+    /// Cached scoped `InferenceContext` for `proof_conversion`, invalidated when
+    /// `scoped_locals` or `reduction.free_bindings()` changes.
+    proof_conv_context: Option<InferenceContext>,
+    /// Monotonic superset of reserved free names across `context.locals()` and
+    /// every scoped local ever observed by `proof_conversion`.
+    proof_conv_reserved: Option<Arc<BTreeSet<WireName>>>,
+    /// Scoped local names whose `type_` and `let` value have already been scanned
+    /// into `proof_conv_reserved` (each scoped local gets a unique fresh name).
+    proof_conv_scanned_locals: crate::whnf::memo::FastHashSet<WireName>,
 }
 
 enum TelescopeSchedule {
@@ -2301,37 +3626,6 @@ impl<'a> InferenceEngine<'a> {
 
         let mut names = BTreeSet::new();
         reserve_free_names_in_term(self.input, &mut names, self.control, self.cancelled)?;
-        for local in self.context.locals() {
-            self.control
-                .step(self.cancelled, InferencePhase::LocalIdentity, names.len())
-                .map_err(LeafHalt::stop)?;
-            if names.insert(local.name().clone()) {
-                self.control.progress.reserved_free_names =
-                    self.control.progress.reserved_free_names.saturating_add(1);
-            }
-            reserve_free_names_in_term(local.type_(), &mut names, self.control, self.cancelled)?;
-            if let Some(value) = local.value() {
-                reserve_free_names_in_term(value, &mut names, self.control, self.cancelled)?;
-            }
-        }
-        for (name, declaration) in self.context.constants().constants() {
-            self.control
-                .step(self.cancelled, InferencePhase::LocalIdentity, names.len())
-                .map_err(LeafHalt::stop)?;
-            if names.insert(name.clone()) {
-                self.control.progress.reserved_free_names =
-                    self.control.progress.reserved_free_names.saturating_add(1);
-            }
-            reserve_free_names_in_term(
-                declaration.type_(),
-                &mut names,
-                self.control,
-                self.cancelled,
-            )?;
-            if let Some(body) = declaration.body_value() {
-                reserve_free_names_in_term(body, &mut names, self.control, self.cancelled)?;
-            }
-        }
         self.reserved_names = Some(names);
         Ok(())
     }
@@ -2362,6 +3656,13 @@ impl<'a> InferenceEngine<'a> {
                 .next_local_identity
                 .checked_add(1)
                 .ok_or(LeafHalt::Fault(InferenceFault::FreshLocalIdentityExhausted))?;
+            let constants = self.context.constants();
+            if constants.find(&candidate).is_some()
+                || constants.has_free_name(&candidate)
+                || self.context.has_reserved_local_name(&candidate)
+            {
+                continue;
+            }
             let names = self
                 .reserved_names
                 .as_mut()
@@ -2374,89 +3675,181 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    #[inline(never)]
+    fn acquire_assumption_local(&mut self, domain: &Arc<WireExpr>) -> Result<WireName, LeafHalt> {
+        let hash = domain.cached_hash();
+        if let Some(reused) = self.assumption_pool.find_available(
+            hash,
+            domain,
+            &self.scoped_locals,
+            &self.in_flight_assumptions,
+        ) {
+            self.control
+                .step(
+                    self.cancelled,
+                    InferencePhase::LocalIdentity,
+                    usize::try_from(self.next_local_identity).unwrap_or(usize::MAX),
+                )
+                .map_err(LeafHalt::stop)?;
+            self.control.progress.local_identity_candidates = self
+                .control
+                .progress
+                .local_identity_candidates
+                .saturating_add(1);
+            return Ok(reused);
+        }
+        let fresh = self.fresh_local_name()?;
+        self.assumption_pool.record(hash, domain, fresh.clone());
+        Ok(fresh)
+    }
+
     fn store_generated(&mut self, term: Arc<WireExpr>) -> TermReference {
         let generation = self.generated.len();
         let root = term.root();
-        self.generated.push(term);
+        self.live_generated_nodes = self.live_generated_nodes.saturating_add(term.nodes().len());
+        self.generated.push(Some(term));
+        self.generated_origins.push(None);
         TermReference {
             source: ArenaSource::Generated(generation),
             root,
         }
     }
 
-    fn materialize_free_reference(&mut self, name: &WireName) -> Result<TermReference, LeafHalt> {
-        let term = map_materialization(
-            materialize_free(name, self.control.budget.materialization, self.cancelled),
-            InferencePhase::LocalIdentity,
-            self.control.progress,
-        )?;
-        Ok(self.store_generated(Arc::new(term)))
+    fn store_generated_with_origins(
+        &mut self,
+        term: Arc<WireExpr>,
+        origins: Vec<Option<TermReference>>,
+    ) -> TermReference {
+        let generation = self.generated.len();
+        let root = term.root();
+        self.live_generated_nodes = self.live_generated_nodes.saturating_add(term.nodes().len());
+        self.generated.push(Some(term));
+        self.generated_origins.push(Some(origins));
+        TermReference {
+            source: ArenaSource::Generated(generation),
+            root,
+        }
     }
 
-    fn materialize_telescope_subterm(
+    /// Release closed-scope origin tables immediately, and when live generated
+    /// arena nodes exceed 2M, also sweep closed-scope arenas/facts/hashes.
+    /// No outer continuation can hold a `TermReference` into `gen_mark..`.
+    fn sweep_generated_scope(&mut self, gen_mark: usize) {
+        const SWEEP_THRESHOLD_NODES: usize = 2 << 20;
+        let end = self.generated.len();
+        if gen_mark >= end {
+            return;
+        }
+        for slot in &mut self.generated_origins[gen_mark..end] {
+            *slot = None;
+        }
+        if self.live_generated_nodes > SWEEP_THRESHOLD_NODES {
+            for g in gen_mark..end {
+                if let Some(arena) = self.generated[g].take() {
+                    self.live_generated_nodes = self
+                        .live_generated_nodes
+                        .saturating_sub(arena.nodes().len());
+                    let src = ArenaSource::Generated(g);
+                    self.arena_facts.remove(&src);
+                    self.arena_hashes.remove(&src);
+                }
+            }
+        }
+    }
+
+    fn canonical_origin(&self, reference: TermReference) -> TermReference {
+        if let ArenaSource::Generated(generation) = reference.source
+            && let Some(Some(origins)) = self.generated_origins.get(generation)
+            && let Some(Some(origin)) = origins.get(reference.root.index())
+        {
+            return *origin;
+        }
+        reference
+    }
+
+    fn check_local_identity(&mut self, name: &WireName) -> Result<(), LeafHalt> {
+        map_assembly(
+            check_local_identity(name, self.control.budget.materialization, self.cancelled),
+            InferencePhase::LocalIdentity,
+            self.control.progress,
+        )
+    }
+
+    fn materialize_telescope_subterm<'b, B>(
         &mut self,
         reference: TermReference,
-        binders: &[TelescopeBinder],
+        binders: &'b [B],
+        name_of: impl Fn(&'b B) -> &'b WireName,
         phase: InferencePhase,
-    ) -> Result<WireExpr, LeafHalt> {
-        let source = inference_arena(self.input, &self.generated, reference.source)?;
-        let mut result = map_materialization(
-            copy_compact_subterm_with(
-                source,
-                reference.root,
-                self.control.budget.materialization,
-                self.cancelled,
-            ),
-            phase,
-            self.control.progress,
-        )?;
-        let external_bound_span = match inspect_with(
-            &result,
-            self.control.budget.inspection,
-            &mut *self.cancelled,
-        ) {
-            TermOutcome::Complete(facts) => facts.external_bound_span,
-            TermOutcome::Inconclusive(stop) => {
-                return Err(LeafHalt::stop(InferenceStop::Inspection {
-                    stop,
-                    progress: self.control.progress,
-                }));
-            }
-            TermOutcome::InternalFault(fault) => {
-                return Err(LeafHalt::Fault(InferenceFault::Inspection(fault)));
-            }
-        };
-        let needed = usize::try_from(external_bound_span).map_err(|_| {
-            LeafHalt::Fault(InferenceFault::LooseBoundVariables {
-                external_bound_span,
-            })
-        })?;
-        if needed > binders.len() {
-            return Err(LeafHalt::Fault(InferenceFault::LooseBoundVariables {
-                external_bound_span,
-            }));
-        }
+    ) -> Result<(WireExpr, Vec<Option<TermReference>>), LeafHalt> {
+        let facts = self.facts_of(reference.source)?;
+        let external_bound_span = facts
+            .get(reference.root.index())
+            .ok_or(LeafHalt::Fault(InferenceFault::MissingExpression {
+                index: reference.root.index(),
+            }))?
+            .external_bound_span;
+        let active =
+            active_telescope_binders(binders, external_bound_span).map_err(LeafHalt::Fault)?;
 
-        let first = binders.len() - needed;
-        for binder in binders[first..].iter().rev() {
-            let replacement =
-                inference_arena(self.input, &self.generated, binder.local_reference.source)?;
-            let root = result.root();
-            result = map_materialization(
-                substitute_bound_subterms_with(
-                    &result,
-                    root,
-                    0,
-                    replacement,
-                    binder.local_reference.root,
+        let source = inference_arena(self.input, &self.generated, reference.source)?;
+        if active.is_empty() {
+            let (result, copy_origins) = map_materialization(
+                copy_compact_subterm_with_closed_origins(
+                    source,
+                    reference.root,
                     self.control.budget.materialization,
                     self.cancelled,
                 ),
                 phase,
                 self.control.progress,
             )?;
+            let origins = copy_origins
+                .into_iter()
+                .map(|maybe_id| {
+                    maybe_id.map(|orig_id| {
+                        self.canonical_origin(TermReference {
+                            source: reference.source,
+                            root: orig_id,
+                        })
+                    })
+                })
+                .collect();
+            return Ok((result, origins));
         }
-        Ok(result)
+
+        // Bound zero denotes the most recent local. Borrow only the suffix
+        // reachable from this subterm, in outer-to-inner order.
+        let mut names = Vec::with_capacity(active.len());
+        for binder in active {
+            self.control
+                .poll(self.cancelled, phase, reference.root.index())
+                .map_err(LeafHalt::stop)?;
+            names.push(name_of(binder));
+        }
+        let (opened, open_origins) = map_materialization(
+            open_bound_telescope_subterm_with_closed_origins(
+                source,
+                reference.root,
+                &names,
+                self.control.budget.materialization,
+                self.cancelled,
+            ),
+            phase,
+            self.control.progress,
+        )?;
+        let origins = open_origins
+            .into_iter()
+            .map(|maybe_orig| {
+                maybe_orig.map(|orig_id| {
+                    self.canonical_origin(TermReference {
+                        source: reference.source,
+                        root: orig_id,
+                    })
+                })
+            })
+            .collect();
+        Ok((opened, origins))
     }
 
     fn install_telescope_binder(
@@ -2464,7 +3857,6 @@ impl<'a> InferenceEngine<'a> {
         state: &mut TelescopeState,
         domain: Arc<WireExpr>,
         local_name: WireName,
-        local_reference: TermReference,
     ) -> Result<(), LeafHalt> {
         let source = state
             .sources
@@ -2478,10 +3870,7 @@ impl<'a> InferenceEngine<'a> {
         // Init.Prelude item 15 [HEq] member preamble defers on exactly this
         // comparison. Storing the inferred TYPE gives every consumer of
         // scoped_locals a canonical concrete form.
-        let domain_ref = self.store_generated(Arc::clone(&domain));
-        let type_ref = self.materialize_reference(domain_ref)?;
-        let stored_type =
-            Arc::new(inference_arena(self.input, &self.generated, type_ref.source)?.clone());
+        let stored_type = Arc::clone(&domain);
         if self
             .scoped_locals
             .insert(local_name.clone(), stored_type)
@@ -2491,11 +3880,11 @@ impl<'a> InferenceEngine<'a> {
                 name: local_name,
             }));
         }
+        self.proof_conv_context = None;
         state.binders.push(TelescopeBinder {
             display_name: source.display_name.clone(),
             style: source.style,
             local_name,
-            local_reference,
             domain,
         });
         state.next = state.next.saturating_add(1);
@@ -2506,47 +3895,151 @@ impl<'a> InferenceEngine<'a> {
         &mut self,
         mut state: Box<TelescopeState>,
     ) -> Result<TelescopeSchedule, LeafHalt> {
+        const MAX_CLOSED_DOMAINS: usize = 4096;
+        const MAX_CLOSED_DOMAIN_NODES: usize = 2 << 20;
         while state.next < state.sources.len() {
-            let source = state
+            let source_domain = state
                 .sources
                 .get(state.next)
-                .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+                .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?
+                .domain;
             let phase = state.kind.domain_phase();
             self.control
-                .step(self.cancelled, phase, source.domain.root.index())
+                .step(self.cancelled, phase, source_domain.root.index())
                 .map_err(LeafHalt::stop)?;
-            let domain = Arc::new(self.materialize_telescope_subterm(
-                source.domain,
-                &state.binders,
-                phase,
-            )?);
-            let domain_reference = self.store_generated(Arc::clone(&domain));
-            let local_name = self.fresh_local_name()?;
-            let local_reference = self.materialize_free_reference(&local_name)?;
+            let domain_facts = self.facts_of(source_domain.source)?;
+            let domain_closed = domain_facts
+                .get(source_domain.root.index())
+                .is_some_and(|fact| fact.external_bound_span == 0);
+            let (domain_is_sort_many_levels, source_fits) = {
+                let domain_arena =
+                    inference_arena(self.input, &self.generated, source_domain.source)?;
+                let sort_many = matches!(
+                    domain_arena.node(source_domain.root),
+                    Some(ExprNode::Sort { .. })
+                ) && domain_arena.levels().len() > 16;
+                let fits = domain_closed
+                    && wire_expr_fits_materialization(
+                        domain_arena,
+                        self.control.budget.materialization,
+                    );
+                (sort_many, fits)
+            };
+            let (domain, domain_reference) = if source_fits {
+                let domain_key = self.canonical_origin(source_domain);
+                let domain = if let Some(cached) = self.closed_domains.get(&domain_key) {
+                    if (self.cancelled)() {
+                        return Err(LeafHalt::stop(InferenceStop::Materialization {
+                            phase,
+                            stop: TermStop::Cancelled {
+                                at: source_domain.root.index(),
+                                polls: 1,
+                                completed_steps: 0,
+                            },
+                            progress: self.control.progress,
+                        }));
+                    }
+                    Arc::clone(cached)
+                } else {
+                    let source_arena =
+                        inference_arena(self.input, &self.generated, source_domain.source)?;
+                    let copied = map_materialization(
+                        copy_compact_subterm_with(
+                            source_arena,
+                            source_domain.root,
+                            self.control.budget.materialization,
+                            self.cancelled,
+                        ),
+                        phase,
+                        self.control.progress,
+                    )?;
+                    let domain = Arc::new(copied);
+                    let nodes = domain.nodes().len().max(1);
+                    if self.closed_domains.len() < MAX_CLOSED_DOMAINS
+                        && self.closed_domains_nodes.saturating_add(nodes)
+                            <= MAX_CLOSED_DOMAIN_NODES
+                    {
+                        self.closed_domains.insert(domain_key, Arc::clone(&domain));
+                        self.closed_domains_nodes = self.closed_domains_nodes.saturating_add(nodes);
+                    }
+                    domain
+                };
+                let domain_reference = if domain_is_sort_many_levels {
+                    self.store_generated(Arc::clone(&domain))
+                } else {
+                    source_domain
+                };
+                (domain, domain_reference)
+            } else {
+                let (domain, domain_origins) = self.materialize_telescope_subterm(
+                    source_domain,
+                    &state.binders,
+                    |binder| &binder.local_name,
+                    phase,
+                )?;
+                let domain = Arc::new(domain);
+                let domain_reference =
+                    self.store_generated_with_origins(Arc::clone(&domain), domain_origins);
+                (domain, domain_reference)
+            };
+            let local_name = self.acquire_assumption_local(&domain)?;
+            self.check_local_identity(&local_name)?;
 
             if state.kind == TelescopeKind::Forall || self.mode.is_checking() {
+                self.in_flight_assumptions.insert(local_name.clone());
                 state.kind.record_domain_query(&mut self.control.progress);
                 return Ok(TelescopeSchedule::Query {
                     continuation: Continuation::TelescopeDomain {
                         state,
                         domain,
                         local_name,
-                        local_reference,
                     },
                     reference: domain_reference,
                 });
             }
 
-            self.install_telescope_binder(&mut state, domain, local_name, local_reference)?;
+            self.install_telescope_binder(&mut state, domain, local_name)?;
         }
 
         let phase = state.kind.body_phase();
         self.control
             .step(self.cancelled, phase, state.body.root.index())
             .map_err(LeafHalt::stop)?;
-        let body =
-            Arc::new(self.materialize_telescope_subterm(state.body, &state.binders, phase)?);
-        let reference = self.store_generated(body);
+        let body_facts = self.facts_of(state.body.source)?;
+        let body_closed = body_facts
+            .get(state.body.root.index())
+            .is_some_and(|fact| fact.external_bound_span == 0);
+        let body_fits = {
+            let body_arena = inference_arena(self.input, &self.generated, state.body.source)?;
+            body_closed
+                && !(matches!(
+                    body_arena.node(state.body.root),
+                    Some(ExprNode::Sort { .. })
+                ) && body_arena.levels().len() > 16)
+                && wire_expr_fits_materialization(body_arena, self.control.budget.materialization)
+        };
+        let reference = if body_fits {
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::Materialization {
+                    phase,
+                    stop: TermStop::Cancelled {
+                        at: state.body.root.index(),
+                        polls: 1,
+                        completed_steps: 0,
+                    },
+                    progress: self.control.progress,
+                }));
+            }
+            state.body
+        } else {
+            let (body, body_origins) = self.materialize_telescope_subterm(
+                state.body,
+                &state.binders,
+                |binder| &binder.local_name,
+                phase,
+            )?;
+            self.store_generated_with_origins(Arc::new(body), body_origins)
+        };
         state.kind.record_body_query(&mut self.control.progress);
         Ok(TelescopeSchedule::Query {
             continuation: Continuation::TelescopeBody { state },
@@ -2566,18 +4059,8 @@ impl<'a> InferenceEngine<'a> {
         reference: TermReference,
         binders: &[LetBinder],
         phase: InferencePhase,
-    ) -> Result<WireExpr, LeafHalt> {
-        let carriers: Vec<TelescopeBinder> = binders
-            .iter()
-            .map(|binder| TelescopeBinder {
-                display_name: binder.local_name.clone(),
-                style: BinderStyle::Default,
-                local_name: binder.local_name.clone(),
-                local_reference: binder.local_reference,
-                domain: Arc::clone(&binder.declared_type),
-            })
-            .collect();
-        self.materialize_telescope_subterm(reference, &carriers, phase)
+    ) -> Result<(WireExpr, Vec<Option<TermReference>>), LeafHalt> {
+        self.materialize_telescope_subterm(reference, binders, |binder| &binder.local_name, phase)
     }
 
     /// KR-109: bind the let local to its DECLARED type.
@@ -2602,10 +4085,15 @@ impl<'a> InferenceEngine<'a> {
                 name: pending.local_name,
             }));
         }
+        self.reduction
+            .to_mut()
+            .push_scoped_binding(FreeBinding::from_shared(
+                pending.local_name.clone(),
+                Arc::clone(&pending.value),
+            ));
+        self.proof_conv_context = None;
         state.binders.push(LetBinder {
             local_name: pending.local_name,
-            local_reference: pending.local_reference,
-            declared_type: pending.declared_type,
             value: pending.value,
         });
         state.next = state.next.saturating_add(1);
@@ -2632,27 +4120,30 @@ impl<'a> InferenceEngine<'a> {
                     declared_reference.root.index(),
                 )
                 .map_err(LeafHalt::stop)?;
-            let declared_type = Arc::new(self.materialize_let_subterm(
+            let (declared_type, declared_origins) = self.materialize_let_subterm(
                 declared_reference,
                 &state.binders,
                 InferencePhase::LetDeclaredType,
-            )?);
-            let value = Arc::new(self.materialize_let_subterm(
+            )?;
+            let declared_type = Arc::new(declared_type);
+            let (value, value_origins) = self.materialize_let_subterm(
                 value_reference,
                 &state.binders,
                 InferencePhase::LetValue,
-            )?);
-            let query = self.store_generated(Arc::clone(&declared_type));
+            )?;
+            let value = Arc::new(value);
+            let query =
+                self.store_generated_with_origins(Arc::clone(&declared_type), declared_origins);
             let local_name = self.fresh_local_name()?;
-            let local_reference = self.materialize_free_reference(&local_name)?;
+            self.check_local_identity(&local_name)?;
             if state.pending.is_some() {
                 return Err(LeafHalt::Fault(InferenceFault::EmptyWorklist));
             }
             state.pending = Some(LetPending {
                 declared_type,
                 value,
+                value_origins,
                 local_name,
-                local_reference,
             });
             return Ok(TelescopeSchedule::Query {
                 continuation: Continuation::LetDeclaredType { state },
@@ -2667,12 +4158,9 @@ impl<'a> InferenceEngine<'a> {
                 state.body.root.index(),
             )
             .map_err(LeafHalt::stop)?;
-        let body = Arc::new(self.materialize_let_subterm(
-            state.body,
-            &state.binders,
-            InferencePhase::LetBody,
-        )?);
-        let reference = self.store_generated(body);
+        let (body, body_origins) =
+            self.materialize_let_subterm(state.body, &state.binders, InferencePhase::LetBody)?;
+        let reference = self.store_generated_with_origins(Arc::new(body), body_origins);
         Ok(TelescopeSchedule::Query {
             continuation: Continuation::LetBody { state },
             reference,
@@ -2697,6 +4185,7 @@ impl<'a> InferenceEngine<'a> {
             body,
             binders: Vec::new(),
             next: 0,
+            gen_mark: self.generated.len(),
             pending: None,
         });
         let TelescopeSchedule::Query {
@@ -2715,7 +4204,7 @@ impl<'a> InferenceEngine<'a> {
     #[inline(never)]
     fn after_let_declared_type(
         &mut self,
-        state: Box<LetState>,
+        mut state: Box<LetState>,
         declared_type_type: &WireExpr,
     ) -> Result<TermReference, LeafHalt> {
         self.ensure_sort(
@@ -2723,11 +4212,17 @@ impl<'a> InferenceEngine<'a> {
             declared_type_type,
             false,
         )?;
-        let pending = state
-            .pending
-            .as_ref()
-            .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
-        let query = self.store_generated(Arc::clone(&pending.value));
+        let (value, value_origins) = {
+            let pending = state
+                .pending
+                .as_mut()
+                .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+            (
+                Arc::clone(&pending.value),
+                std::mem::take(&mut pending.value_origins),
+            )
+        };
+        let query = self.store_generated_with_origins(value, value_origins);
         self.continuations.push(Continuation::LetValue { state });
         Ok(query)
     }
@@ -2770,14 +4265,72 @@ impl<'a> InferenceEngine<'a> {
             .step(self.cancelled, InferencePhase::LetValueComparison, binder)
             .map_err(LeafHalt::stop)?;
         self.control.progress.defeq_queries = self.control.progress.defeq_queries.saturating_add(1);
-        match def_eq_with(
+        if actual.alpha_eq(declared)
+            && u64::try_from(actual.nodes().len()).unwrap_or(u64::MAX)
+                <= self.control.budget.defeq.quick.max_comparisons
+            && u64::try_from(actual.levels().len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2)
+                <= self.control.budget.defeq.quick.max_level_arena_nodes
+        {
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::LetValueDefEq {
+                    binder,
+                    stop: Box::new(DefEqStop::Quick(QuickDefEqStop::Cancelled {
+                        polls: 1,
+                        completed_comparisons: 0,
+                    })),
+                    progress: self.control.progress,
+                }));
+            }
+            return Ok(());
+        }
+        let cache_fp = proof_conversion::PairSet::fingerprint(actual, declared);
+        let remaining_steps = self
+            .control
+            .budget
+            .max_steps
+            .saturating_sub(self.control.progress.steps);
+        if self
+            .domain_conversions
+            .get(cache_fp, actual, declared)
+            .is_some_and(|needed| remaining_steps >= needed)
+        {
+            return Ok(());
+        }
+        let (preflight_budget, preflight_capped) = if self.allow_proof_conversion {
+            untyped_preflight_budget(self.control.budget.defeq)
+        } else {
+            (self.control.budget.defeq, false)
+        };
+        if preflight_capped {
+            let steps_before = self.control.progress.steps;
+            if self.proof_conversion(actual, declared)? {
+                let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                self.domain_conversions
+                    .insert(cache_fp, actual, declared, steps_needed);
+                return Ok(());
+            }
+        }
+        let outcome = def_eq_before_typed_with(
             actual,
             declared,
-            self.context.reduction(),
-            self.control.budget.defeq,
+            self.reduction.as_ref(),
+            if preflight_capped {
+                self.control.budget.defeq
+            } else {
+                preflight_budget
+            },
             &mut *self.cancelled,
-        ) {
-            DefEqOutcome::Equal(_) => Ok(()),
+        );
+        match outcome {
+            DefEqOutcome::Equal(_) => {
+                self.domain_conversions
+                    .insert(cache_fp, actual, declared, 0);
+                self.proof_conv_equiv
+                    .add_equiv(actual, declared, &mut || (self.cancelled)());
+                Ok(())
+            }
             DefEqOutcome::NotEqual { mismatch, .. } => {
                 Err(LeafHalt::Refused(InferenceRefusal::LetValueTypeMismatch {
                     binder,
@@ -2785,6 +4338,13 @@ impl<'a> InferenceEngine<'a> {
                 }))
             }
             DefEqOutcome::Deferred { need, .. } => {
+                let steps_before = self.control.progress.steps;
+                if self.proof_conversion(actual, declared)? {
+                    let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                    self.domain_conversions
+                        .insert(cache_fp, actual, declared, steps_needed);
+                    return Ok(());
+                }
                 Err(LeafHalt::Deferred(InferenceDeferred::LetValueConversion {
                     binder,
                     need,
@@ -2797,11 +4357,22 @@ impl<'a> InferenceEngine<'a> {
                     refusal,
                 },
             )),
-            DefEqOutcome::Inconclusive(stop) => Err(LeafHalt::stop(InferenceStop::LetValueDefEq {
-                binder,
-                stop: Box::new(stop),
-                progress: self.control.progress,
-            })),
+            DefEqOutcome::Inconclusive(stop) => {
+                if stop.missing_theorem_body().is_some() {
+                    let steps_before = self.control.progress.steps;
+                    if self.proof_conversion(actual, declared)? {
+                        let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                        self.domain_conversions
+                            .insert(cache_fp, actual, declared, steps_needed);
+                        return Ok(());
+                    }
+                }
+                Err(LeafHalt::stop(InferenceStop::LetValueDefEq {
+                    binder,
+                    stop: Box::new(stop),
+                    progress: self.control.progress,
+                }))
+            }
             DefEqOutcome::InternalFault(fault) => {
                 Err(LeafHalt::Fault(InferenceFault::LetValueDefEq {
                     binder,
@@ -2820,10 +4391,26 @@ impl<'a> InferenceEngine<'a> {
     #[inline(never)]
     fn complete_let(&mut self, state: LetState, body_type: WireExpr) -> Result<WireExpr, LeafHalt> {
         let mut result = self.cheap_beta_reduce(body_type)?;
+        let mut free_names: Option<crate::whnf::memo::FastHashSet<WireName>> = None;
         for binder in state.binders.iter().rev() {
             self.control
                 .step(self.cancelled, InferencePhase::LetZeta, state.binders.len())
                 .map_err(LeafHalt::stop)?;
+            if !result.contains_free() {
+                continue;
+            }
+            let present = free_names.get_or_insert_with(|| {
+                let mut set = crate::whnf::memo::FastHashSet::default();
+                for node in result.nodes() {
+                    if let ExprNode::Free { name } = node {
+                        set.insert(name.clone());
+                    }
+                }
+                set
+            });
+            if !present.contains(&binder.local_name) {
+                continue;
+            }
             result = map_materialization(
                 substitute_free_with(
                     &result,
@@ -2835,8 +4422,10 @@ impl<'a> InferenceEngine<'a> {
                 InferencePhase::LetZeta,
                 self.control.progress,
             )?;
+            free_names = None;
         }
         self.remove_let_locals(&state.binders)?;
+        self.sweep_generated_scope(state.gen_mark);
         Ok(result)
     }
 
@@ -2849,7 +4438,7 @@ impl<'a> InferenceEngine<'a> {
         self.control.progress.whnf_queries = self.control.progress.whnf_queries.saturating_add(1);
         match whnf_with(
             type_,
-            self.context.reduction(),
+            self.reduction.as_ref(),
             self.control.budget.whnf,
             &mut *self.cancelled,
         ) {
@@ -2900,7 +4489,7 @@ impl<'a> InferenceEngine<'a> {
         &mut self,
         state: ProjectionState,
         scrutinee_type: &WireExpr,
-    ) -> Result<WireExpr, LeafHalt> {
+    ) -> Result<Advance, LeafHalt> {
         let reduced = self.projection_whnf(scrutinee_type)?;
 
         let mut cursor = reduced.root();
@@ -2912,7 +4501,7 @@ impl<'a> InferenceEngine<'a> {
         arguments.reverse();
         let levels: Vec<LevelId> = match reduced.node(cursor) {
             Some(ExprNode::Constant { name, levels }) if *name == state.structure_name => {
-                levels.clone()
+                levels.to_vec()
             }
             _ => {
                 return Err(LeafHalt::Refused(
@@ -3017,10 +4606,62 @@ impl<'a> InferenceEngine<'a> {
             }
         };
 
+        // The projection rule can be supplied by a low-level caller. It does
+        // not establish that its structure exists or that the structure is data.
+        let structure = self
+            .context
+            .constants()
+            .find(&state.structure_name)
+            .ok_or_else(|| {
+                LeafHalt::Refused(InferenceRefusal::UnknownConstant {
+                    name: state.structure_name.clone(),
+                })
+            })?;
+        if structure.kind() != ConstantKind::Inductive {
+            return Err(LeafHalt::Refused(
+                InferenceRefusal::ProjectionStructureKind {
+                    structure: state.structure_name,
+                },
+            ));
+        }
+        let always_data = structure.inductive_result_sort_is_nonzero();
         let reduced_reference = self.store_generated(Arc::new(reduced));
-        let mut function = FunctionState::new(constructor_type);
+        let telescope = ProjectionTelescope {
+            state,
+            constructor_type,
+            parameters,
+            arguments,
+            reduced_reference,
+        };
+        if always_data {
+            return self.finish_projection(telescope, false);
+        }
+        let enclosing_mode = std::mem::replace(&mut self.mode, InferenceMode::InferOnly);
+        self.continuations
+            .push(Continuation::ProjectionSort(Box::new((
+                telescope,
+                enclosing_mode,
+            ))));
+        Ok(Advance::Query(reduced_reference))
+    }
+
+    #[inline(never)]
+    fn finish_projection(
+        &mut self,
+        telescope: ProjectionTelescope,
+        from_prop: bool,
+    ) -> Result<Advance, LeafHalt> {
+        let ProjectionTelescope {
+            state,
+            constructor_type,
+            parameters,
+            arguments,
+            reduced_reference,
+        } = telescope;
+        let mut function = FunctionState::new(Arc::new(constructor_type));
         let requested = usize::try_from(state.index)
             .map_err(|_| LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+        let mut domains = Vec::new();
         let total = parameters
             .checked_add(requested)
             .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
@@ -3028,6 +4669,7 @@ impl<'a> InferenceEngine<'a> {
             self.control
                 .step(self.cancelled, InferencePhase::ProjectionField, step)
                 .map_err(LeafHalt::stop)?;
+            self.reduce_projection_telescope(&mut function)?;
             let rest = match Self::pi_parts(&function) {
                 Ok((_, rest)) => rest,
                 Err(_) => {
@@ -3040,6 +4682,39 @@ impl<'a> InferenceEngine<'a> {
                     ));
                 }
             };
+            if from_prop && step >= parameters {
+                // After opening the previous binders the remaining telescope is
+                // closed. Its Pi body can now have exactly one external binder,
+                // this field. Only a dependent body projects the earlier field.
+                let telescope = self.materialize_function_subterm(
+                    &function,
+                    function.root,
+                    InferencePhase::ProjectionField,
+                )?;
+                let Some(ExprNode::Forall {
+                    binder_type, body, ..
+                }) = telescope.node(telescope.root())
+                else {
+                    return Err(LeafHalt::Fault(InferenceFault::EmptyWorklist));
+                };
+                let (domain, body) = (*binder_type, *body);
+                let reference = self.store_generated(Arc::new(telescope));
+                let facts = self.facts_of(reference.source)?;
+                let body_facts = facts.get(body.index()).ok_or(LeafHalt::Fault(
+                    InferenceFault::MissingExpression {
+                        index: body.index(),
+                    },
+                ))?;
+                if body_facts.external_bound_span != 0 {
+                    domains.push((
+                        step - parameters,
+                        TermReference {
+                            root: domain,
+                            ..reference
+                        },
+                    ));
+                }
+            }
             let instantiation = if step < parameters {
                 // `.get` rather than `[step]`: the index is derived from a
                 // CALLER-SUPPLIED parameter_count, so a direct index would be a
@@ -3066,6 +4741,7 @@ impl<'a> InferenceEngine<'a> {
             function.instantiations.push(instantiation);
         }
 
+        self.reduce_projection_telescope(&mut function)?;
         let domain = match Self::pi_parts(&function) {
             Ok((domain, _)) => domain,
             Err(_) => {
@@ -3078,7 +4754,60 @@ impl<'a> InferenceEngine<'a> {
                 ));
             }
         };
-        self.materialize_function_subterm(&function, domain, InferencePhase::ProjectionField)
+        let result =
+            self.materialize_function_subterm(&function, domain, InferencePhase::ProjectionField)?;
+        if !from_prop {
+            return Ok(Advance::Inferred(Arc::new(result)));
+        }
+        domains.push((requested, self.store_generated(Arc::new(result.clone()))));
+        let enclosing_mode = std::mem::replace(&mut self.mode, InferenceMode::InferOnly);
+        Ok(self.next_projection_domain(Box::new(ProjectionChecks {
+            structure: state.structure_name,
+            enclosing_mode,
+            domains: domains.into_iter(),
+            result,
+        })))
+    }
+
+    /// The remaining constructor type can be an abbreviation both before the
+    /// first parameter and after a field has been applied (KR-112). Instantiate
+    /// its pending arguments before WHNF; a directly visible Pi needs neither.
+    fn reduce_projection_telescope(
+        &mut self,
+        function: &mut FunctionState,
+    ) -> Result<(), LeafHalt> {
+        if !matches!(
+            function.term.node(function.root),
+            Some(ExprNode::Forall { .. })
+        ) {
+            let instantiated = self.materialize_function_subterm(
+                function,
+                function.root,
+                InferencePhase::ProjectionField,
+            )?;
+            *function = FunctionState::new(Arc::new(self.projection_whnf(&instantiated)?));
+        }
+        Ok(())
+    }
+
+    fn next_projection_domain(&mut self, mut checks: Box<ProjectionChecks>) -> Advance {
+        if let Some((field, domain)) = checks.domains.next() {
+            self.continuations
+                .push(Continuation::ProjectionFieldSort { checks, field });
+            Advance::Query(domain)
+        } else {
+            self.mode = checks.enclosing_mode;
+            Advance::Inferred(Arc::new(checks.result))
+        }
+    }
+
+    fn is_projection_prop_sort(&mut self, sort: &WireExpr) -> Result<bool, LeafHalt> {
+        let sort = self.projection_whnf(sort)?;
+        let Some(ExprNode::Sort { level }) = sort.node(sort.root()) else {
+            return Ok(false);
+        };
+        crate::universe::level_roots_equal(sort.levels(), *level, &[LevelNode::Zero], LevelId::ZERO)
+            .map_err(|error| LeafHalt::Fault(InferenceFault::ProjectionUniverse(error)))
     }
 
     /// KR-112: build `<scrutinee>.<field>`, the term substituted for an earlier
@@ -3125,8 +4854,16 @@ impl<'a> InferenceEngine<'a> {
     /// never installed, or was removed twice, is an internal fault rather than a
     /// silently tolerated state.
     fn remove_let_locals(&mut self, binders: &[LetBinder]) -> Result<(), LeafHalt> {
+        if !binders.is_empty() {
+            self.proof_conv_context = None;
+        }
         for binder in binders.iter().rev() {
-            if self.scoped_locals.remove(&binder.local_name).is_none() {
+            if !self
+                .reduction
+                .to_mut()
+                .pop_scoped_binding(&binder.local_name)
+                || self.scoped_locals.remove(&binder.local_name).is_none()
+            {
                 return Err(LeafHalt::Fault(InferenceFault::MissingScopedLocal {
                     name: binder.local_name.clone(),
                 }));
@@ -3153,10 +4890,48 @@ impl<'a> InferenceEngine<'a> {
             self.control.progress.binder_sort_checks =
                 self.control.progress.binder_sort_checks.saturating_add(1);
         }
+        if self.control.budget.whnf.max_steps > 0
+            && matches!(
+                inferred_type.node(inferred_type.root()),
+                Some(ExprNode::Sort { .. })
+            )
+        {
+            self.control.progress.whnf_queries =
+                self.control.progress.whnf_queries.saturating_add(1);
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::SortWhnf {
+                    site,
+                    stop: Box::new(WhnfStop::Cancelled {
+                        at: inferred_type.root().index(),
+                        polls: 1,
+                        completed_steps: 0,
+                        completed_reductions: 0,
+                    }),
+                    progress: self.control.progress,
+                }));
+            }
+            if !retain_sort {
+                return Ok(None);
+            }
+            if inferred_type.nodes().len() == 1 {
+                return Ok(Some(inferred_type.clone()));
+            }
+            return map_materialization(
+                copy_compact_subterm_with(
+                    inferred_type,
+                    inferred_type.root(),
+                    self.control.budget.materialization,
+                    self.cancelled,
+                ),
+                phase,
+                self.control.progress,
+            )
+            .map(Some);
+        }
         self.control.progress.whnf_queries = self.control.progress.whnf_queries.saturating_add(1);
         let reduced = match whnf_with(
             inferred_type,
-            self.context.reduction(),
+            self.reduction.as_ref(),
             self.control.budget.whnf,
             &mut *self.cancelled,
         ) {
@@ -3349,6 +5124,9 @@ impl<'a> InferenceEngine<'a> {
     }
 
     fn remove_telescope_locals(&mut self, binders: &[TelescopeBinder]) -> Result<(), LeafHalt> {
+        if !binders.is_empty() {
+            self.proof_conv_context = None;
+        }
         for binder in binders.iter().rev() {
             if self.scoped_locals.remove(&binder.local_name).is_none() {
                 return Err(LeafHalt::Fault(InferenceFault::MissingScopedLocal {
@@ -3445,7 +5223,9 @@ impl<'a> InferenceEngine<'a> {
                 progress,
             )?;
         }
-        Ok(assembler.finish(root))
+        let result = assembler.finish(root);
+        self.sweep_generated_scope(state.gen_mark);
+        Ok(result)
     }
 
     fn complete_forall(
@@ -3516,49 +5296,9 @@ impl<'a> InferenceEngine<'a> {
             InferencePhase::ForallUniverse,
             progress,
         )?;
-        Ok(assembler.finish(root))
-    }
-
-    fn materialize_reference(
-        &mut self,
-        reference: TermReference,
-    ) -> Result<TermReference, LeafHalt> {
-        let already_root = {
-            let arena = inference_arena(self.input, &self.generated, reference.source)?;
-            arena.root() == reference.root
-        };
-        if already_root {
-            return Ok(reference);
-        }
-
-        self.control
-            .step(
-                self.cancelled,
-                InferencePhase::ApplicationTerm,
-                reference.root.index(),
-            )
-            .map_err(LeafHalt::stop)?;
-        let result = {
-            let arena = inference_arena(self.input, &self.generated, reference.source)?;
-            copy_subterm_with(
-                arena,
-                reference.root,
-                self.control.budget.materialization,
-                self.cancelled,
-            )
-        };
-        let term = map_materialization(
-            result,
-            InferencePhase::ApplicationTerm,
-            self.control.progress,
-        )?;
-        let generation = self.generated.len();
-        let root = term.root();
-        self.generated.push(Arc::new(term));
-        Ok(TermReference {
-            source: ArenaSource::Generated(generation),
-            root,
-        })
+        let result = assembler.finish(root);
+        self.sweep_generated_scope(state.gen_mark);
+        Ok(result)
     }
 
     fn materialize_function_subterm(
@@ -3567,6 +5307,134 @@ impl<'a> InferenceEngine<'a> {
         root: ExprId,
         phase: InferencePhase,
     ) -> Result<WireExpr, LeafHalt> {
+        if function.instantiations.is_empty()
+            && root == function.term.root()
+            && wire_expr_fits_materialization(&function.term, self.control.budget.materialization)
+        {
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::Materialization {
+                    phase,
+                    stop: TermStop::Cancelled {
+                        at: root.index(),
+                        polls: 1,
+                        completed_steps: 0,
+                    },
+                    progress: self.control.progress,
+                }));
+            }
+            return Ok((*function.term).clone());
+        }
+        if let Some(node) = function.term.node(root) {
+            match node {
+                ExprNode::Bound { index } => {
+                    let idx = *index as usize;
+                    if idx < function.instantiations.len() {
+                        let repl = function.instantiations[function.instantiations.len() - 1 - idx];
+                        let facts = self.facts_of(repl.source)?;
+                        if facts
+                            .get(repl.root.index())
+                            .is_some_and(|fact| fact.external_bound_span == 0)
+                        {
+                            let repl_term =
+                                inference_arena(self.input, &self.generated, repl.source)?;
+                            if repl.root == repl_term.root()
+                                && wire_expr_fits_materialization(
+                                    repl_term,
+                                    self.control.budget.materialization,
+                                )
+                            {
+                                if (self.cancelled)() {
+                                    return Err(LeafHalt::stop(InferenceStop::Materialization {
+                                        phase,
+                                        stop: TermStop::Cancelled {
+                                            at: repl.root.index(),
+                                            polls: 1,
+                                            completed_steps: 0,
+                                        },
+                                        progress: self.control.progress,
+                                    }));
+                                }
+                                return Ok(repl_term.clone());
+                            }
+                            match try_leaf_wire_expr(
+                                repl_term,
+                                repl.root,
+                                self.control.budget.materialization,
+                                self.cancelled,
+                            ) {
+                                Ok(Some(leaf)) => return Ok(leaf),
+                                Ok(None) => {}
+                                Err(stop) => {
+                                    return Err(LeafHalt::stop(InferenceStop::Materialization {
+                                        phase,
+                                        stop,
+                                        progress: self.control.progress,
+                                    }));
+                                }
+                            }
+                            return map_materialization(
+                                copy_subterm_with(
+                                    repl_term,
+                                    repl.root,
+                                    self.control.budget.materialization,
+                                    self.cancelled,
+                                ),
+                                phase,
+                                self.control.progress,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    match try_leaf_wire_expr(
+                        &function.term,
+                        root,
+                        self.control.budget.materialization,
+                        self.cancelled,
+                    ) {
+                        Ok(Some(leaf)) => return Ok(leaf),
+                        Ok(None) => {}
+                        Err(stop) => {
+                            return Err(LeafHalt::stop(InferenceStop::Materialization {
+                                phase,
+                                stop,
+                                progress: self.control.progress,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        let mut all_closed = true;
+        for replacement in &function.instantiations {
+            let facts = self.facts_of(replacement.source)?;
+            if facts
+                .get(replacement.root.index())
+                .is_none_or(|fact| fact.external_bound_span != 0)
+            {
+                all_closed = false;
+                break;
+            }
+        }
+        if all_closed {
+            let mut replacements = Vec::with_capacity(function.instantiations.len());
+            for replacement in &function.instantiations {
+                let term = inference_arena(self.input, &self.generated, replacement.source)?;
+                replacements.push((term, replacement.root));
+            }
+            if let Ok(outcome) = substitute_bound_telescope_subterms_with(
+                &function.term,
+                root,
+                &replacements,
+                true,
+                true,
+                self.control.budget.materialization,
+                self.cancelled,
+            ) {
+                return map_materialization(outcome, phase, self.control.progress);
+            }
+        }
+
         let mut result = map_materialization(
             copy_subterm_with(
                 &function.term,
@@ -3605,6 +5473,56 @@ impl<'a> InferenceEngine<'a> {
         }
 
         let first = function.instantiations.len() - needed;
+        if needed > 1 {
+            let mut names = Vec::with_capacity(needed);
+            for replacement in &function.instantiations[first..] {
+                self.control
+                    .poll(self.cancelled, phase, root.index())
+                    .map_err(LeafHalt::stop)?;
+                let term = inference_arena(self.input, &self.generated, replacement.source)?;
+                let Some(ExprNode::Free { name }) = term.node(replacement.root) else {
+                    break;
+                };
+                names.push(name);
+            }
+            if names.len() == needed {
+                // Exactly the same outer-to-inner free locals as binder
+                // materialization: open the active suffix in one traversal.
+                return map_materialization(
+                    open_bound_telescope_with(
+                        &result,
+                        &names,
+                        self.control.budget.materialization,
+                        self.cancelled,
+                    ),
+                    phase,
+                    self.control.progress,
+                );
+            }
+            let mut arguments = Vec::with_capacity(needed);
+            for replacement in &function.instantiations[first..] {
+                self.control
+                    .poll(self.cancelled, phase, root.index())
+                    .map_err(LeafHalt::stop)?;
+                let term = inference_arena(self.input, &self.generated, replacement.source)?;
+                arguments.push((term, replacement.root));
+            }
+            // Inference opens enclosing binders as free locals before reaching
+            // an application. Its arguments are therefore in the caller's
+            // context, outside this function's telescope. Substitute concrete
+            // and mixed arguments together instead of recopying the growing
+            // result once per consumed parameter.
+            return map_materialization(
+                instantiate_bound_telescope_with(
+                    &result,
+                    &arguments,
+                    self.control.budget.materialization,
+                    self.cancelled,
+                ),
+                phase,
+                self.control.progress,
+            );
+        }
         for replacement in function.instantiations[first..].iter().rev() {
             let replacement_term =
                 inference_arena(self.input, &self.generated, replacement.source)?;
@@ -3651,7 +5569,7 @@ impl<'a> InferenceEngine<'a> {
             )?;
             let function_type = match whnf_with(
                 &instantiated,
-                self.context.reduction(),
+                self.reduction.as_ref(),
                 self.control.budget.whnf,
                 &mut *self.cancelled,
             ) {
@@ -3673,7 +5591,7 @@ impl<'a> InferenceEngine<'a> {
                     return Err(LeafHalt::Fault(InferenceFault::Whnf { argument, fault }));
                 }
             };
-            function = FunctionState::new(function_type);
+            function = FunctionState::new(Arc::new(function_type));
         }
         if matches!(
             function.term.node(function.root),
@@ -3751,7 +5669,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn infer_only_application(
         &mut self,
-        function_type: WireExpr,
+        function_type: Arc<WireExpr>,
         arguments: &[TermReference],
     ) -> Result<WireExpr, LeafHalt> {
         let mut function = FunctionState::new(function_type);
@@ -3822,6 +5740,84 @@ impl<'a> InferenceEngine<'a> {
         ))
     }
 
+    #[inline(never)]
+    fn proof_conversion(
+        &mut self,
+        actual: &WireExpr,
+        expected: &WireExpr,
+    ) -> Result<bool, LeafHalt> {
+        if !self.allow_proof_conversion {
+            return Ok(false);
+        }
+        if self.proof_conv_context.is_none() {
+            let mut locals = self.context.locals().to_vec();
+            let reserved = self
+                .proof_conv_reserved
+                .get_or_insert_with(|| Arc::clone(&self.context.reserved_local_names));
+            for (name, type_) in &self.scoped_locals {
+                self.control
+                    .step(self.cancelled, InferencePhase::DomainComparison, 0)
+                    .map_err(LeafHalt::stop)?;
+                let binding = self.reduction.find_free_binding_ref(name);
+                if self.proof_conv_scanned_locals.insert(name.clone()) {
+                    let set = Arc::make_mut(reserved);
+                    set.insert(name.clone());
+                    collect_free_names_into(type_, set);
+                    if let Some(binding) = binding {
+                        collect_free_names_into(binding.value(), set);
+                    }
+                }
+                let local = if let Some(binding) = binding {
+                    LocalDeclaration::definition_shared(
+                        name.clone(),
+                        Arc::clone(type_),
+                        Arc::clone(binding.value_arc()),
+                    )
+                } else {
+                    LocalDeclaration::assumption_shared(name.clone(), Arc::clone(type_))
+                };
+                locals.push(local);
+            }
+            let context = self
+                .context
+                .with_shared_reduction_and_reserved(
+                    locals,
+                    Arc::new(self.reduction.as_ref().clone()),
+                    Arc::clone(reserved),
+                )
+                .map_err(|_| LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+            self.proof_conv_context = Some(context);
+        }
+        let context = self
+            .proof_conv_context
+            .as_ref()
+            .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+        let mut budget = self.control.budget;
+        budget.max_steps = budget.max_steps.saturating_sub(self.control.progress.steps);
+        match proof_conversion::proof_conversion_with_caches(
+            actual,
+            expected,
+            context,
+            self.mode,
+            budget,
+            &mut self.proof_conv_equiv,
+            &mut self.proof_conv_next_local,
+            &mut self.proof_conv_caches,
+            &mut self.constant_lookup,
+            &mut *self.cancelled,
+        ) {
+            ProofConversionOutcome::Complete { equal, polls } => {
+                self.control.progress.steps = self.control.progress.steps.saturating_add(polls);
+                Ok(equal)
+            }
+            ProofConversionOutcome::Halted(outcome) => match *outcome {
+                InferenceOutcome::Inconclusive(stop) => Err(LeafHalt::stop(stop)),
+                InferenceOutcome::InternalFault { fault, .. } => Err(LeafHalt::Fault(fault)),
+                _ => Ok(false),
+            },
+        }
+    }
+
     fn compare_domain(
         &mut self,
         argument: usize,
@@ -3833,34 +5829,106 @@ impl<'a> InferenceEngine<'a> {
             .step(self.cancelled, InferencePhase::DomainComparison, argument)
             .map_err(LeafHalt::stop)?;
         self.control.progress.defeq_queries = self.control.progress.defeq_queries.saturating_add(1);
+        if actual.alpha_eq(expected)
+            && u64::try_from(actual.nodes().len()).unwrap_or(u64::MAX)
+                <= self.control.budget.defeq.quick.max_comparisons
+            && u64::try_from(actual.levels().len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2)
+                <= self.control.budget.defeq.quick.max_level_arena_nodes
+        {
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::DefEq {
+                    argument,
+                    stop: Box::new(DefEqStop::Quick(QuickDefEqStop::Cancelled {
+                        polls: 1,
+                        completed_comparisons: 0,
+                    })),
+                    progress: self.control.progress,
+                }));
+            }
+            return Ok(());
+        }
+        let cache_fp = if conversion == ConversionMode::Ordinary {
+            let fp = proof_conversion::PairSet::fingerprint(actual, expected);
+            let remaining_steps = self
+                .control
+                .budget
+                .max_steps
+                .saturating_sub(self.control.progress.steps);
+            if self
+                .domain_conversions
+                .get(fp, actual, expected)
+                .is_some_and(|needed| remaining_steps >= needed)
+            {
+                return Ok(());
+            }
+            Some(fp)
+        } else {
+            None
+        };
+        if conversion == ConversionMode::Ordinary
+            && self.allow_proof_conversion
+            && untyped_preflight_budget(self.control.budget.defeq).1
+        {
+            let steps_before = self.control.progress.steps;
+            if self.proof_conversion(actual, expected)? {
+                if let Some(fp) = cache_fp {
+                    let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                    self.domain_conversions
+                        .insert(fp, actual, expected, steps_needed);
+                }
+                return Ok(());
+            }
+        }
         let outcome = match conversion {
-            ConversionMode::Ordinary => def_eq_with(
-                actual,
-                expected,
-                self.context.reduction(),
-                self.control.budget.defeq,
-                &mut *self.cancelled,
-            ),
+            ConversionMode::Ordinary => {
+                let current_bindings = self.reduction.free_bindings();
+                if current_bindings != self.argument_memo_bindings.as_slice() {
+                    self.argument_memo = ArgumentMemo::default();
+                    self.argument_memo_bindings.clear();
+                    self.argument_memo_bindings
+                        .extend_from_slice(current_bindings);
+                }
+                def_eq_before_typed_with_memo(
+                    actual,
+                    expected,
+                    self.reduction.as_ref(),
+                    self.control.budget.defeq,
+                    &mut self.argument_memo,
+                    &mut *self.cancelled,
+                )
+            }
             ConversionMode::EagerReduce => def_eq_eager_with(
                 actual,
                 expected,
-                self.context.reduction(),
+                self.reduction.as_ref(),
                 self.control.budget.defeq,
                 &mut *self.cancelled,
             ),
         };
         match outcome {
-            DefEqOutcome::Equal(_) => Ok(()),
+            DefEqOutcome::Equal(_) => {
+                if let Some(fp) = cache_fp {
+                    self.domain_conversions.insert(fp, actual, expected, 0);
+                    self.proof_conv_equiv
+                        .add_equiv(actual, expected, &mut || (self.cancelled)());
+                }
+                Ok(())
+            }
             DefEqOutcome::NotEqual { mismatch, .. } => Err(LeafHalt::Refused(
                 InferenceRefusal::ApplicationTypeMismatch { argument, mismatch },
             )),
             DefEqOutcome::Deferred { need, .. } => {
-                if std::env::var_os("FLN_CHECKER_TRACE").is_some() {
-                    eprintln!(
-                        "INFER_DOMAIN_DEFER arg={argument} actual={:?} expected={:?}",
-                        actual.nodes(),
-                        expected.nodes()
-                    );
+                let steps_before = self.control.progress.steps;
+                let eq = self.proof_conversion(actual, expected)?;
+                if eq {
+                    if let Some(fp) = cache_fp {
+                        let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                        self.domain_conversions
+                            .insert(fp, actual, expected, steps_needed);
+                    }
+                    return Ok(());
                 }
                 Err(LeafHalt::Deferred(
                     InferenceDeferred::ApplicationConversion { argument, need },
@@ -3873,189 +5941,433 @@ impl<'a> InferenceEngine<'a> {
                     refusal,
                 }))
             }
-            DefEqOutcome::Inconclusive(stop) => Err(LeafHalt::stop(InferenceStop::DefEq {
-                argument,
-                stop: Box::new(stop),
-                progress: self.control.progress,
-            })),
+            DefEqOutcome::Inconclusive(stop) => {
+                if stop.missing_theorem_body().is_some() {
+                    let steps_before = self.control.progress.steps;
+                    if self.proof_conversion(actual, expected)? {
+                        if let Some(fp) = cache_fp {
+                            let steps_needed =
+                                self.control.progress.steps.saturating_sub(steps_before);
+                            self.domain_conversions
+                                .insert(fp, actual, expected, steps_needed);
+                        }
+                        return Ok(());
+                    }
+                }
+                Err(LeafHalt::stop(InferenceStop::DefEq {
+                    argument,
+                    stop: Box::new(stop),
+                    progress: self.control.progress,
+                }))
+            }
             DefEqOutcome::InternalFault(fault) => {
                 Err(LeafHalt::Fault(InferenceFault::DefEq { argument, fault }))
             }
         }
     }
 
-    fn run(&mut self) -> Result<WireExpr, LeafHalt> {
-        let mut current = Some(TermReference {
-            source: ArenaSource::Input,
-            root: self.input.root(),
-        });
-        let mut inferred = None;
-
-        loop {
-            if let Some(reference) = current.take() {
-                let reference = self.materialize_reference(reference)?;
-                match dispatch_reference(
-                    self.input,
-                    &self.generated,
-                    reference,
-                    DispatchScope {
-                        context: self.context,
-                        scoped_locals: &self.scoped_locals,
-                        mode: self.mode,
-                    },
-                    self.control,
-                    self.cancelled,
-                )? {
-                    Dispatch::Type(type_) => inferred = Some(type_),
-                    Dispatch::Application { head, arguments } => {
-                        self.continuations
-                            .push(Continuation::ApplicationHead { arguments });
-                        current = Some(head);
-                    }
-                    Dispatch::Lambda { binders, body } => {
-                        let state = Box::new(TelescopeState {
-                            kind: TelescopeKind::Lambda,
-                            sources: binders,
-                            body,
-                            binders: Vec::new(),
-                            domain_sorts: Vec::new(),
-                            next: 0,
-                        });
-                        let TelescopeSchedule::Query {
-                            continuation,
-                            reference,
-                        } = self.schedule_telescope(state)?;
-                        self.continuations.push(continuation);
-                        current = Some(reference);
-                    }
-                    Dispatch::Forall { binders, body } => {
-                        let state = Box::new(TelescopeState {
-                            kind: TelescopeKind::Forall,
-                            sources: binders,
-                            body,
-                            binders: Vec::new(),
-                            domain_sorts: Vec::new(),
-                            next: 0,
-                        });
-                        let TelescopeSchedule::Query {
-                            continuation,
-                            reference,
-                        } = self.schedule_telescope(state)?;
-                        self.continuations.push(continuation);
-                        current = Some(reference);
-                    }
-                    Dispatch::Let { binders, body } => {
-                        current = Some(self.begin_let(binders, body)?);
-                    }
-                    Dispatch::Projection { state } => {
-                        let scrutinee = state.scrutinee;
-                        self.continuations
-                            .push(Continuation::ProjectionScrutinee { state });
-                        current = Some(scrutinee);
-                    }
+    fn facts_of(&mut self, source: ArenaSource) -> Result<Arc<Vec<TermFacts>>, LeafHalt> {
+        if let Some(facts) = self.arena_facts.get(&source) {
+            return Ok(Arc::clone(facts));
+        }
+        let arena = inference_arena(self.input, &self.generated, source)?;
+        let facts =
+            match inspect_nodes_with(arena, self.control.budget.inspection, &mut *self.cancelled) {
+                TermOutcome::Complete(facts) => Arc::new(facts),
+                TermOutcome::Inconclusive(stop) => {
+                    return Err(LeafHalt::stop(InferenceStop::Inspection {
+                        stop,
+                        progress: self.control.progress,
+                    }));
                 }
-                continue;
-            }
-
-            let value = inferred
-                .take()
-                .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
-            let Some(continuation) = self.continuations.pop() else {
-                return Ok(value);
+                TermOutcome::InternalFault(fault) => {
+                    return Err(LeafHalt::Fault(InferenceFault::Inspection(fault)));
+                }
             };
-            match continuation {
-                Continuation::ApplicationHead { arguments } => {
-                    if self.mode == InferenceMode::InferOnly {
-                        inferred = Some(self.infer_only_application(value, &arguments)?);
-                    } else {
-                        let (continuation, argument) = self.schedule_checking_argument(
-                            FunctionState::new(value),
-                            arguments,
-                            0,
-                        )?;
-                        self.continuations.push(continuation);
-                        current = Some(argument);
-                    }
+        self.arena_facts.insert(source, Arc::clone(&facts));
+        Ok(facts)
+    }
+
+    fn hashes_of(&mut self, source: ArenaSource) -> Result<Arc<Vec<u64>>, LeafHalt> {
+        if let Some(hashes) = self.arena_hashes.get(&source) {
+            return Ok(Arc::clone(hashes));
+        }
+        let _ = self.facts_of(source)?;
+        let arena = inference_arena(self.input, &self.generated, source)?;
+        let hashes = Arc::new(compute_arena_structural_hashes(arena)?);
+        self.arena_hashes.insert(source, Arc::clone(&hashes));
+        Ok(hashes)
+    }
+
+    #[inline(never)]
+    fn lookup_structural_inferred(
+        &mut self,
+        reference: TermReference,
+        facts: &[TermFacts],
+    ) -> Result<Option<Arc<WireExpr>>, LeafHalt> {
+        if self.structural_inferred.is_empty() {
+            return Ok(None);
+        }
+        let root_idx = reference.root.index();
+        if facts
+            .get(root_idx)
+            .is_none_or(|fact| fact.external_bound_span != 0)
+        {
+            return Ok(None);
+        }
+        let is_compound = {
+            let arena = inference_arena(self.input, &self.generated, reference.source)?;
+            is_compound_expr_node(arena.node(reference.root))
+        };
+        if !is_compound {
+            return Ok(None);
+        }
+        let hashes = self.hashes_of(reference.source)?;
+        let Some(&hash) = hashes.get(root_idx) else {
+            return Ok(None);
+        };
+        let remaining_steps = self
+            .control
+            .budget
+            .max_steps
+            .saturating_sub(self.control.progress.steps);
+        let checking = self.mode.is_checking();
+        let progress = self.control.progress;
+        let arena_a = inference_arena(self.input, &self.generated, reference.source)?;
+        let tables = [
+            &self.structural_inferred.heavy,
+            &self.structural_inferred.fast_current,
+            &self.structural_inferred.fast_previous,
+        ];
+        for table in tables {
+            let Some(bucket) = table.buckets.get(&hash).map(StructuralBucket::as_slice) else {
+                continue;
+            };
+            for &(cached_ref, cached_checking, ref cached_ty, steps_needed) in bucket {
+                if cached_checking != checking || remaining_steps < steps_needed {
+                    continue;
                 }
-                Continuation::ApplicationArgument {
-                    arguments,
-                    index,
-                    mut function,
-                    domain,
-                    argument,
-                    conversion,
-                } => {
-                    self.compare_domain(index, conversion, &value, &domain)?;
-                    let (_, body) = Self::pi_parts(&function)?;
-                    function.root = body;
-                    function.instantiations.push(argument);
-                    let next = index.saturating_add(1);
-                    if next == arguments.len() {
-                        inferred = Some(self.materialize_function_subterm(
-                            &function,
-                            function.root,
-                            InferencePhase::Codomain,
-                        )?);
-                    } else {
-                        let (continuation, argument) =
-                            self.schedule_checking_argument(function, arguments, next)?;
-                        self.continuations.push(continuation);
-                        current = Some(argument);
+                let (arena_b, hashes_b): (&WireExpr, &[u64]) = match cached_ref.source {
+                    ArenaSource::Input => {
+                        let Some(hashes_b) = self.arena_hashes.get(&ArenaSource::Input) else {
+                            continue;
+                        };
+                        (self.input, hashes_b.as_slice())
                     }
-                }
-                Continuation::TelescopeDomain {
-                    mut state,
-                    domain,
-                    local_name,
-                    local_reference,
-                } => {
-                    match state.kind {
-                        TelescopeKind::Lambda => {
-                            self.ensure_sort(
-                                InferenceSortSite::LambdaBinder { binder: state.next },
-                                &value,
-                                false,
-                            )?;
+                    ArenaSource::Generated(generation) => {
+                        if let Some((arena, hashes)) = table.retained_arenas.get(&generation) {
+                            (arena.as_ref(), hashes.as_slice())
+                        } else {
+                            let Some(Some(arena)) = self.generated.get(generation) else {
+                                continue;
+                            };
+                            let Some(hashes_b) = self.arena_hashes.get(&cached_ref.source) else {
+                                continue;
+                            };
+                            (arena.as_ref(), hashes_b.as_slice())
                         }
-                        TelescopeKind::Forall => {
-                            let sort = self
-                                .ensure_sort(
-                                    InferenceSortSite::ForallBinder { binder: state.next },
-                                    &value,
-                                    true,
-                                )?
-                                .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
-                            state.domain_sorts.push(sort);
-                        }
                     }
-                    self.install_telescope_binder(&mut state, domain, local_name, local_reference)?;
-                    let TelescopeSchedule::Query {
-                        continuation,
-                        reference,
-                    } = self.schedule_telescope(state)?;
-                    self.continuations.push(continuation);
-                    current = Some(reference);
-                }
-                Continuation::TelescopeBody { state } => {
-                    inferred = Some(match state.kind {
-                        TelescopeKind::Lambda => self.complete_lambda(*state, value)?,
-                        TelescopeKind::Forall => self.complete_forall(*state, &value)?,
-                    });
-                }
-                Continuation::LetDeclaredType { state } => {
-                    current = Some(self.after_let_declared_type(state, &value)?);
-                }
-                Continuation::LetValue { state } => {
-                    current = Some(self.after_let_value(state, &value)?);
-                }
-                Continuation::LetBody { state } => {
-                    inferred = Some(self.complete_let(*state, value)?);
-                }
-                Continuation::ProjectionScrutinee { state } => {
-                    inferred = Some(self.complete_projection(*state, &value)?);
+                };
+                if subterms_structurally_equal_and_in_scope(
+                    arena_a,
+                    facts,
+                    &hashes,
+                    reference.root,
+                    arena_b,
+                    hashes_b,
+                    cached_ref.root,
+                    &self.scoped_locals,
+                    self.context,
+                    &mut *self.cancelled,
+                    progress,
+                )? {
+                    return Ok(Some(Arc::clone(cached_ty)));
                 }
             }
         }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn record_structural_inferred(
+        &mut self,
+        reference: TermReference,
+        value: &Arc<WireExpr>,
+        steps_needed: u64,
+    ) -> Result<(), LeafHalt> {
+        let (is_compound, is_binder) = {
+            let arena = inference_arena(self.input, &self.generated, reference.source)?;
+            let node = arena.node(reference.root);
+            (
+                is_compound_expr_node(node),
+                matches!(
+                    node,
+                    Some(ExprNode::Lambda { .. } | ExprNode::Forall { .. } | ExprNode::Let { .. })
+                ),
+            )
+        };
+        if !is_compound {
+            return Ok(());
+        }
+        let facts = self.facts_of(reference.source)?;
+        if facts
+            .get(reference.root.index())
+            .is_none_or(|fact| fact.external_bound_span != 0)
+        {
+            return Ok(());
+        }
+        let hashes = self.hashes_of(reference.source)?;
+        if let Some(&hash) = hashes.get(reference.root.index()) {
+            let generated_arena = match reference.source {
+                ArenaSource::Input => None,
+                ArenaSource::Generated(generation) => self
+                    .generated
+                    .get(generation)
+                    .and_then(Option::as_ref)
+                    .map(|arena| (generation, Arc::clone(arena), Arc::clone(&hashes))),
+            };
+            self.structural_inferred.insert(
+                hash,
+                reference,
+                self.mode.is_checking(),
+                Arc::clone(value),
+                steps_needed,
+                is_binder,
+                generated_arena,
+            );
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<WireExpr, LeafHalt> {
+        let mut advance = Advance::Query(TermReference {
+            source: ArenaSource::Input,
+            root: self.input.root(),
+        });
+        // Each step runs out of line, so the frame live beneath a rule
+        // (`complete_forall`, `ensure_sort`, ...) is that step's alone. As one
+        // loop the worklist held about 19 KiB unoptimized, and the 64 KiB stack
+        // tests reach whnf and materialization through it.
+        loop {
+            advance = match advance {
+                Advance::Query(reference) => self.begin(reference)?,
+                Advance::Inferred(value) => {
+                    let Some(continuation) = self.continuations.pop() else {
+                        return Ok(Arc::unwrap_or_clone(value));
+                    };
+                    self.resume(continuation, value)?
+                }
+            };
+        }
+    }
+
+    /// Infer `reference` directly, or schedule the subterm it needs first.
+    #[inline(never)]
+    fn begin(&mut self, reference: TermReference) -> Result<Advance, LeafHalt> {
+        let canonical = self.canonical_origin(reference);
+        let checking = self.mode.is_checking();
+        if let Some(type_) = self.inferred_types.get(canonical, checking) {
+            return Ok(Advance::Inferred(Arc::clone(type_)));
+        }
+        let facts = self.facts_of(reference.source)?;
+        if let Some(cached) = self.lookup_structural_inferred(reference, &facts)? {
+            self.inferred_types
+                .insert(canonical, checking, Arc::clone(&cached));
+            return Ok(Advance::Inferred(cached));
+        }
+        self.continuations.push(Continuation::Record {
+            reference: canonical,
+            steps_before: self.control.progress.steps,
+        });
+        let dispatched = dispatch_reference(
+            self.input,
+            &self.generated,
+            reference,
+            &facts,
+            DispatchScope {
+                context: self.context,
+                scoped_locals: &self.scoped_locals,
+                mode: self.mode,
+            },
+            &mut self.const_type_cache,
+            &mut self.constant_lookup,
+            self.control,
+            self.cancelled,
+        )?;
+        Ok(match dispatched {
+            Dispatch::Type(type_) => Advance::Inferred(Arc::new(type_)),
+            Dispatch::Application { head, arguments } => {
+                self.continuations
+                    .push(Continuation::ApplicationHead { arguments });
+                Advance::Query(head)
+            }
+            Dispatch::Lambda { binders, body } => {
+                let state = Box::new(TelescopeState {
+                    kind: TelescopeKind::Lambda,
+                    sources: binders,
+                    body,
+                    binders: Vec::new(),
+                    domain_sorts: Vec::new(),
+                    next: 0,
+                    gen_mark: self.generated.len(),
+                });
+                let TelescopeSchedule::Query {
+                    continuation,
+                    reference,
+                } = self.schedule_telescope(state)?;
+                self.continuations.push(continuation);
+                Advance::Query(reference)
+            }
+            Dispatch::Forall { binders, body } => {
+                let state = Box::new(TelescopeState {
+                    kind: TelescopeKind::Forall,
+                    sources: binders,
+                    body,
+                    binders: Vec::new(),
+                    domain_sorts: Vec::new(),
+                    next: 0,
+                    gen_mark: self.generated.len(),
+                });
+                let TelescopeSchedule::Query {
+                    continuation,
+                    reference,
+                } = self.schedule_telescope(state)?;
+                self.continuations.push(continuation);
+                Advance::Query(reference)
+            }
+            Dispatch::Let { binders, body } => Advance::Query(self.begin_let(binders, body)?),
+            Dispatch::Projection { state } => {
+                let scrutinee = state.scrutinee;
+                self.continuations
+                    .push(Continuation::ProjectionScrutinee { state });
+                Advance::Query(scrutinee)
+            }
+        })
+    }
+
+    /// Hand `value`, the type just inferred, to the continuation waiting on it.
+    #[inline(never)]
+    fn resume(
+        &mut self,
+        continuation: Continuation,
+        value: Arc<WireExpr>,
+    ) -> Result<Advance, LeafHalt> {
+        Ok(match continuation {
+            Continuation::Record {
+                reference,
+                steps_before,
+            } => {
+                let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                self.inferred_types
+                    .insert(reference, self.mode.is_checking(), Arc::clone(&value));
+                self.record_structural_inferred(reference, &value, steps_needed)?;
+                Advance::Inferred(value)
+            }
+            Continuation::ApplicationHead { arguments } => {
+                if self.mode == InferenceMode::InferOnly {
+                    Advance::Inferred(Arc::new(self.infer_only_application(value, &arguments)?))
+                } else {
+                    let (continuation, argument) =
+                        self.schedule_checking_argument(FunctionState::new(value), arguments, 0)?;
+                    self.continuations.push(continuation);
+                    Advance::Query(argument)
+                }
+            }
+            Continuation::ApplicationArgument {
+                arguments,
+                index,
+                mut function,
+                domain,
+                argument,
+                conversion,
+            } => {
+                self.compare_domain(index, conversion, &value, &domain)?;
+                let (_, body) = Self::pi_parts(&function)?;
+                function.root = body;
+                function.instantiations.push(argument);
+                let next = index.saturating_add(1);
+                if next == arguments.len() {
+                    Advance::Inferred(Arc::new(self.materialize_function_subterm(
+                        &function,
+                        function.root,
+                        InferencePhase::Codomain,
+                    )?))
+                } else {
+                    let (continuation, argument) =
+                        self.schedule_checking_argument(function, arguments, next)?;
+                    self.continuations.push(continuation);
+                    Advance::Query(argument)
+                }
+            }
+            Continuation::TelescopeDomain {
+                mut state,
+                domain,
+                local_name,
+            } => {
+                self.in_flight_assumptions.remove(&local_name);
+                match state.kind {
+                    TelescopeKind::Lambda => {
+                        self.ensure_sort(
+                            InferenceSortSite::LambdaBinder { binder: state.next },
+                            &value,
+                            false,
+                        )?;
+                    }
+                    TelescopeKind::Forall => {
+                        let sort = self
+                            .ensure_sort(
+                                InferenceSortSite::ForallBinder { binder: state.next },
+                                &value,
+                                true,
+                            )?
+                            .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+                        state.domain_sorts.push(sort);
+                    }
+                }
+                self.install_telescope_binder(&mut state, domain, local_name)?;
+                let TelescopeSchedule::Query {
+                    continuation,
+                    reference,
+                } = self.schedule_telescope(state)?;
+                self.continuations.push(continuation);
+                Advance::Query(reference)
+            }
+            Continuation::TelescopeBody { state } => {
+                Advance::Inferred(Arc::new(match state.kind {
+                    TelescopeKind::Lambda => {
+                        self.complete_lambda(*state, Arc::unwrap_or_clone(value))?
+                    }
+                    TelescopeKind::Forall => self.complete_forall(*state, &value)?,
+                }))
+            }
+            Continuation::LetDeclaredType { state } => {
+                Advance::Query(self.after_let_declared_type(state, &value)?)
+            }
+            Continuation::LetValue { state } => {
+                Advance::Query(self.after_let_value(state, &value)?)
+            }
+            Continuation::LetBody { state } => Advance::Inferred(Arc::new(
+                self.complete_let(*state, Arc::unwrap_or_clone(value))?,
+            )),
+            Continuation::ProjectionScrutinee { state } => {
+                self.complete_projection(*state, &value)?
+            }
+            Continuation::ProjectionSort(pending) => {
+                let (telescope, enclosing_mode) = *pending;
+                self.mode = enclosing_mode;
+                let from_prop = self.is_projection_prop_sort(&value)?;
+                self.finish_projection(telescope, from_prop)?
+            }
+            Continuation::ProjectionFieldSort { checks, field } => {
+                if !self.is_projection_prop_sort(&value)? {
+                    return Err(LeafHalt::Refused(InferenceRefusal::ProjectionFromProp {
+                        structure: checks.structure,
+                        field,
+                    }));
+                }
+                self.next_projection_domain(checks)
+            }
+        })
     }
 }
 
@@ -4075,26 +6387,89 @@ pub fn infer_with(
     budget: InferenceBudget,
     mut cancelled: impl FnMut() -> bool,
 ) -> InferenceOutcome {
+    infer_policy(term, context, mode, budget, true, &mut cancelled)
+}
+
+pub(super) fn infer_without_proof_conversion(
+    term: &WireExpr,
+    context: &InferenceContext,
+    mode: InferenceMode,
+    budget: InferenceBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> InferenceOutcome {
+    infer_policy(term, context, mode, budget, false, cancelled)
+}
+
+fn infer_policy(
+    term: &WireExpr,
+    context: &InferenceContext,
+    mode: InferenceMode,
+    budget: InferenceBudget,
+    allow_proof_conversion: bool,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> InferenceOutcome {
     let mut control = Control::new(budget);
-    let result = InferenceEngine {
+    let max_equiv_nodes = control.budget.max_proof_conversion_memo_nodes;
+    let mut engine = Box::new(InferenceEngine {
+        allow_proof_conversion,
+        reduction: Cow::Borrowed(context.reduction()),
         input: term,
         context,
         mode,
         control: &mut control,
-        cancelled: &mut cancelled,
+        cancelled,
         generated: Vec::new(),
+        generated_origins: Vec::new(),
+        live_generated_nodes: 0,
         scoped_locals: BTreeMap::new(),
+        in_flight_assumptions: crate::whnf::memo::FastHashSet::default(),
+        assumption_pool: AssumptionPool::default(),
+        closed_domains: crate::whnf::memo::FastHashMap::default(),
+        closed_domains_nodes: 0,
         reserved_names: None,
         next_local_identity: 0,
         continuations: Vec::new(),
-    }
-    .run();
+        arena_facts: crate::whnf::memo::FastHashMap::default(),
+        arena_hashes: crate::whnf::memo::FastHashMap::default(),
+        inferred_types: BoundedInferredTypes::default(),
+        structural_inferred: StructuralInferredCache::default(),
+        domain_conversions: proof_conversion::DomainEqualityCache::default(),
+        proof_conv_equiv: proof_conversion::EquivManager::new(max_equiv_nodes),
+        proof_conv_next_local: 0,
+        proof_conv_caches: proof_conversion::ProofConvCaches::default(),
+        argument_memo: ArgumentMemo::default(),
+        argument_memo_bindings: Vec::new(),
+        const_type_cache: ConstInstCache::default(),
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
+        proof_conv_context: None,
+        proof_conv_reserved: None,
+        proof_conv_scanned_locals: crate::whnf::memo::FastHashSet::default(),
+    });
+    let result = engine.run();
     finish(result, control.progress)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telescope_opening_borrows_only_the_reachable_binders() {
+        let binders: Vec<_> = (0..50_000).collect();
+        for needed in [0, 1, 3, 50_000] {
+            let active = active_telescope_binders(&binders, needed).unwrap();
+            let start = binders.len() - needed as usize;
+            assert!(std::ptr::eq(active, &binders[start..]));
+            assert_eq!(active.first().copied(), (needed > 0).then_some(start));
+            assert_eq!(active.last().copied(), (needed > 0).then_some(49_999));
+        }
+        assert!(matches!(
+            active_telescope_binders(&binders, 50_001),
+            Err(InferenceFault::LooseBoundVariables {
+                external_bound_span: 50_001
+            })
+        ));
+    }
 
     #[test]
     fn private_missing_root_is_an_internal_fault() {
@@ -4125,7 +6500,7 @@ mod tests {
         let broken = WireExpr::from_parts(
             vec![
                 ExprNode::NatLiteral {
-                    limbs_le: Vec::new(),
+                    limbs_le: crate::wire::SmallLimbs::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: WireName::default(),
@@ -4228,6 +6603,62 @@ mod tests {
     }
 
     #[test]
+    fn reserved_local_names_tracks_bindings_incrementally_without_rewalking_context() {
+        let zero = LevelId::from_index(0).expect("zero level index");
+        let sort0 = WireExpr::from_parts(
+            vec![ExprNode::Sort { level: zero }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let mut locals = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..64u64 {
+            let name = WireName::from_parts(vec![
+                NamePart::Text("local".to_owned()),
+                NamePart::Numeric {
+                    value: i,
+                    overflowed: false,
+                },
+            ]);
+            expected.push(name.clone());
+            locals.push(LocalDeclaration::assumption(name, sort0.clone()));
+        }
+        let context = InferenceContext::new(locals, Vec::new(), ConstantEnvironment::empty())
+            .expect("valid local context");
+        assert_eq!(context.reserved_local_names.len(), 64);
+        for name in &expected {
+            assert!(context.has_reserved_local_name(name));
+        }
+        // Inferring a small binder expression inside a large local context must
+        // not re-walk all 64 prior local declarations to reserve names.
+        let one = LevelId::from_index(1).expect("one level index");
+        let domain = ExprId::from_index(0).expect("domain");
+        let body = ExprId::from_index(1).expect("body");
+        let root = ExprId::from_index(2).expect("root");
+        let lam = WireExpr::from_parts(
+            vec![
+                ExprNode::Sort { level: zero },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: WireName::default(),
+                    binder_type: domain,
+                    body,
+                    style: BinderStyle::Default,
+                },
+            ],
+            vec![LevelNode::Zero, LevelNode::Succ(zero)],
+            root,
+        );
+        let _ = one;
+        let mut budget = InferenceBudget::unlimited();
+        budget.max_steps = 32;
+        assert!(matches!(
+            infer(&lam, &context, InferenceMode::InferOnly, budget),
+            InferenceOutcome::Complete(_)
+        ));
+    }
+
+    #[test]
     fn private_lambda_compacts_shared_level_dependencies_in_dependency_order() {
         let zero = LevelId::from_index(0).expect("zero level index exists");
         let one = LevelId::from_index(1).expect("one level index exists");
@@ -4269,6 +6700,723 @@ mod tests {
                 },
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn structural_inferred_cache_deduplicates_opened_subterms_across_depths() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, EnvironmentBudget, EnvironmentOutcome,
+        };
+        let env_entries = vec![
+            ConstantEntry::new(
+                WireName::from_parts(vec![NamePart::Text("A".into())]),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    WireExpr::from_parts(
+                        vec![ExprNode::Sort {
+                            level: LevelId::ZERO,
+                        }],
+                        vec![LevelNode::Zero],
+                        ExprId::ZERO,
+                    ),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                WireName::from_parts(vec![NamePart::Text("f".into())]),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    WireExpr::from_parts(
+                        vec![
+                            ExprNode::Constant {
+                                name: WireName::from_parts(vec![NamePart::Text("A".into())]),
+                                levels: crate::wire::SmallLevels::new(),
+                            },
+                            ExprNode::Forall {
+                                binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                                binder_type: ExprId::ZERO,
+                                body: ExprId::ZERO,
+                                style: BinderStyle::Default,
+                            },
+                        ],
+                        Vec::new(),
+                        ExprId::from_index(1).expect("id 1"),
+                    ),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                WireName::from_parts(vec![NamePart::Text("pair".into())]),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    WireExpr::from_parts(
+                        vec![
+                            ExprNode::Constant {
+                                name: WireName::from_parts(vec![NamePart::Text("A".into())]),
+                                levels: crate::wire::SmallLevels::new(),
+                            },
+                            ExprNode::Forall {
+                                binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+                                binder_type: ExprId::ZERO,
+                                body: ExprId::ZERO,
+                                style: BinderStyle::Default,
+                            },
+                            ExprNode::Forall {
+                                binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                                binder_type: ExprId::ZERO,
+                                body: ExprId::from_index(1).expect("id 1"),
+                                style: BinderStyle::Default,
+                            },
+                        ],
+                        Vec::new(),
+                        ExprId::from_index(2).expect("id 2"),
+                    ),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+        ];
+        let EnvironmentOutcome::Complete { environment, .. } =
+            ConstantEnvironment::build(env_entries, EnvironmentBudget::unlimited())
+        else {
+            panic!("test environment must build");
+        };
+        let context = InferenceContext::empty(environment);
+
+        // `fun (x : A) => pair (f (f (f x))) ((fun (_ : A) => f (f (f x))) x)`
+        // The two `f (f (f x))` subterms have different de Bruijn indices (`bvar 0`
+        // vs `bvar 1`) in the input arena, so they cannot share a `TermReference`,
+        // yet once opened to the same `_fln_checker_local.0` they are structurally
+        // identical and must hit the structural cache.
+        let id = |n: usize| ExprId::from_index(n).expect("small id");
+        let a_name = WireName::from_parts(vec![NamePart::Text("A".into())]);
+        let f_name = WireName::from_parts(vec![NamePart::Text("f".into())]);
+        let pair_name = WireName::from_parts(vec![NamePart::Text("pair".into())]);
+        let mut nodes = vec![
+            ExprNode::Constant {
+                name: a_name.clone(),
+                levels: crate::wire::SmallLevels::new(),
+            }, // 0: A
+            ExprNode::Constant {
+                name: f_name.clone(),
+                levels: crate::wire::SmallLevels::new(),
+            }, // 1: f
+            ExprNode::Constant {
+                name: pair_name,
+                levels: crate::wire::SmallLevels::new(),
+            }, // 2: pair
+            ExprNode::Bound { index: 0 }, // 3: bvar 0
+            ExprNode::Bound { index: 1 }, // 4: bvar 1
+        ];
+        // Build chain of 12 `f` applications around bvar 0 (depth 0)
+        let mut cur0 = id(3);
+        for _ in 0..12 {
+            let next = nodes.len();
+            nodes.push(ExprNode::Apply {
+                function: id(1),
+                argument: cur0,
+            });
+            cur0 = id(next);
+        }
+        // Build identical chain of 12 `f` applications around bvar 1 (depth 1)
+        let mut cur1 = id(4);
+        for _ in 0..12 {
+            let next = nodes.len();
+            nodes.push(ExprNode::Apply {
+                function: id(1),
+                argument: cur1,
+            });
+            cur1 = id(next);
+        }
+        let inner_lam = id(nodes.len());
+        nodes.push(ExprNode::Lambda {
+            binder_name: WireName::from_parts(vec![NamePart::Text("_".into())]),
+            binder_type: id(0),
+            body: cur1,
+            style: BinderStyle::Default,
+        });
+        let inner_app = id(nodes.len());
+        nodes.push(ExprNode::Apply {
+            function: inner_lam,
+            argument: id(3),
+        });
+        let p1 = id(nodes.len());
+        nodes.push(ExprNode::Apply {
+            function: id(2),
+            argument: cur0,
+        });
+        let p2 = id(nodes.len());
+        nodes.push(ExprNode::Apply {
+            function: p1,
+            argument: inner_app,
+        });
+        let root = id(nodes.len());
+        nodes.push(ExprNode::Lambda {
+            binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+            binder_type: id(0),
+            body: p2,
+            style: BinderStyle::Default,
+        });
+        let term = WireExpr::from_parts(nodes, Vec::new(), root);
+        let outcome = infer(
+            &term,
+            &context,
+            InferenceMode::Checking {
+                declaration_safety: DefinitionSafety::Safe,
+            },
+            InferenceBudget::unlimited(),
+        );
+        let InferenceOutcome::Complete(result) = outcome else {
+            panic!("expected complete inference: {outcome:?}");
+        };
+        // Only the first 12-deep `f` chain plus the 3 outer applications (pair, pair _, inner_lam x)
+        // should charge application arguments — the second 12-deep `f` chain hits structurally.
+        assert!(
+            result.progress.application_arguments < 20,
+            "second opened f-chain should hit structural cache; observed {} application_arguments",
+            result.progress.application_arguments
+        );
+    }
+
+    #[test]
+    fn structural_cache_respects_binder_metadata_and_tight_step_budgets() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, EnvironmentBudget, EnvironmentOutcome,
+        };
+        let a_name = WireName::from_parts(vec![NamePart::Text("A".into())]);
+        let env_entries = vec![ConstantEntry::new(
+            a_name.clone(),
+            ConstantDeclaration::header(
+                Vec::new(),
+                WireExpr::from_parts(
+                    vec![ExprNode::Sort {
+                        level: LevelId::ZERO,
+                    }],
+                    vec![LevelNode::Zero],
+                    ExprId::ZERO,
+                ),
+                ConstantKind::Axiom,
+                ConstantSafety::Safe,
+            ),
+        )];
+        let EnvironmentOutcome::Complete { environment, .. } =
+            ConstantEnvironment::build(env_entries, EnvironmentBudget::unlimited())
+        else {
+            panic!("test environment must build");
+        };
+        let context = InferenceContext::empty(environment);
+
+        // Two lambdas with distinct binder names (`x` vs `y`) must infer distinct
+        // `Forall` binder names and must not alias in the structural cache.
+        let id = |n: usize| ExprId::from_index(n).expect("small id");
+        let term_x = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                    binder_type: id(0),
+                    body: id(1),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(2),
+        );
+        let term_y = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name,
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+                    binder_type: id(0),
+                    body: id(1),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(2),
+        );
+        let Ok(hx) = compute_arena_structural_hashes(&term_x) else {
+            panic!("hashes x failed");
+        };
+        let Ok(hy) = compute_arena_structural_hashes(&term_y) else {
+            panic!("hashes y failed");
+        };
+        assert_ne!(hx[2], hy[2], "distinct binder names must hash differently");
+        let fx = match inspect_nodes_with(&term_x, TermBudget::unlimited(), &mut || false) {
+            TermOutcome::Complete(f) => f,
+            other => panic!("inspect x: {other:?}"),
+        };
+        let Ok(eq) = subterms_structurally_equal_and_in_scope(
+            &term_x,
+            &fx,
+            &hx,
+            id(2),
+            &term_y,
+            &hy,
+            id(2),
+            &BTreeMap::new(),
+            &context,
+            &mut || false,
+            InferenceProgress::default(),
+        ) else {
+            panic!("structural eq failed");
+        };
+        assert!(
+            !eq,
+            "distinct binder names must not compare structurally equal"
+        );
+    }
+
+    #[test]
+    fn assumption_pool_reuses_sibling_locals_and_isolates_nested_and_let_binders() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, EnvironmentBudget, EnvironmentOutcome,
+        };
+        let a_name = WireName::from_parts(vec![NamePart::Text("A".into())]);
+        let f_name = WireName::from_parts(vec![NamePart::Text("f".into())]);
+        let pair_fn_name = WireName::from_parts(vec![NamePart::Text("pairFn".into())]);
+        let pair_a_name = WireName::from_parts(vec![NamePart::Text("pairA".into())]);
+        let a1_name = WireName::from_parts(vec![NamePart::Text("a1".into())]);
+        let a2_name = WireName::from_parts(vec![NamePart::Text("a2".into())]);
+        let id = |n: usize| ExprId::from_index(n).expect("small id");
+        let sort0 = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let a_const = WireExpr::from_parts(
+            vec![ExprNode::Constant {
+                name: a_name.clone(),
+                levels: crate::wire::SmallLevels::new(),
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        // A -> A
+        let a_to_a = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                    binder_type: id(0),
+                    body: id(0),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(1),
+        );
+        // (A -> A) -> (A -> A) -> A
+        let pair_fn_ty = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                    binder_type: id(0),
+                    body: id(0),
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("g".into())]),
+                    binder_type: id(1),
+                    body: id(0),
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("h".into())]),
+                    binder_type: id(1),
+                    body: id(2),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        // A -> A -> A
+        let pair_a_ty = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+                    binder_type: id(0),
+                    body: id(0),
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                    binder_type: id(0),
+                    body: id(1),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(2),
+        );
+        let env_entries = vec![
+            ConstantEntry::new(
+                a_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort0,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                f_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    a_to_a,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                pair_fn_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    pair_fn_ty,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                pair_a_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    pair_a_ty,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                a1_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    a_const.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                a2_name.clone(),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    a_const,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+        ];
+        let EnvironmentOutcome::Complete { environment, .. } =
+            ConstantEnvironment::build(env_entries, EnvironmentBudget::unlimited())
+        else {
+            panic!("test environment must build");
+        };
+        let context = InferenceContext::empty(environment);
+
+        // 1. Sibling lambdas over the same domain `A`:
+        //    `pairFn (fun (x : A) => f^15 x) (fun (y : A) => f^15 y)`
+        //    The second sibling reuses the pooled assumption local name for `A`,
+        //    so its opened 15-deep `f` chain hits `StructuralInferredCache` instead
+        //    of paying another 15 application-argument checks.
+        let mut nodes = vec![
+            ExprNode::Constant {
+                name: a_name.clone(),
+                levels: crate::wire::SmallLevels::new(),
+            }, // 0: A
+            ExprNode::Constant {
+                name: f_name.clone(),
+                levels: crate::wire::SmallLevels::new(),
+            }, // 1: f
+            ExprNode::Constant {
+                name: pair_fn_name,
+                levels: crate::wire::SmallLevels::new(),
+            }, // 2: pairFn
+            ExprNode::Bound { index: 0 }, // 3: bvar 0
+        ];
+        let mut chain1 = id(3);
+        for _ in 0..15 {
+            let next = nodes.len();
+            nodes.push(ExprNode::Apply {
+                function: id(1),
+                argument: chain1,
+            });
+            chain1 = id(next);
+        }
+        let mut chain2 = id(3);
+        for _ in 0..15 {
+            let next = nodes.len();
+            nodes.push(ExprNode::Apply {
+                function: id(1),
+                argument: chain2,
+            });
+            chain2 = id(next);
+        }
+        let lam1 = id(nodes.len());
+        nodes.push(ExprNode::Lambda {
+            binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+            binder_type: id(0),
+            body: chain1,
+            style: BinderStyle::Default,
+        });
+        let lam2 = id(nodes.len());
+        nodes.push(ExprNode::Lambda {
+            binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+            binder_type: id(0),
+            body: chain2,
+            style: BinderStyle::Default,
+        });
+        let app1 = id(nodes.len());
+        nodes.push(ExprNode::Apply {
+            function: id(2),
+            argument: lam1,
+        });
+        let root = id(nodes.len());
+        nodes.push(ExprNode::Apply {
+            function: app1,
+            argument: lam2,
+        });
+        let sibling_term = WireExpr::from_parts(nodes, Vec::new(), root);
+        let InferenceOutcome::Complete(res) = infer(
+            &sibling_term,
+            &context,
+            InferenceMode::Checking {
+                declaration_safety: DefinitionSafety::Safe,
+            },
+            InferenceBudget::unlimited(),
+        ) else {
+            panic!("sibling lambdas must infer cleanly");
+        };
+        assert!(
+            res.progress.application_arguments < 20,
+            "second sibling lambda must reuse pooled local and hit structural cache; observed {} args",
+            res.progress.application_arguments
+        );
+        assert_eq!(
+            res.progress.local_identity_candidates, 2,
+            "both sibling binders must still charge local_identity_candidates"
+        );
+
+        // 2. Nested lambdas with the same domain `A` must NOT collide:
+        //    `fun (x : A) => fun (y : A) => pairA x y`
+        let nested_term = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 0: A
+                ExprNode::Constant {
+                    name: pair_a_name.clone(),
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 1: pairA
+                ExprNode::Bound { index: 1 }, // 2: x
+                ExprNode::Bound { index: 0 }, // 3: y
+                ExprNode::Apply {
+                    function: id(1),
+                    argument: id(2),
+                }, // 4: pairA x
+                ExprNode::Apply {
+                    function: id(4),
+                    argument: id(3),
+                }, // 5: pairA x y
+                ExprNode::Lambda {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+                    binder_type: id(0),
+                    body: id(5),
+                    style: BinderStyle::Default,
+                }, // 6
+                ExprNode::Lambda {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
+                    binder_type: id(0),
+                    body: id(6),
+                    style: BinderStyle::Default,
+                }, // 7
+            ],
+            Vec::new(),
+            id(7),
+        );
+        assert!(matches!(
+            infer(
+                &nested_term,
+                &context,
+                InferenceMode::Checking {
+                    declaration_safety: DefinitionSafety::Safe,
+                },
+                InferenceBudget::unlimited(),
+            ),
+            InferenceOutcome::Complete(_)
+        ));
+
+        // 3. Sequential sibling `let` binders with the same type `A` and distinct
+        //    values (`a1` vs `a2`) must NOT pool or cross-contaminate:
+        //    `pairA (let z : A := a1; z) (let z : A := a2; z)`
+        let let_term = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: a_name,
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 0: A
+                ExprNode::Constant {
+                    name: pair_a_name,
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 1: pairA
+                ExprNode::Constant {
+                    name: a1_name,
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 2: a1
+                ExprNode::Constant {
+                    name: a2_name,
+                    levels: crate::wire::SmallLevels::new(),
+                }, // 3: a2
+                ExprNode::Bound { index: 0 }, // 4: z
+                ExprNode::Let {
+                    declaration_name: WireName::from_parts(vec![NamePart::Text("z".into())]),
+                    type_: id(0),
+                    value: id(2),
+                    body: id(4),
+                    non_dependent: false,
+                }, // 5: let z : A := a1; z
+                ExprNode::Let {
+                    declaration_name: WireName::from_parts(vec![NamePart::Text("z".into())]),
+                    type_: id(0),
+                    value: id(3),
+                    body: id(4),
+                    non_dependent: false,
+                }, // 6: let z : A := a2; z
+                ExprNode::Apply {
+                    function: id(1),
+                    argument: id(5),
+                }, // 7
+                ExprNode::Apply {
+                    function: id(7),
+                    argument: id(6),
+                }, // 8
+            ],
+            Vec::new(),
+            id(8),
+        );
+        assert!(matches!(
+            infer(
+                &let_term,
+                &context,
+                InferenceMode::Checking {
+                    declaration_safety: DefinitionSafety::Safe,
+                },
+                InferenceBudget::unlimited(),
+            ),
+            InferenceOutcome::Complete(_)
+        ));
+    }
+
+    #[test]
+    fn heavy_structural_tier_survives_fast_tier_rotations_and_closed_arrows_infer_cleanly() {
+        let mut cache = StructuralInferredCache::default();
+        let heavy_ty = Arc::new(WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        ));
+        let heavy_ref = TermReference {
+            source: ArenaSource::Input,
+            root: ExprId::ZERO,
+        };
+        cache.insert(
+            0x1234_5678,
+            heavy_ref,
+            true,
+            Arc::clone(&heavy_ty),
+            128,
+            true,
+            None,
+        );
+        assert_eq!(cache.heavy.entries, 1);
+
+        // Flood the fast tier past multiple rotations and verify `heavy` stays intact.
+        let mut big_nodes = vec![ExprNode::Sort {
+            level: LevelId::ZERO,
+        }];
+        for _ in 0..4095 {
+            big_nodes.push(ExprNode::Bound { index: 0 });
+        }
+        for i in 0..3000u64 {
+            let distinct_ty = Arc::new(WireExpr::from_parts(
+                big_nodes.clone(),
+                vec![LevelNode::Zero],
+                ExprId::ZERO,
+            ));
+            cache.insert(
+                i.wrapping_add(1),
+                TermReference {
+                    source: ArenaSource::Generated(i as usize),
+                    root: ExprId::ZERO,
+                },
+                true,
+                distinct_ty,
+                4,
+                false,
+                None,
+            );
+        }
+        assert_eq!(
+            cache.heavy.entries, 1,
+            "fast-tier rotations must never evict heavy binder entries"
+        );
+        assert!(cache.heavy.buckets.contains_key(&0x1234_5678));
+
+        // Non-dependent chain of closed Forall arrows `Prop -> Prop -> ... -> Prop`
+        // exercises the zero-copy closed domain & body path cleanly.
+        let id = |n: usize| ExprId::from_index(n).expect("small id");
+        let mut nodes = vec![ExprNode::Sort {
+            level: LevelId::ZERO,
+        }];
+        let mut cur = id(0);
+        for _ in 0..32 {
+            let next = id(nodes.len());
+            nodes.push(ExprNode::Forall {
+                binder_name: WireName::default(),
+                binder_type: id(0),
+                body: cur,
+                style: BinderStyle::Default,
+            });
+            cur = next;
+        }
+        let arrow = WireExpr::from_parts(nodes, vec![LevelNode::Zero], cur);
+        let ctx = InferenceContext::empty(ConstantEnvironment::empty());
+        assert!(matches!(
+            infer(
+                &arrow,
+                &ctx,
+                InferenceMode::Checking {
+                    declaration_safety: DefinitionSafety::Safe,
+                },
+                InferenceBudget::unlimited(),
+            ),
+            InferenceOutcome::Complete(_)
         ));
     }
 }

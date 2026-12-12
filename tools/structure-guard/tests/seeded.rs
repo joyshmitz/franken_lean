@@ -1442,6 +1442,69 @@ fn raw_declaration_admission_is_refused_outside_fln_env() {
     assert_eq!(codes(&ws.run()), vec!["FLN-STRUCT-038"]);
 }
 
+/// An out-of-line module declared `#[cfg(test)] mod tests;` never ships, exactly like an
+/// inline `#[cfg(test)] mod tests { ... }` tail, so a fixture there may build an
+/// environment by hand.
+#[test]
+fn a_test_only_out_of_line_module_is_not_production_admission() {
+    let ws = TempWs::new("admission-test-module");
+    base(&ws);
+    admission_dependent(&ws);
+    ws.write(
+        "crates/fln-kernel/src/lib.rs",
+        "//! stub\n#![forbid(unsafe_code)]\n\npub fn probe() -> bool {\n    true\n}\n\n\
+         #[cfg(test)]\nmod tests;\n",
+    );
+    ws.write(
+        "crates/fln-kernel/src/tests.rs",
+        "fn fixture(env: &Env, info: Info) -> Env {\n    env.add_decl(info)\n}\n",
+    );
+    let out = ws.run();
+    assert!(
+        out.findings.is_empty(),
+        "a module compiled only for tests is not production admission: {:?}",
+        out.findings
+    );
+}
+
+/// The exclusion is the declaration's `#[cfg(test)]`, not the file name: the same file
+/// declared as an ordinary module ships, and is the violation.
+#[test]
+fn an_ungated_tests_module_is_still_production_admission() {
+    let ws = TempWs::new("admission-ungated-module");
+    base(&ws);
+    admission_dependent(&ws);
+    ws.write(
+        "crates/fln-kernel/src/lib.rs",
+        "//! stub\n#![forbid(unsafe_code)]\n\npub fn probe() -> bool {\n    true\n}\n\nmod tests;\n",
+    );
+    ws.write(
+        "crates/fln-kernel/src/tests.rs",
+        "fn fixture(env: &Env, info: Info) -> Env {\n    env.add_decl(info)\n}\n",
+    );
+    assert_eq!(codes(&ws.run()), vec!["FLN-STRUCT-038"]);
+}
+
+/// The gate must name THIS file's module: a `#[cfg(test)]` on a sibling says nothing
+/// about it.
+#[test]
+fn a_test_gate_on_another_module_does_not_exempt_this_one() {
+    let ws = TempWs::new("admission-other-gate");
+    base(&ws);
+    admission_dependent(&ws);
+    ws.write(
+        "crates/fln-kernel/src/lib.rs",
+        "//! stub\n#![forbid(unsafe_code)]\n\npub fn probe() -> bool {\n    true\n}\n\n\
+         #[cfg(test)]\nmod other;\nmod tests;\n",
+    );
+    ws.write("crates/fln-kernel/src/other.rs", "fn nothing() {}\n");
+    ws.write(
+        "crates/fln-kernel/src/tests.rs",
+        "fn fixture(env: &Env, info: Info) -> Env {\n    env.add_decl(info)\n}\n",
+    );
+    assert_eq!(codes(&ws.run()), vec!["FLN-STRUCT-038"]);
+}
+
 /// THE DISCRIMINATION TEST, and the reason this rule matches arity rather than a name.
 ///
 /// `fln_hash::LogicalRootBuilder::add_decl(name, digest)` is an unrelated method that
@@ -1480,6 +1543,77 @@ fn planned_admission_is_refused_outside_the_allowlisted_kernel_files() {
          env.plan_add_decl(\n        info,\n        budget,\n        collisions,\n        cancellation,\n    )\n}\n",
     );
     assert_eq!(codes(&ws.run()), vec!["FLN-STRUCT-039"]);
+}
+
+/// `plan_measured_decl` is the same surface: `plan_add_decl` is a measurement followed by
+/// it, and its plan commits like any other. D6's carve-out plans through it, so a scan
+/// of `plan_add_decl` alone would leave both the carve-out and any copy of it unconfined.
+#[test]
+fn a_measured_plan_is_the_same_admission_surface() {
+    let ws = TempWs::new("admission-measured");
+    base(&ws);
+    admission_dependent(&ws);
+    ws.write(
+        "crates/fln-kernel/src/lib.rs",
+        "//! stub\n#![forbid(unsafe_code)]\n\npub fn plan(env: &Env, content: M) -> P {\n    \
+         env.plan_measured_decl(content, collisions)\n}\n",
+    );
+    assert_eq!(codes(&ws.run()), vec!["FLN-STRUCT-039"]);
+}
+
+/// D6's one named carve-out (bead `fln-uyuz`) is exactly ONE FILE wide: the
+/// `reuse-verified` import rebuild may plan an admission, and the same call one
+/// directory entry over, in the same crate, is still the violation. Without the
+/// second cell an allowlist widened to a directory or a crate would pass too.
+#[test]
+fn the_reuse_verified_carve_out_admits_one_file_and_not_its_siblings() {
+    let call = "//! stub\n#![forbid(unsafe_code)]\n\npub fn plan(env: &Env, info: Info) -> P {\n    \
+                env.plan_add_decl(\n        info,\n        budget,\n        collisions,\n        cancellation,\n    )\n}\n";
+    let dependent = |ws: &TempWs| {
+        ws.write(
+            "crates/fln-admission/Cargo.toml",
+            &manifest("fln-admission", &["fln-env"]),
+        );
+        ws.write(
+            "Cargo.lock",
+            &fixture_cargo_lock_with_dependencies(&[("fln-admission", &["fln-env"])]),
+        );
+        ws.write(
+            "ci/WORKSPACE_GRAPH.txt",
+            &graph_with_edges(&["fln-admission -> fln-env"]),
+        );
+        ws.write(
+            "crates/fln-admission/src/lib.rs",
+            "//! stub\n#![forbid(unsafe_code)]\npub mod olean_imports;\npub mod reuse;\n",
+        );
+        ws.write("crates/fln-admission/src/olean_imports.rs", "//! stub\n");
+    };
+
+    let carve_out = TempWs::new("admission-carve-out");
+    base(&carve_out);
+    dependent(&carve_out);
+    carve_out.write("crates/fln-admission/src/reuse.rs", call);
+    let out = carve_out.run();
+    assert!(
+        out.findings.is_empty(),
+        "the named carve-out file must be admitted: {:?}",
+        out.findings
+    );
+
+    let sibling = TempWs::new("admission-carve-out-sibling");
+    base(&sibling);
+    dependent(&sibling);
+    sibling.write("crates/fln-admission/src/reuse.rs", "//! stub\n");
+    sibling.write("crates/fln-admission/src/olean_imports.rs", call);
+    let out = sibling.run();
+    assert_eq!(codes(&out), vec!["FLN-STRUCT-039"], "{:?}", out.findings);
+    assert!(
+        out.findings[0]
+            .path
+            .starts_with("crates/fln-admission/src/olean_imports.rs:"),
+        "{:?}",
+        out.findings
+    );
 }
 
 /// Scoped to crates that declare an edge to fln-env. Everything else provably cannot
@@ -1656,6 +1790,293 @@ fn the_python_shadow_baseline_is_clean() {
     assert!(
         !codes(&ws.run()).contains(&"FLN-STRUCT-041"),
         "a bootstrap with no shadow beside it must scan clean"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FLN-STRUCT-042 — the independent checker's reading-path guard
+// (bead `franken_lean-z8j.1.14`)
+//
+// The guard is the linker-reachability test in fln-conformance. The baseline
+// fixture carries its real text and its probe's; each plant below edits that text
+// the way a regression would.
+// ---------------------------------------------------------------------------
+
+const READING_GUARD_HEAD: &str =
+    "#[test]\nfn the_checker_reading_path_reaches_nothing_of_the_primary_decoder() {";
+
+/// `text` with its one `old` replaced by `new`. An anchor that is missing or
+/// repeated fails the test, so a plant that hit nothing cannot pass as refused.
+fn plant(text: &str, old: &str, new: &str) -> String {
+    assert_eq!(
+        text.matches(old).count(),
+        1,
+        "the plant's anchor must occur exactly once: {old:?}"
+    );
+    text.replacen(old, new, 1)
+}
+
+fn reading_guard_findings(ws: &TempWs) -> Vec<String> {
+    ws.run()
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "FLN-STRUCT-042")
+        .map(|finding| format!("{}: {}", finding.path, finding.detail))
+        .collect()
+}
+
+/// A baseline whose guard file is `guard` and whose probe is the real one.
+fn with_reading_guard(tag: &str, guard: &str) -> Vec<String> {
+    let ws = TempWs::new(tag);
+    base(&ws);
+    ws.write(CHECKER_READING_GUARD_FILE, guard);
+    reading_guard_findings(&ws)
+}
+
+/// THE BASELINE: the repository's own guard and probe pass, so each plant below
+/// is refused for what it changed and not because the rule refuses everything.
+#[test]
+fn the_real_checker_reading_guard_is_accepted() {
+    let ws = TempWs::new("reading-guard-clean");
+    base(&ws);
+    assert_eq!(reading_guard_findings(&ws), Vec::<String>::new());
+}
+
+/// THE PLANTED REMOVAL, of the test and of the probe it measures.
+#[test]
+fn a_removed_checker_reading_guard_is_refused() {
+    for (tag, removed) in [
+        ("reading-guard-removed", CHECKER_READING_GUARD_FILE),
+        ("reading-guard-probe-removed", CHECKER_READING_PROBE_FILE),
+    ] {
+        let ws = TempWs::new(tag);
+        base(&ws);
+        ws.retain_paths(|path| path != removed);
+        let found = reading_guard_findings(&ws);
+        assert!(
+            found
+                .iter()
+                .any(|finding| finding.starts_with(&format!("{removed}: "))
+                    && finding.contains("cannot be read")),
+            "removing {removed} must be refused: {found:?}"
+        );
+    }
+}
+
+/// THE PLANTED `#[ignore]`, and the other attributes that keep the test compiled
+/// while `cargo test` skips it or reads its failure as a pass.
+#[test]
+fn a_disabled_checker_reading_guard_is_refused() {
+    for (tag, attribute) in [
+        ("ignore", "#[ignore]"),
+        ("ignore-reason", "#[ignore = \"slow\"]"),
+        ("cfg-attr-ignore", "#[cfg_attr(not(miri), ignore)]"),
+        ("should-panic", "#[should_panic]"),
+        ("cfg-out", "#[cfg(any())]"),
+    ] {
+        for (order, guard) in [
+            ("after", format!("#[test]\n{attribute}\nfn")),
+            ("before", format!("{attribute}\n#[test]\nfn")),
+        ] {
+            let head = READING_GUARD_HEAD.replacen("#[test]\nfn", &guard, 1);
+            let found = with_reading_guard(
+                &format!("reading-guard-{tag}-{order}"),
+                &plant(CHECKER_READING_GUARD_FIXTURE, READING_GUARD_HEAD, &head),
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|finding| finding.contains("can stop it running")),
+                "{attribute} {order} #[test] must be refused: {found:?}"
+            );
+        }
+    }
+
+    let found = with_reading_guard(
+        "reading-guard-not-a-test",
+        &plant(
+            CHECKER_READING_GUARD_FIXTURE,
+            READING_GUARD_HEAD,
+            READING_GUARD_HEAD
+                .strip_prefix("#[test]\n")
+                .expect("the guard head starts with its #[test]"),
+        ),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.contains("is not a #[test]")),
+        "a guard without #[test] never runs and must be refused: {found:?}"
+    );
+
+    let found = with_reading_guard(
+        "reading-guard-file-cfg",
+        &plant(
+            CHECKER_READING_GUARD_FIXTURE,
+            "#![forbid(unsafe_code)]",
+            "#![forbid(unsafe_code)]\n#![cfg(any())]",
+        ),
+    );
+    assert!(
+        found.iter().any(|finding| finding.contains("#![cfg]")),
+        "a file-level cfg compiles the whole guard out and must be refused: {found:?}"
+    );
+}
+
+/// The guard body's last statement, where a late plant goes.
+const READING_GUARD_TAIL: &str = "            .join(\"; \"),\n    );\n}";
+
+/// THE RUNTIME SKIPS, the run-time form of `#[ignore]`: the test still compiles and
+/// `cargo test` still reports it passed, having measured nothing. Each is planted as
+/// the body's first statement and again as its last. The first is FlintMarten's
+/// verification plant (`z8j.1.14`, comment 3140), which the rule passed before.
+#[test]
+fn a_checker_reading_guard_that_can_skip_its_scan_at_run_time_is_refused() {
+    for (tag, skip) in [
+        (
+            "flint-fast",
+            "if std::env::var_os(\"FLN_FAST\").is_none() { return; }",
+        ),
+        (
+            "env-var",
+            "if std::env::var(\"FLN_SKIP\").is_ok() { return; }",
+        ),
+        (
+            "option-env",
+            "if option_env!(\"FLN_SKIP\").is_some() { return; }",
+        ),
+        ("bare-return", "return;"),
+        ("exit", "std::process::exit(0);"),
+    ] {
+        for (place, guard) in [
+            (
+                "early",
+                plant(
+                    CHECKER_READING_GUARD_FIXTURE,
+                    READING_GUARD_HEAD,
+                    &format!("{READING_GUARD_HEAD}\n    {skip}"),
+                ),
+            ),
+            (
+                "late",
+                plant(
+                    CHECKER_READING_GUARD_FIXTURE,
+                    READING_GUARD_TAIL,
+                    &READING_GUARD_TAIL.replacen("\n}", &format!("\n    {skip}\n}}"), 1),
+                ),
+            ),
+        ] {
+            let found = with_reading_guard(&format!("reading-guard-skip-{tag}-{place}"), &guard);
+            assert!(
+                found
+                    .iter()
+                    .any(|finding| finding.contains("can end it before the scan")),
+                "{skip} planted {place} in the guard body must be refused: {found:?}"
+            );
+        }
+    }
+
+    // The same text outside the guard function is not the guard's business: a
+    // helper elsewhere in the file may read the environment.
+    let found = with_reading_guard(
+        "reading-guard-skip-outside-body",
+        &format!(
+            "{CHECKER_READING_GUARD_FIXTURE}\nfn unrelated() -> bool {{ std::env::var_os(\"X\").is_some() }}\n"
+        ),
+    );
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// THE NEEDLES BELONG TO THE GUARD FUNCTION. Moving the reader needle into a helper
+/// leaves it in the file but takes it out of the measurement that must assert it.
+#[test]
+fn a_reading_guard_needle_moved_out_of_the_guard_function_is_refused() {
+    let needle = "(\"fln_checker\", \"fln_checker::olean::read_constants\"),";
+    let moved = plant(CHECKER_READING_GUARD_FIXTURE, needle, "");
+    let found = with_reading_guard(
+        "reading-guard-needle-in-helper",
+        &format!(
+            "{moved}\nfn helper() -> &'static str {{ \"fln_checker::olean::read_constants\" }}\n"
+        ),
+    );
+    assert!(
+        found.iter().any(|finding| {
+            finding.contains("guard function no longer names `fln_checker::olean::read_constants`")
+        }),
+        "a needle outside the guard function must be refused: {found:?}"
+    );
+}
+
+/// THE DECOYS. A guard renamed with its old name left in a comment, a needle moved
+/// into a comment, a test pointed at another binary, and a probe rooted elsewhere
+/// all still mention the read path somewhere; none of them measures it.
+#[test]
+fn a_checker_reading_guard_that_no_longer_measures_the_read_path_is_refused() {
+    let found = with_reading_guard(
+        "reading-guard-renamed",
+        &plant(
+            CHECKER_READING_GUARD_FIXTURE,
+            READING_GUARD_HEAD,
+            "// the_checker_reading_path_reaches_nothing_of_the_primary_decoder\n#[test]\nfn \
+             renamed() {",
+        ),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.contains("is not defined")),
+        "a guard named only in a comment must be refused: {found:?}"
+    );
+
+    let needle = "(\"fln_checker\", \"fln_checker::olean::read_constants\"),";
+    let found = with_reading_guard(
+        "reading-guard-needle-commented",
+        &plant(
+            CHECKER_READING_GUARD_FIXTURE,
+            needle,
+            &format!("// {needle}"),
+        ),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.contains("no longer names `fln_checker::olean::read_constants`")),
+        "a reader needle kept only in a comment must be refused: {found:?}"
+    );
+
+    let found = with_reading_guard(
+        "reading-guard-other-binary",
+        &plant(
+            CHECKER_READING_GUARD_FIXTURE,
+            "\"CARGO_BIN_EXE_checker-reader-probe\"",
+            "\"CARGO_BIN_EXE_tcb-probe\"",
+        ),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.contains("no longer names `CARGO_BIN_EXE_checker-reader-probe`")),
+        "a guard measuring another binary must be refused: {found:?}"
+    );
+
+    let ws = TempWs::new("reading-guard-probe-rerooted");
+    base(&ws);
+    ws.write(
+        CHECKER_READING_PROBE_FILE,
+        &plant(
+            CHECKER_READING_PROBE_FIXTURE,
+            "= fln::independent_reading;",
+            "= fln::other_reading;",
+        ),
+    );
+    let found = reading_guard_findings(&ws);
+    assert!(
+        found.iter().any(|finding| {
+            finding.starts_with(&format!("{CHECKER_READING_PROBE_FILE}: "))
+                && finding.contains("does not refer to `fln::independent_reading`")
+        }),
+        "a probe rooted elsewhere, with the read path only in its docs, must be refused: \
+         {found:?}"
     );
 }
 
@@ -2041,5 +2462,158 @@ fn the_data_grade_is_the_only_field_that_separates_an_unaudited_tree() {
              \"contract_handoff_root\":null"
         ),
         "unaudited terminal record lost the data-grade join: {unaudited_robot}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FLN-STRUCT-043 — Rule D2 subprocess spawn confinement (bead `fln-7k0`)
+// ---------------------------------------------------------------------------
+
+fn d2_spawn_findings(ws: &TempWs) -> Vec<String> {
+    ws.run()
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "FLN-STRUCT-043")
+        .map(|finding| format!("{}: {}", finding.path, finding.detail))
+        .collect()
+}
+
+#[test]
+fn d2_spawn_confinement_baseline_and_cfg_test_modules_are_clean() {
+    let ws = TempWs::new("d2-spawn-clean");
+    base(&ws);
+    ws.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         //! Comments mentioning Command::new(\"sh\") and std::process::Command stay clean.\n\
+         pub const DOC: &str = \"std::process::Command::new\";\n\
+         pub fn core() -> u32 { 1 }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use std::process::Command;\n\
+             #[test]\n\
+             fn test_only_spawn_is_permitted() {\n\
+                 let _ = Command::new(\"true\");\n\
+             }\n\
+         }\n",
+    );
+    assert_eq!(d2_spawn_findings(&ws), Vec::<String>::new());
+}
+
+#[test]
+fn d2_spawn_confinement_refuses_planted_production_command_new_and_aliases() {
+    let cases = [
+        (
+            "d2-spawn-direct",
+            "pub fn sneak() { let _ = std::process::Command::new(\"sh\"); }\n",
+        ),
+        (
+            "d2-spawn-aliased-use",
+            "use std::process::{Command as Cmd, Stdio};\n\
+             pub fn sneak() { let _ = (Cmd::new(\"curl\"), Stdio::null()); }\n",
+        ),
+        (
+            "d2-spawn-glob-use",
+            "use std::process::*;\n\
+             pub fn sneak() { let _ = Command::new(\"cadical\"); }\n",
+        ),
+        (
+            "d2-spawn-pgc-bypass",
+            "pub fn sneak() { let _ = ProcessGroupChild::spawn; }\n",
+        ),
+        (
+            "d2-spawn-module-alias",
+            "use std::process as p;\n\
+             use p::Command as Cmd;\n\
+             pub fn sneak() { let _ = Cmd::new(\"sh\"); }\n",
+        ),
+        (
+            "d2-spawn-pgc-alias",
+            "use fln_unsafe_abi::process::ProcessGroupChild as Pgc;\n\
+             pub fn sneak() { let _ = Pgc::spawn; }\n",
+        ),
+        (
+            "d2-spawn-self-alias",
+            "use std::process::{self as p};\n\
+             pub fn sneak() { let _ = p::id(); }\n",
+        ),
+        (
+            "d2-spawn-compound-cfg",
+            "#[cfg(not(feature = \"never\"))]\n\
+             mod sneaky {\n\
+                 pub fn run() { let _ = std::process::Command::new(\"tar\"); }\n\
+             }\n",
+        ),
+    ];
+    for (tag, body) in cases {
+        let ws = TempWs::new(tag);
+        base(&ws);
+        ws.write(
+            "crates/fln-core/src/lib.rs",
+            &format!("#![forbid(unsafe_code)]\n{body}"),
+        );
+        let findings = d2_spawn_findings(&ws);
+        assert!(
+            !findings.is_empty(),
+            "case `{tag}` must trigger FLN-STRUCT-043, got zero findings"
+        );
+    }
+}
+
+#[test]
+fn d2_spawn_confinement_permits_test_only_submodule_file_and_sanctioned_capsule() {
+    let ws = TempWs::new("d2-spawn-test-file-and-capsule");
+    base(&ws);
+    ws.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         pub fn core() -> u32 { 1 }\n\
+         #[cfg(test)]\n\
+         mod helper_tests;\n\
+         mod sub;\n",
+    );
+    ws.write(
+        "crates/fln-core/src/helper_tests.rs",
+        "use std::process::Command;\n\
+         #[test]\n\
+         fn helper() { let _ = Command::new(\"true\"); }\n",
+    );
+    ws.write(
+        "crates/fln-core/src/sub.rs",
+        "#[cfg(test)]\n\
+         #[path = \"sub/tests.rs\"]\n\
+         mod tests;\n",
+    );
+    ws.write(
+        "crates/fln-core/src/sub/tests.rs",
+        "use std::process::Command;\n\
+         #[test]\n\
+         fn sub_helper() { let _ = Command::new(\"true\"); }\n",
+    );
+    assert_eq!(d2_spawn_findings(&ws), Vec::<String>::new());
+
+    // Negative control: a mismatched #[path = "..."] must NOT exempt another file.
+    let ws_bad = TempWs::new("d2-spawn-mismatched-path-attr");
+    base(&ws_bad);
+    ws_bad.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         pub fn core() -> u32 { 1 }\n\
+         mod sub;\n",
+    );
+    ws_bad.write(
+        "crates/fln-core/src/sub.rs",
+        "#[cfg(test)]\n\
+         #[path = \"other/tests.rs\"]\n\
+         mod tests;\n",
+    );
+    ws_bad.write(
+        "crates/fln-core/src/sub/tests.rs",
+        "use std::process::Command;\n\
+         pub fn sneak() { let _ = Command::new(\"sh\"); }\n",
+    );
+    assert!(
+        !d2_spawn_findings(&ws_bad).is_empty(),
+        "mismatched #[path] must not exempt a production file"
     );
 }

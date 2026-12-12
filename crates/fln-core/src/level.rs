@@ -17,7 +17,7 @@
 //! `LMVarId` is a `Name` wrapper whose derived hash is `mixHash 0 name.hash`
 //! (deriving-handler semantics, src/Lean/Elab/Deriving/Hashable.lean).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::debug_walk::FlatDebug;
@@ -44,7 +44,7 @@ pub struct LevelData(pub u64);
 
 impl LevelData {
     /// `lean_level_mk_data` with the panic replaced by a typed refusal.
-    fn pack(
+    pub fn pack(
         hash: u64,
         depth: u32,
         has_mvar: bool,
@@ -113,14 +113,18 @@ enum Node {
     MVar(LMVarId),
 }
 
+struct LevelInner {
+    data: LevelData,
+    node: Node,
+}
+
 /// A universe level. Immutable, cheaply clonable, carrying its computed data word.
 #[derive(Clone)]
 pub struct Level {
     // Live values are always `Some`; `None` exists only while `Drop` drains a
     // last-reference cascade iteratively in safe Rust. `Option<Arc<_>>` uses the
-    // null-pointer niche, so this does not enlarge `Level`.
-    node: Option<Arc<Node>>,
-    data: LevelData,
+    // null-pointer niche, keeping `Level` pointer-sized (8 bytes).
+    inner: Option<Arc<LevelInner>>,
 }
 
 impl std::fmt::Debug for Level {
@@ -144,7 +148,7 @@ impl std::fmt::Debug for Level {
                 Task::Level(level) => {
                     out.open_struct("Level")?;
                     tasks.push(Task::Close);
-                    tasks.push(Task::Leaf(&level.data));
+                    tasks.push(Task::Leaf(&level.node_arc().data));
                     tasks.push(Task::Field("data"));
                     tasks.push(Task::Node(level.node()));
                     tasks.push(Task::Field("node"));
@@ -196,6 +200,12 @@ impl std::fmt::Debug for Level {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
+        if Arc::ptr_eq(self.node_arc(), other.node_arc()) {
+            return true;
+        }
+        if self.data() != other.data() {
+            return false;
+        }
         // Data word first (hash/depth/flags reject fast), then structure — the same
         // discipline as lean_level_eq (kernel/level.cpp:125-150).
         //
@@ -205,12 +215,69 @@ impl PartialEq for Level {
         // reached at every node and a recursive comparison would consume the stack
         // in proportion to input depth.  Equality is a pure predicate, so visiting
         // the pending pairs in any order yields the same verdict.
-        let mut pending: Vec<(&Level, &Level)> = vec![(self, other)];
-        while let Some((left, right)) = pending.pop() {
-            if left.data != right.data {
+        // A worklist alone is stack-safe but still expands a shared DAG as a
+        // tree. Visit each allocation PAIR once, never just a node or a hash.
+        // Both immutable roots stay borrowed for this walk, so identities cannot
+        // be reused. Set iteration never determines the result, and the table
+        // does not escape this call (franken_lean-z8j.1.13).
+        // Fast zero-allocation inline worklist for shallow levels; deep or
+        // DAG-shared levels spill to the heap worklist and pointer-pair set.
+        const SMALL_CAP: usize = 16;
+        const SMALL_STEP_BUDGET: u32 = 24;
+        let mut small: [(&Level, &Level); SMALL_CAP] = [(self, other); SMALL_CAP];
+        let mut small_len = 1usize;
+        let mut small_steps = 0u32;
+
+        while small_len > 0 && small_steps < SMALL_STEP_BUDGET && small_len + 2 <= SMALL_CAP {
+            small_len -= 1;
+            let (left, right) = small[small_len];
+            if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
+                continue;
+            }
+            if left.data() != right.data() {
                 return false;
             }
+            small_steps += 1;
+            match (left.node(), right.node()) {
+                (Node::Zero, Node::Zero) => {}
+                (Node::Succ(a), Node::Succ(b)) => {
+                    small[small_len] = (a, b);
+                    small_len += 1;
+                }
+                (Node::Max(a1, a2), Node::Max(b1, b2))
+                | (Node::IMax(a1, a2), Node::IMax(b1, b2)) => {
+                    small[small_len] = (a2, b2);
+                    small[small_len + 1] = (a1, b1);
+                    small_len += 2;
+                }
+                (Node::Param(a), Node::Param(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Node::MVar(a), Node::MVar(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if small_len == 0 {
+            return true;
+        }
+
+        let mut visited = HashSet::new();
+        let mut pending: Vec<(&Level, &Level)> = Vec::from(&small[..small_len]);
+        while let Some((left, right)) = pending.pop() {
             if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
+                continue;
+            }
+            if left.data() != right.data() {
+                return false;
+            }
+            let pair = (Arc::as_ptr(left.node_arc()), Arc::as_ptr(right.node_arc()));
+            if !visited.insert(pair) {
                 continue;
             }
             match (left.node(), right.node()) {
@@ -244,7 +311,7 @@ impl Eq for Level {}
 
 impl std::hash::Hash for Level {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&self.data.0, state);
+        std::hash::Hash::hash(&self.data().0, state);
     }
 }
 
@@ -267,12 +334,18 @@ const SEED_MAX: u64 = 2251;
 const SEED_IMAX: u64 = 2267;
 
 impl Level {
+    fn with(node: Node, data: LevelData) -> Level {
+        Level {
+            inner: Some(Arc::new(LevelInner { data, node })),
+        }
+    }
+
     /// `Level.zero`.
     pub fn zero() -> Level {
-        Level {
-            node: Some(Arc::new(Node::Zero)),
-            data: LevelData::pack(SEED_ZERO, 0, false, false).expect("depth 0 packs"),
-        }
+        Level::with(
+            Node::Zero,
+            LevelData::pack(SEED_ZERO, 0, false, false).expect("depth 0 packs"),
+        )
     }
 
     /// `Level.one` = `succ zero`.
@@ -284,99 +357,108 @@ impl Level {
     pub fn param(name: Name) -> Level {
         let data = LevelData::pack(mix_hash(SEED_PARAM, name.hash()), 0, false, true)
             .expect("depth 0 packs");
-        Level {
-            node: Some(Arc::new(Node::Param(name))),
-            data,
-        }
+        Level::with(Node::Param(name), data)
     }
 
     /// `Level.mvar id`.
     pub fn mvar(id: LMVarId) -> Level {
         let data =
             LevelData::pack(mix_hash(SEED_MVAR, id.hash()), 0, true, false).expect("depth 0 packs");
-        Level {
-            node: Some(Arc::new(Node::MVar(id))),
-            data,
-        }
+        Level::with(Node::MVar(id), data)
     }
 
     /// `Level.succ self`. The only failure mode is the 24-bit depth covenant.
     pub fn succ(self) -> Result<Level, LevelTooDeep> {
+        let sd = self.data();
         let data = LevelData::pack(
-            mix_hash(SEED_SUCC, self.data.hash()),
-            self.data.depth() + 1,
-            self.data.has_mvar(),
-            self.data.has_param(),
+            mix_hash(SEED_SUCC, sd.hash()),
+            sd.depth() + 1,
+            sd.has_mvar(),
+            sd.has_param(),
         )?;
-        Ok(Level {
-            node: Some(Arc::new(Node::Succ(self))),
-            data,
-        })
+        Ok(Level::with(Node::Succ(self), data))
     }
 
     /// `Level.max u v` (raw constructor `mkLevelMax`, no simplification).
     pub fn max(u: Level, v: Level) -> Result<Level, LevelTooDeep> {
+        let (ud, vd) = (u.data(), v.data());
         let data = LevelData::pack(
-            mix_hash(SEED_MAX, mix_hash(u.data.hash(), v.data.hash())),
-            u.data.depth().max(v.data.depth()) + 1,
-            u.data.has_mvar() || v.data.has_mvar(),
-            u.data.has_param() || v.data.has_param(),
+            mix_hash(SEED_MAX, mix_hash(ud.hash(), vd.hash())),
+            ud.depth().max(vd.depth()) + 1,
+            ud.has_mvar() || vd.has_mvar(),
+            ud.has_param() || vd.has_param(),
         )?;
-        Ok(Level {
-            node: Some(Arc::new(Node::Max(u, v))),
-            data,
-        })
+        Ok(Level::with(Node::Max(u, v), data))
     }
 
     /// `Level.imax u v` (raw constructor `mkLevelIMax`, no simplification).
     pub fn imax(u: Level, v: Level) -> Result<Level, LevelTooDeep> {
+        let (ud, vd) = (u.data(), v.data());
         let data = LevelData::pack(
-            mix_hash(SEED_IMAX, mix_hash(u.data.hash(), v.data.hash())),
-            u.data.depth().max(v.data.depth()) + 1,
-            u.data.has_mvar() || v.data.has_mvar(),
-            u.data.has_param() || v.data.has_param(),
+            mix_hash(SEED_IMAX, mix_hash(ud.hash(), vd.hash())),
+            ud.depth().max(vd.depth()) + 1,
+            ud.has_mvar() || vd.has_mvar(),
+            ud.has_param() || vd.has_param(),
         )?;
-        Ok(Level {
-            node: Some(Arc::new(Node::IMax(u, v))),
-            data,
-        })
+        Ok(Level::with(Node::IMax(u, v), data))
     }
 
-    fn node_arc(&self) -> &Arc<Node> {
-        self.node.as_ref().expect("a live Level always owns a node")
+    #[inline]
+    fn node_arc(&self) -> &Arc<LevelInner> {
+        self.inner
+            .as_ref()
+            .expect("a live Level always owns a node")
     }
 
+    #[inline]
     fn node(&self) -> &Node {
-        self.node_arc()
+        &self.node_arc().node
     }
 
-    fn take_node_for_drop(&mut self) -> Option<Arc<Node>> {
-        self.node.take()
+    #[inline]
+    fn take_inner_for_drop(&mut self) -> Option<Arc<LevelInner>> {
+        self.inner.take()
     }
 
     // ---- observables -------------------------------------------------------------------
 
     /// `Level.hash` — the stored 32-bit hash, zero-extended (Level.lean:111-113).
+    #[inline]
     pub fn hash(&self) -> u64 {
-        self.data.hash()
+        self.data().hash()
     }
 
     /// The packed data word itself.
+    #[inline]
     pub fn data(&self) -> LevelData {
-        self.data
+        self.node_arc().data
+    }
+
+    /// Process-local identity of this immutable node allocation.
+    ///
+    /// Only bounded in-process graph walks may use this identity. It is not a
+    /// semantic hash, must not enter artifacts or deterministic ordering, and
+    /// remains unique only while the compared allocations are alive. Clones
+    /// retain the same identity; independently allocated equal levels need not.
+    #[doc(hidden)]
+    pub fn allocation_identity(&self) -> usize {
+        Arc::as_ptr(self.node_arc()) as usize
     }
 
     /// `Level.depth`.
+    #[inline]
     pub fn depth(&self) -> u32 {
-        self.data.depth()
+        self.data().depth()
     }
 
+    #[inline]
     pub fn has_mvar(&self) -> bool {
-        self.data.has_mvar()
+        self.data().has_mvar()
     }
 
+    #[inline]
     pub fn has_param(&self) -> bool {
-        self.data.has_param()
+        self.data().has_param()
     }
 
     pub fn is_zero(&self) -> bool {
@@ -445,8 +527,14 @@ impl Level {
 
     /// `Level.isNeverZero` (Level.lean:210-217).
     pub fn is_never_zero(&self) -> bool {
+        // Predicate results are independent of the path to an immutable node.
+        // Keep this call-local: no address escapes the borrowed root's lifetime.
+        let mut visited = HashSet::new();
         let mut stack = vec![self];
         while let Some(current) = stack.pop() {
+            if !visited.insert(Arc::as_ptr(current.node_arc())) {
+                continue;
+            }
             match current.node() {
                 Node::Succ(_) => return true,
                 Node::Max(u, v) => {
@@ -462,8 +550,14 @@ impl Level {
 
     /// `Level.isAlwaysZero` (Level.lean:199-208).
     pub fn is_always_zero(&self) -> bool {
+        // Predicate results are independent of the path to an immutable node.
+        // Keep this call-local: no address escapes the borrowed root's lifetime.
+        let mut visited = HashSet::new();
         let mut stack = vec![self];
         while let Some(current) = stack.pop() {
+            if !visited.insert(Arc::as_ptr(current.node_arc())) {
+                continue;
+            }
             match current.node() {
                 Node::Zero => {}
                 Node::Max(u, v) => {
@@ -479,8 +573,14 @@ impl Level {
 
     /// `Level.occurs u v` — does `self` occur (as a subterm) in `inside`?
     pub fn occurs_in(&self, inside: &Level) -> bool {
+        // Predicate results are independent of the path to an immutable node.
+        // Keep this call-local: no address escapes the borrowed root's lifetime.
+        let mut visited = HashSet::new();
         let mut stack = vec![inside];
         while let Some(current) = stack.pop() {
+            if !visited.insert(Arc::as_ptr(current.node_arc())) {
+                continue;
+            }
             if self == current {
                 return true;
             }
@@ -500,14 +600,46 @@ impl Level {
     /// through `mkLevelMax` — faithful, not a typo here.
     pub fn dec(&self) -> Option<Level> {
         match self.node() {
-            Node::Zero | Node::Param(_) | Node::MVar(_) => None,
-            Node::Succ(u) => Some(u.clone()),
-            Node::Max(u, v) | Node::IMax(u, v) => {
-                let du = u.dec()?;
-                let dv = v.dec()?;
-                Some(Level::max(du, dv).expect("dec cannot deepen"))
-            }
+            Node::Succ(inner) => return Some(inner.clone()),
+            Node::Zero | Node::Param(_) | Node::MVar(_) => return None,
+            Node::Max(..) | Node::IMax(..) => {}
         }
+        // Post-order over allocations, not occurrences: decrementing a diamond
+        // must preserve its sharing instead of building an exponential tree.
+        // Only Max/IMax descend. A non-decrementable leaf on this frontier makes
+        // the entire result None; a Succ retains its child without descending.
+        let mut done: HashMap<*const LevelInner, Level> = HashMap::new();
+        let mut stack = vec![(self, false)];
+        while let Some((current, exit)) = stack.pop() {
+            let key = Arc::as_ptr(current.node_arc());
+            if done.contains_key(&key) {
+                continue;
+            }
+            let value = match current.node() {
+                Node::Zero | Node::Param(_) | Node::MVar(_) => return None,
+                Node::Succ(inner) => inner.clone(),
+                Node::Max(left, right) | Node::IMax(left, right) => {
+                    if !exit {
+                        stack.push((current, true));
+                        stack.push((right, false));
+                        stack.push((left, false));
+                        continue;
+                    }
+                    let left = done
+                        .get(&Arc::as_ptr(left.node_arc()))
+                        .expect("dec scheduled the left child")
+                        .clone();
+                    let right = done
+                        .get(&Arc::as_ptr(right.node_arc()))
+                        .expect("dec scheduled the right child")
+                        .clone();
+                    // The pin uses MAX even when the input constructor is IMAX.
+                    Level::max(left, right).expect("dec cannot deepen")
+                }
+            };
+            done.insert(key, value);
+        }
+        done.remove(&Arc::as_ptr(self.node_arc()))
     }
 
     // ---- normalization -----------------------------------------------------------------
@@ -526,51 +658,45 @@ impl Level {
 
     /// `normLtAux` (Level.lean:274-293).
     fn norm_lt_aux(mut l1: &Level, mut k1: u32, mut l2: &Level, mut k2: u32) -> bool {
-        // Peel succ towers on the heap. A 24-bit-legal tower would blow the
-        // host stack if this stayed recursive (FL-INV-07).
+        // Every descent is a tail step, including Max/IMax (not only Succ).
+        // Unequal, deeply nested levels must not consume the native call stack.
         loop {
-            if let Node::Succ(u1) = l1.node() {
-                l1 = u1;
+            while let Node::Succ(inner) = l1.node() {
+                l1 = inner;
                 k1 += 1;
-                continue;
             }
-            if let Node::Succ(u2) = l2.node() {
-                l2 = u2;
+            while let Node::Succ(inner) = l2.node() {
+                l2 = inner;
                 k2 += 1;
-                continue;
             }
-            break;
-        }
-        match (l1.node(), l2.node()) {
-            (Node::Max(a1, b1), Node::Max(a2, b2)) | (Node::IMax(a1, b1), Node::IMax(a2, b2)) => {
-                if l1 == l2 {
-                    k1 < k2
-                } else if a1 != a2 {
-                    Level::norm_lt_aux(a1, 0, a2, 0)
-                } else {
-                    Level::norm_lt_aux(b1, 0, b2, 0)
+            match (l1.node(), l2.node()) {
+                (Node::Max(a1, b1), Node::Max(a2, b2))
+                | (Node::IMax(a1, b1), Node::IMax(a2, b2)) => {
+                    if l1 == l2 {
+                        return k1 < k2;
+                    }
+                    if a1 != a2 {
+                        l1 = a1;
+                        l2 = a2;
+                    } else {
+                        l1 = b1;
+                        l2 = b2;
+                    }
+                    k1 = 0;
+                    k2 = 0;
                 }
-            }
-            (Node::Param(n1), Node::Param(n2)) => {
-                if n1 == n2 {
-                    k1 < k2
-                } else {
-                    // Name.lt (lexicographical): stable across shifted mvar indexes.
-                    n1.lt(n2)
+                (Node::Param(n1), Node::Param(n2)) => {
+                    return if n1 == n2 { k1 < k2 } else { n1.lt(n2) };
                 }
-            }
-            (Node::MVar(m1), Node::MVar(m2)) => {
-                if m1 == m2 {
-                    k1 < k2
-                } else {
-                    m1.0.lt(&m2.0)
+                (Node::MVar(m1), Node::MVar(m2)) => {
+                    return if m1 == m2 { k1 < k2 } else { m1.0.lt(&m2.0) };
                 }
-            }
-            _ => {
-                if l1 == l2 {
-                    k1 < k2
-                } else {
-                    l1.ctor_rank() < l2.ctor_rank()
+                _ => {
+                    return if l1 == l2 {
+                        k1 < k2
+                    } else {
+                        l1.ctor_rank() < l2.ctor_rank()
+                    };
                 }
             }
         }
@@ -609,16 +735,24 @@ impl Level {
     }
 
     /// Flatten nested `max` without normalizing. Left child first.
+    ///
+    /// Repeated allocations contribute the same leaves. Max is idempotent and
+    /// finish_max_normalize sorts and coalesces equal bases, so retaining the
+    /// first visit preserves the pin's output while avoiding tree expansion.
     fn raw_max_leaves(level: &Level) -> Vec<Level> {
         let mut out = Vec::new();
-        let mut stack = vec![level.clone()];
+        let mut visited = HashSet::new();
+        let mut stack = vec![level];
         while let Some(current) = stack.pop() {
+            if !visited.insert(Arc::as_ptr(current.node_arc())) {
+                continue;
+            }
             match current.node() {
                 Node::Max(a, b) => {
-                    stack.push(b.clone());
-                    stack.push(a.clone());
+                    stack.push(b);
+                    stack.push(a);
                 }
-                _ => out.push(current),
+                _ => out.push(current.clone()),
             }
         }
         out
@@ -638,9 +772,16 @@ impl Level {
     /// form, then flatten any `max` that normalization produced (`already =
     /// true` — no second normalize).
     fn append_normed_max_args(done: &HashMap<Level, Level>, level: &Level, out: &mut Vec<Level>) {
+        // Normalization can expose another shared Max graph. All nodes here
+        // remain owned by `level` or `done`, so pointer identities stay live even
+        // after a temporary `normalized` clone is dropped.
+        let mut visited = HashSet::new();
         for leaf in Level::raw_max_leaves(level) {
             let mut rest = vec![Level::lookup_norm(done, &leaf)];
             while let Some(normalized) = rest.pop() {
+                if !visited.insert(Arc::as_ptr(normalized.node_arc())) {
+                    continue;
+                }
                 match normalized.node() {
                     Node::Max(a, b) => {
                         rest.push(b.clone());
@@ -1063,34 +1204,79 @@ impl Level {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn drop_unique_level_node(mut root: Node) {
+    let mut drained = 0usize;
+    loop {
+        drained += 1;
+        if drained.is_multiple_of(4096) {
+            std::thread::yield_now();
+        }
+        match root {
+            Node::Succ(mut level) => {
+                if let Some(next) = level.take_inner_for_drop().and_then(Arc::into_inner) {
+                    root = next.node;
+                } else {
+                    return;
+                }
+            }
+            Node::Max(mut left, mut right) | Node::IMax(mut left, mut right) => {
+                let l = left.take_inner_for_drop().and_then(Arc::into_inner);
+                let r = right.take_inner_for_drop().and_then(Arc::into_inner);
+                match (l, r) {
+                    (None, None) => return,
+                    (Some(next), None) | (None, Some(next)) => root = next.node,
+                    (Some(ln), Some(rn)) => {
+                        let mut pending = vec![ln.node, rn.node];
+                        while let Some(node) = pending.pop() {
+                            drained += 1;
+                            if drained.is_multiple_of(4096) {
+                                std::thread::yield_now();
+                            }
+                            match node {
+                                Node::Succ(mut level) => {
+                                    if let Some(next) =
+                                        level.take_inner_for_drop().and_then(Arc::into_inner)
+                                    {
+                                        pending.push(next.node);
+                                    }
+                                }
+                                Node::Max(mut left, mut right)
+                                | Node::IMax(mut left, mut right) => {
+                                    if let Some(next) =
+                                        left.take_inner_for_drop().and_then(Arc::into_inner)
+                                    {
+                                        pending.push(next.node);
+                                    }
+                                    if let Some(next) =
+                                        right.take_inner_for_drop().and_then(Arc::into_inner)
+                                    {
+                                        pending.push(next.node);
+                                    }
+                                }
+                                Node::Zero | Node::Param(_) | Node::MVar(_) => {}
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            Node::Zero | Node::Param(_) | Node::MVar(_) => return,
+        }
+    }
+}
+
 impl Drop for Level {
+    #[inline]
     fn drop(&mut self) {
-        let Some(root) = self.take_node_for_drop() else {
+        let Some(root) = self.take_inner_for_drop() else {
             return;
         };
-
-        // Destruction follows ownership, not syntax depth.  Unwrap unique nodes
-        // and move their child roots onto a heap worklist; shared nodes are only
-        // decremented.  The holder of the eventual final reference performs the
-        // same iterative drain, preserving exact `Arc` sharing without recursion.
-        let mut pending = vec![root];
-        let mut drained = 0usize;
-        while let Some(node) = pending.pop() {
-            let Some(node) = Arc::into_inner(node) else {
-                continue;
-            };
-            drained += 1;
-            if drained.is_multiple_of(4096) {
-                std::thread::yield_now();
-            }
-            match node {
-                Node::Succ(mut level) => pending.extend(level.take_node_for_drop()),
-                Node::Max(mut left, mut right) | Node::IMax(mut left, mut right) => {
-                    pending.extend(left.take_node_for_drop());
-                    pending.extend(right.take_node_for_drop());
-                }
-                Node::Zero | Node::Param(_) | Node::MVar(_) => {}
-            }
+        if let Some(inner) = Arc::into_inner(root)
+            && !matches!(inner.node, Node::Zero | Node::Param(_) | Node::MVar(_))
+        {
+            drop_unique_level_node(inner.node);
         }
     }
 }
@@ -1274,18 +1460,23 @@ mod tests {
     }
 
     #[test]
+    fn level_handle_is_pointer_sized() {
+        assert_eq!(std::mem::size_of::<Level>(), std::mem::size_of::<usize>());
+    }
+
+    #[test]
     fn fallible_smart_constructors_report_raw_depth_overflow() {
         let deep_name = Name::str(Name::anonymous(), "deep");
-        let boundary = Level {
-            node: Some(std::sync::Arc::new(Node::Param(deep_name.clone()))),
-            data: LevelData::pack(
+        let boundary = Level::with(
+            Node::Param(deep_name.clone()),
+            LevelData::pack(
                 mix_hash(SEED_PARAM, deep_name.hash()),
                 MAX_LEVEL_DEPTH,
                 false,
                 true,
             )
             .expect("the boundary depth itself packs"),
-        };
+        );
         let other = p("other");
         let expected = LevelTooDeep {
             depth: MAX_LEVEL_DEPTH + 1,
@@ -1912,7 +2103,7 @@ mod tests {
     /// test-only oracle: on shallow values recursion is safe, so it pins the exact
     /// verdict the iterative predicate must reproduce.
     fn recursive_level_eq(left: &Level, right: &Level) -> bool {
-        if left.data != right.data {
+        if left.data() != right.data() {
             return false;
         }
         if Arc::ptr_eq(left.node_arc(), right.node_arc()) {

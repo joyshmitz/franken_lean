@@ -1,0 +1,1269 @@
+//! Native equality, propositional saturation, arithmetic and bounded E-matching for grind.
+//!
+//! Every merge, propagation and case split retains an ordinary proof term.
+//! There is no arithmetic oracle or new axiom. Quantified facts instantiate
+//! their original proofs; Nat/Int arithmetic replays the native solver's
+//! certificates through the same admitted lemmas as omega. Other theories and
+//! custom configurations remain outside this fragment.
+//! A failure of this fragment is a nonrecoverable capability refusal: it must
+//! never make "try grind; ..." accept a script the pin would already have closed.
+use super::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+mod equalities;
+mod existentials;
+mod quantifiers;
+use equalities::Equalities;
+use quantifiers::{PatternKind, Quantifiers};
+
+type Error = NatDefinitionElabError;
+const MAX_FACTS: usize = 256;
+const MAX_SPLITS: usize = 9;
+
+fn name(text: &str) -> Name {
+    Name::from_components(text.split('.'))
+}
+fn constant(text: &str) -> Expr {
+    Expr::const_(name(text), Vec::new())
+}
+fn apply<const N: usize>(head: Expr, args: [Expr; N]) -> Expr {
+    args.into_iter().fold(head, Expr::app)
+}
+fn unsupported() -> Error {
+    error(TacticError::UnsupportedTactic(parser_kind(&[
+        "Tactic", "grind",
+    ])))
+}
+fn normalize(context: &mut Context, expression: &Expr) -> Result<Expr, Error> {
+    let mut expression = context.instantiate(expression)?;
+    if expression.has_expr_mvar() || expression.has_level_mvar() || expression.has_loose_bvars() {
+        return Err(unsupported());
+    }
+    loop {
+        expression = context.whnf_with_transparency(
+            &expression,
+            UnificationTransparency::Abbreviations,
+            true,
+        )?;
+        let mut head = &expression;
+        let mut arguments = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            context.tick()?;
+            arguments.push(a.clone());
+            head = f;
+        }
+        let ExprNode::Const {
+            name: head_name,
+            levels,
+        } = head.node()
+        else {
+            return Ok(expression);
+        };
+        if arguments.is_empty() || ![name("Not"), name("Ne")].contains(head_name) {
+            return Ok(expression);
+        }
+        // Negation is an interpreted connective even though the pin's `Not`
+        // declaration is semireducible. Unfold its actual admitted body only;
+        // arbitrary user functions keep the abbreviation-only policy above.
+        let Some(fln_env::constants::ConstantInfo::Defn(definition)) =
+            context.txn.env.find(head_name).cloned()
+        else {
+            return Ok(expression);
+        };
+        if definition.safety != fln_env::constants::DefinitionSafety::Safe {
+            return Ok(expression);
+        }
+        context.tick()?;
+        let mut unfolded =
+            context.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
+        for argument in arguments.into_iter().rev() {
+            context.tick()?;
+            unfolded = Expr::app(unfolded, argument);
+        }
+        if unfolded == expression {
+            return Ok(expression);
+        }
+        expression = unfolded;
+    }
+}
+fn convert(context: &mut Context, left: &Expr, right: &Expr) -> Result<bool, Error> {
+    let mut budget = UnificationBudget::new(context.kernel);
+    budget.transparency = UnificationTransparency::Abbreviations;
+    budget.max_assignments = 0;
+    budget.zeta_delta = true;
+    context.proof_types_match_with_budget(left, right, budget)
+}
+fn is_prop(context: &mut Context, expression: &Expr) -> Result<bool, Error> {
+    let Some(type_) = context.known_type(expression)? else {
+        return Ok(false);
+    };
+    let type_ = normalize(context, &type_)?;
+    Ok(matches!(type_.node(), ExprNode::Sort { level } if level.normalize_fixpoint().is_zero()))
+}
+fn binary(expression: &Expr, operator: &str) -> Option<(Expr, Expr)> {
+    let ExprNode::App { f, a: right } = expression.node() else {
+        return None;
+    };
+    let ExprNode::App { f: head, a: left } = f.node() else {
+        return None;
+    };
+    matches!(head.node(), ExprNode::Const { name: n, .. } if *n == name(operator))
+        .then(|| (left.clone(), right.clone()))
+}
+fn arrow(left: Expr, right: Expr) -> Expr {
+    Expr::forall_e(Name::anonymous(), left, right, BinderInfo::Default)
+}
+fn lambda(domain: Expr, body: Expr) -> Expr {
+    Expr::lam(Name::anonymous(), domain, body, BinderInfo::Default)
+}
+fn bound() -> Expr {
+    Expr::bvar(0).expect("grind proof binder")
+}
+fn false_elim(target: Expr, proof: Expr) -> Expr {
+    apply(
+        Expr::const_(name("False.elim"), vec![Level::zero()]),
+        [target, proof],
+    )
+}
+fn restore(context: &mut Context, before: Context) {
+    let spent = context.txn.budget.heartbeats_consumed;
+    let aux_names = context.aux_names.take();
+    *context = before;
+    context.txn.budget.heartbeats_consumed = spent;
+    context.aux_names = aux_names;
+}
+
+fn constructor_shape(context: &mut Context, value: &Expr) -> Result<Option<(Name, usize)>, Error> {
+    let mut head = normalize(context, value)?;
+    while let ExprNode::App { f, .. } = head.node() {
+        context.tick()?;
+        head = f.clone();
+    }
+    Ok(match head.node() {
+        ExprNode::Const { name, .. } => match context.txn.env.find(name) {
+            Some(fln_env::constants::ConstantInfo::Ctor(value)) => {
+                Some((name.clone(), value.num_fields as usize))
+            }
+            _ => None,
+        },
+        ExprNode::Lit {
+            literal: Literal::Nat(_),
+        } => Some((name("Nat"), 0)),
+        _ => None,
+    })
+}
+
+#[derive(Clone)]
+struct Rule {
+    premise: Expr,
+    conclusion: Expr,
+    proof: Expr,
+}
+
+#[derive(Clone, Default)]
+struct State {
+    graph: Equalities,
+    facts: Vec<Typed>,
+    indices: HashMap<Expr, usize>,
+    pending: VecDeque<Typed>,
+    queued: HashSet<Expr>,
+    rules: Vec<Rule>,
+    quantifiers: Quantifiers,
+    /// An unsuccessful theory query needs another attempt only after a new
+    /// fact arrives. Branches clone this cache and then add their assumption.
+    arithmetic_attempts: HashMap<Expr, usize>,
+    /// Each existential fact is opened once along a search branch. Its witness
+    /// remains local to the resulting Exists.elim proof, never a chosen value.
+    opened_existentials: HashSet<Expr>,
+}
+
+impl State {
+    fn enqueue(&mut self, context: &mut Context, mut fact: Typed) -> Result<(), Error> {
+        fact.type_ = normalize(context, &fact.type_)?;
+        if self.indices.contains_key(&fact.type_) || !self.queued.insert(fact.type_.clone()) {
+            return Ok(());
+        }
+        if self.facts.len() + self.pending.len() >= MAX_FACTS {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        self.pending.push_back(fact);
+        Ok(())
+    }
+
+    fn observe(&mut self, context: &mut Context, proposition: &Expr) -> Result<(), Error> {
+        let mut pending = vec![proposition.clone()];
+        let mut seen = HashSet::new();
+        while let Some(proposition) = pending.pop() {
+            context.tick()?;
+            let proposition = normalize(context, &proposition)?;
+            if !seen.insert(proposition.clone()) {
+                continue;
+            }
+            self.graph.intern(context, &proposition)?;
+            for operator in ["And", "Or", "Iff"] {
+                if let Some((left, right)) = binary(&proposition, operator) {
+                    pending.push(left.clone());
+                    pending.push(right.clone());
+                    if operator == "Iff" {
+                        pending.push(arrow(left.clone(), right.clone()));
+                        pending.push(arrow(right, left));
+                    }
+                }
+            }
+            if let ExprNode::ForallE {
+                binder_type, body, ..
+            } = proposition.node()
+                && !body.has_loose_bvars()
+                && is_prop(context, binder_type)?
+            {
+                pending.push(binder_type.clone());
+                pending.push(body.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn truth_equality(&mut self, context: &mut Context, fact: &Typed) -> Result<(), Error> {
+        let p = fact.type_.clone();
+        let true_ = constant("True");
+        let iff = apply(
+            constant("Iff.intro"),
+            [
+                p.clone(),
+                true_.clone(),
+                lambda(p.clone(), constant("True.intro")),
+                lambda(true_.clone(), fact.value.clone()),
+            ],
+        );
+        self.graph.add(
+            context,
+            &Typed {
+                value: apply(constant("propext"), [p.clone(), true_.clone(), iff]),
+                type_: equality::equation(Level::one(), Expr::sort(Level::zero()), p, true_),
+            },
+        )
+    }
+
+    fn expand(&mut self, context: &mut Context, fact: Typed) -> Result<(), Error> {
+        self.quantifiers
+            .register(context, &fact, &[], PatternKind::Local)?;
+        self.observe(context, &fact.type_)?;
+        self.graph.add(context, &fact)?;
+        self.truth_equality(context, &fact)?;
+        if let Some((left, right)) = binary(&fact.type_, "And") {
+            for (projection, type_) in [("And.left", left.clone()), ("And.right", right.clone())] {
+                self.enqueue(
+                    context,
+                    Typed {
+                        value: apply(
+                            constant(projection),
+                            [left.clone(), right.clone(), fact.value.clone()],
+                        ),
+                        type_,
+                    },
+                )?;
+            }
+        }
+        if let Some((left, right)) = binary(&fact.type_, "Iff") {
+            self.graph.add(
+                context,
+                &Typed {
+                    value: apply(
+                        constant("propext"),
+                        [left.clone(), right.clone(), fact.value.clone()],
+                    ),
+                    type_: equality::equation(
+                        Level::one(),
+                        Expr::sort(Level::zero()),
+                        left.clone(),
+                        right.clone(),
+                    ),
+                },
+            )?;
+            self.rules.push(Rule {
+                premise: left.clone(),
+                conclusion: right.clone(),
+                proof: apply(
+                    constant("Iff.mp"),
+                    [left.clone(), right.clone(), fact.value.clone()],
+                ),
+            });
+            self.rules.push(Rule {
+                premise: right.clone(),
+                conclusion: left.clone(),
+                proof: apply(constant("Iff.mpr"), [left, right, fact.value.clone()]),
+            });
+        }
+        if let ExprNode::ForallE {
+            binder_type, body, ..
+        } = fact.type_.node()
+            && !body.has_loose_bvars()
+            && is_prop(context, binder_type)?
+        {
+            self.rules.push(Rule {
+                premise: binder_type.clone(),
+                conclusion: body.clone(),
+                proof: fact.value.clone(),
+            });
+            if *body == constant("False") {
+                self.negated_existential(context, binder_type, &fact.value)?;
+                let iff = apply(
+                    constant("Iff.intro"),
+                    [
+                        binder_type.clone(),
+                        constant("False"),
+                        fact.value.clone(),
+                        lambda(constant("False"), false_elim(binder_type.clone(), bound())),
+                    ],
+                );
+                self.graph.add(
+                    context,
+                    &Typed {
+                        value: apply(
+                            constant("propext"),
+                            [binder_type.clone(), constant("False"), iff],
+                        ),
+                        type_: equality::equation(
+                            Level::one(),
+                            Expr::sort(Level::zero()),
+                            binder_type.clone(),
+                            constant("False"),
+                        ),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn truth(&mut self, context: &mut Context, target: &Expr) -> Result<Option<Expr>, Error> {
+        let target = normalize(context, target)?;
+        if let Some(index) = self.indices.get(&target) {
+            return Ok(Some(self.facts[*index].value.clone()));
+        }
+        if let Some(index) = self.indices.get(&constant("False")) {
+            return Ok(Some(false_elim(target, self.facts[*index].value.clone())));
+        }
+        if target == constant("True") {
+            return Ok(Some(constant("True.intro")));
+        }
+        if let Some((_, _, left, right)) = equality_target(&target)
+            && let Some(proof) = self.graph.equation(context, &left, &right)?
+        {
+            return Ok(Some(proof));
+        }
+        Ok(self
+            .graph
+            .equation(context, &target, &constant("True"))?
+            .map(|proof| {
+                apply(
+                    Expr::const_(name("Eq.mpr"), vec![Level::zero()]),
+                    [target, constant("True"), proof, constant("True.intro")],
+                )
+            }))
+    }
+
+    fn negative(
+        &mut self,
+        context: &mut Context,
+        proposition: &Expr,
+    ) -> Result<Option<Expr>, Error> {
+        let p = normalize(context, proposition)?;
+        Ok(self
+            .graph
+            .equation(context, &p, &constant("False"))?
+            .map(|proof| {
+                lambda(
+                    p.clone(),
+                    apply(
+                        Expr::const_(name("Eq.mp"), vec![Level::zero()]),
+                        [p, constant("False"), proof, bound()],
+                    ),
+                )
+            }))
+    }
+
+    fn construct(&mut self, context: &mut Context, proposition: &Expr) -> Result<(), Error> {
+        if let Some((left, right)) = binary(proposition, "And") {
+            if let (Some(a), Some(b)) = (self.truth(context, &left)?, self.truth(context, &right)?)
+            {
+                self.enqueue(
+                    context,
+                    Typed {
+                        type_: proposition.clone(),
+                        value: apply(constant("And.intro"), [left, right, a, b]),
+                    },
+                )?;
+            }
+        } else if let Some((left, right)) = binary(proposition, "Or") {
+            let proof = if let Some(proof) = self.truth(context, &left)? {
+                Some(apply(
+                    constant("Or.inl"),
+                    [left.clone(), right.clone(), proof],
+                ))
+            } else {
+                self.truth(context, &right)?
+                    .map(|proof| apply(constant("Or.inr"), [left.clone(), right.clone(), proof]))
+            };
+            if let Some(value) = proof {
+                self.enqueue(
+                    context,
+                    Typed {
+                        type_: proposition.clone(),
+                        value,
+                    },
+                )?;
+            }
+            if let Some(index) = self.indices.get(proposition).copied() {
+                let disjunction = self.facts[index].value.clone();
+                if let Some(no_left) = self.negative(context, &left)? {
+                    let value = apply(
+                        constant("Or.elim"),
+                        [
+                            left.clone(),
+                            right.clone(),
+                            right.clone(),
+                            disjunction.clone(),
+                            lambda(
+                                left.clone(),
+                                false_elim(right.clone(), Expr::app(no_left, bound())),
+                            ),
+                            lambda(right.clone(), bound()),
+                        ],
+                    );
+                    self.enqueue(
+                        context,
+                        Typed {
+                            type_: right.clone(),
+                            value,
+                        },
+                    )?;
+                }
+                if let Some(no_right) = self.negative(context, &right)? {
+                    let value = apply(
+                        constant("Or.elim"),
+                        [
+                            left.clone(),
+                            right.clone(),
+                            left.clone(),
+                            disjunction,
+                            lambda(left.clone(), bound()),
+                            lambda(
+                                right.clone(),
+                                false_elim(left.clone(), Expr::app(no_right, bound())),
+                            ),
+                        ],
+                    );
+                    self.enqueue(context, Typed { type_: left, value })?;
+                }
+            }
+        } else if let Some((left, right)) = binary(proposition, "Iff") {
+            if let (Some(a), Some(b)) = (
+                self.truth(context, &arrow(left.clone(), right.clone()))?,
+                self.truth(context, &arrow(right.clone(), left.clone()))?,
+            ) {
+                self.enqueue(
+                    context,
+                    Typed {
+                        type_: proposition.clone(),
+                        value: apply(constant("Iff.intro"), [left, right, a, b]),
+                    },
+                )?;
+            }
+        } else if let ExprNode::ForallE {
+            binder_type, body, ..
+        } = proposition.node()
+            && !body.has_loose_bvars()
+            && is_prop(context, binder_type)?
+        {
+            let value = if binder_type == body {
+                Some(lambda(binder_type.clone(), bound()))
+            } else if let Some(proof) = self.truth(context, body)? {
+                Some(lambda(binder_type.clone(), proof))
+            } else {
+                self.negative(context, binder_type)?.map(|proof| {
+                    lambda(
+                        binder_type.clone(),
+                        false_elim(body.clone(), Expr::app(proof, bound())),
+                    )
+                })
+            };
+            if let Some(value) = value {
+                self.enqueue(
+                    context,
+                    Typed {
+                        type_: proposition.clone(),
+                        value,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn saturate(&mut self, context: &mut Context, target: &Expr) -> Result<Option<Expr>, Error> {
+        loop {
+            while let Some(fact) = self.pending.pop_front() {
+                context.tick()?;
+                self.queued.remove(&fact.type_);
+                if self.indices.contains_key(&fact.type_) {
+                    continue;
+                }
+                self.indices.insert(fact.type_.clone(), self.facts.len());
+                self.facts.push(fact.clone());
+                self.expand(context, fact)?;
+            }
+            self.graph.saturate(context)?;
+            for evidence in std::mem::take(&mut self.graph.consequences) {
+                context.tick()?;
+                if let Some((_, _, left, right)) = equality_target(&evidence.type_)
+                    && let (Some((left_name, fields)), Some((right_name, _))) = (
+                        constructor_shape(context, &left)?,
+                        constructor_shape(context, &right)?,
+                    )
+                {
+                    // Do not let the generic injection helper unfold a
+                    // semireducible function that grind treats as uninterpreted.
+                    if let Some(false_) = context.constructor_clash_evidence(&evidence)? {
+                        self.enqueue(context, false_)?;
+                    } else if left_name == right_name {
+                        for index in 0..fields {
+                            context.tick()?;
+                            if let Some(field) =
+                                context.constructor_injection_evidence(&evidence, index)?
+                            {
+                                self.enqueue(context, field)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(proof) = self.truth(context, target)? {
+                return Ok(Some(proof));
+            }
+            for rule in self.rules.clone() {
+                context.tick()?;
+                if let Some(premise) = self.truth(context, &rule.premise)? {
+                    self.enqueue(
+                        context,
+                        Typed {
+                            type_: rule.conclusion,
+                            value: Expr::app(rule.proof, premise),
+                        },
+                    )?;
+                }
+            }
+            let propositions: Vec<_> = self
+                .graph
+                .nodes
+                .iter()
+                .filter(|node| node.proposition)
+                .map(|node| node.term.clone())
+                .collect();
+            for proposition in propositions {
+                context.tick()?;
+                if let Some(value) = self.truth(context, &proposition)? {
+                    self.enqueue(
+                        context,
+                        Typed {
+                            type_: proposition.clone(),
+                            value,
+                        },
+                    )?;
+                }
+                self.construct(context, &proposition)?;
+            }
+            if self.pending.is_empty() {
+                let instances = self.quantifiers.instantiate(context, &self.graph)?;
+                for instance in instances {
+                    self.enqueue(context, instance)?;
+                }
+            }
+            if self.pending.is_empty()
+                && let Some(proof) = self.arithmetic(context, target)?
+            {
+                return Ok(Some(proof));
+            }
+            if self.pending.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn arithmetic_congruence_candidates(
+        &self,
+        context: &mut Context,
+        mut pending: Vec<(Expr, Expr)>,
+    ) -> Result<Vec<Expr>, Error> {
+        // Traverse aligned terms from observed equalities or applications with
+        // shared function classes. Unrelated graph terms need no solver query.
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        while let Some((left, right)) = pending.pop() {
+            context.tick()?;
+            if left == right || !seen.insert((left.clone(), right.clone())) {
+                continue;
+            }
+            if seen.len() > MAX_FACTS {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            if let (ExprNode::App { f, a }, ExprNode::App { f: g, a: b }) =
+                (left.node(), right.node())
+            {
+                pending.push((f.clone(), g.clone()));
+                pending.push((a.clone(), b.clone()));
+            }
+            let Some(type_) = context.known_type(&left)? else {
+                continue;
+            };
+            let type_ = normalize(context, &type_)?;
+            if ![constant("Nat"), constant("Int")].contains(&type_) {
+                continue;
+            }
+            let Some(right_type) = context.known_type(&right)? else {
+                continue;
+            };
+            if normalize(context, &right_type)? == type_
+                && !self.graph.equivalent(context, &left, &right)?
+            {
+                candidates.push(equality::equation(Level::one(), type_, left, right));
+            }
+        }
+        Ok(candidates)
+    }
+
+    fn arithmetic(&mut self, context: &mut Context, target: &Expr) -> Result<Option<Expr>, Error> {
+        if context.source_scope.arithmetic.is_none()
+            || !context
+                .txn
+                .env
+                .contains(&name("Lean.Omega.Constraint.addInequality_sat"))
+        {
+            return Ok(None);
+        }
+        let mut facts = VecDeque::new();
+        for fact in &self.facts {
+            context.tick()?;
+            if context.omega_arithmetic_proposition(&fact.type_)? {
+                facts.push_back((fact.type_.clone(), fact.value.clone()));
+            }
+        }
+        // First detect contradictory arithmetic facts; then prove arithmetic
+        // propositions already observed by the equality/propositional engine.
+        // This feeds implication premises and E-matching consequences back into
+        // saturation instead of treating arithmetic as a final-goal-only tactic.
+        let mut candidates = Vec::new();
+        if !facts.is_empty() {
+            candidates.push(constant("False"));
+        }
+        candidates.push(target.clone());
+        candidates.extend(
+            self.graph
+                .nodes
+                .iter()
+                .filter(|node| node.proposition)
+                .map(|node| node.term.clone()),
+        );
+        let mut congruence = Some(
+            candidates
+                .iter()
+                .filter_map(equality_target)
+                .map(|(_, _, left, right)| (left, right))
+                .collect(),
+        );
+        let mut application_congruence = false;
+        let mut candidates = VecDeque::from(candidates);
+        loop {
+            // Let a newly proved argument equality reach congruence closure
+            // before unrelated application queries consume the remaining budget.
+            if application_congruence && !self.pending.is_empty() {
+                return Ok(None);
+            }
+            if candidates.is_empty() {
+                // Direct arithmetic and newly derived propositional facts get
+                // the first chance to close the goal. An unrelated large
+                // equality must not exhaust congruence search before that.
+                if !self.pending.is_empty() {
+                    return Ok(None);
+                }
+                let pairs = if let Some(pairs) = congruence.take() {
+                    pairs
+                } else if !application_congruence {
+                    application_congruence = true;
+                    self.graph.arithmetic_arguments(context)?
+                } else {
+                    return Ok(None);
+                };
+                candidates.extend(self.arithmetic_congruence_candidates(context, pairs)?);
+                continue;
+            }
+            let Some(proposition) = candidates.pop_front() else {
+                return Ok(None);
+            };
+            context.tick()?;
+            if self.arithmetic_attempts.get(&proposition) == Some(&self.facts.len())
+                || self.indices.contains_key(&proposition)
+            {
+                continue;
+            }
+            if proposition != constant("False")
+                && !context.omega_arithmetic_proposition(&proposition)?
+            {
+                continue;
+            }
+            self.arithmetic_attempts
+                .insert(proposition.clone(), self.facts.len());
+            let before = context.clone();
+            let result = context.omega_proof_from_facts(&proposition, facts.clone());
+            // A certificate attempt must not leave decision instances, local
+            // assumptions or assignments behind, even when it succeeds. Its
+            // returned proof binds its private assumptions; work stays charged.
+            restore(context, before);
+            let proof = match result {
+                Ok(proof) => proof,
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::ArithmeticNoContradiction | TacticError::ArithmeticUnsupported,
+                ))) => continue,
+                // Invalid certificates, cancellation and exhausted budgets are
+                // never converted to a failed search that `try` could recover.
+                Err(error) => return Err(error),
+            };
+            if proposition == constant("False") {
+                return Ok(Some(false_elim(target.clone(), proof)));
+            }
+            if &proposition == target {
+                return Ok(Some(proof));
+            }
+            self.enqueue(
+                context,
+                Typed {
+                    type_: proposition,
+                    value: proof,
+                },
+            )?;
+        }
+    }
+
+    fn solve(
+        &mut self,
+        context: &mut Context,
+        target: &Expr,
+        depth: usize,
+    ) -> Result<Option<Expr>, Error> {
+        if let Some(proof) = self.saturate(context, target)? {
+            return Ok(Some(proof));
+        }
+        if let Some(fact) = self.unopened_existential(context)? {
+            return self.eliminate_existential(context, target, depth, &fact);
+        }
+        let mut propositions = vec![target.clone()];
+        propositions.extend(
+            self.graph
+                .nodes
+                .iter()
+                .filter(|node| node.proposition)
+                .map(|node| node.term.clone()),
+        );
+        let mut selected = None;
+        for proposition in propositions {
+            context.tick()?;
+            if proposition == constant("True")
+                || proposition == constant("False")
+                || matches!(proposition.node(), ExprNode::ForallE { .. })
+                || ["And", "Or", "Iff"]
+                    .iter()
+                    .any(|operator| binary(&proposition, operator).is_some())
+                || self.truth(context, &proposition)?.is_some()
+                || self.negative(context, &proposition)?.is_some()
+            {
+                continue;
+            }
+            selected = Some(proposition);
+            break;
+        }
+        let Some(proposition) = selected else {
+            return Ok(None);
+        };
+        if depth >= MAX_SPLITS {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        let mut branches = Vec::new();
+        for hypothesis in [
+            proposition.clone(),
+            arrow(proposition.clone(), constant("False")),
+        ] {
+            let before = context.clone();
+            let mut branch = self.clone();
+            let local = context.equality_local(hypothesis.clone())?;
+            context.txn.lctx.add_param(
+                local.id.clone(),
+                local.user_name.clone(),
+                hypothesis.clone(),
+                BinderInfo::Default,
+            );
+            let result = (|| {
+                branch.enqueue(
+                    context,
+                    Typed {
+                        value: Expr::fvar(local.id.clone()),
+                        type_: hypothesis,
+                    },
+                )?;
+                branch
+                    .solve(context, target, depth + 1)?
+                    .map(|proof| context.close_equality_binder(&local, proof, true))
+                    .transpose()
+            })();
+            restore(context, before);
+            let Some(proof) = result? else {
+                return Ok(None);
+            };
+            branches.push(proof);
+        }
+        Ok(Some(apply(
+            constant("Classical.byCases"),
+            [
+                proposition,
+                target.clone(),
+                branches[0].clone(),
+                branches[1].clone(),
+            ],
+        )))
+    }
+}
+
+impl Context {
+    fn grind_pattern_kind(&mut self, syntax: &Syntax) -> Result<Option<PatternKind>, Error> {
+        let parts = expect_null_args(syntax, "grind modifier")?;
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let [modifier] = parts else {
+            return Err(unsupported());
+        };
+        let [modifier] = expect_node(
+            modifier,
+            &parser_kind(&["Attr", "grindMod"]),
+            1,
+            "grind modifier",
+        )?
+        else {
+            return Err(unsupported());
+        };
+        let Syntax::Node { kind, args, .. } = modifier else {
+            return Err(unsupported());
+        };
+        if *kind == parser_kind(&["Attr", "grindUsr"]) {
+            let [keyword] = args.as_slice() else {
+                return Err(unsupported());
+            };
+            expect_atom(keyword, "usr", "registered grind patterns")?;
+            return Ok(Some(PatternKind::User));
+        }
+        for (node, atoms, selection) in [
+            ("grindEq", &["="][..], PatternKind::EqualityLeft),
+            ("grindEqRhs", &["=", "_"][..], PatternKind::EqualityRight),
+            (
+                "grindEqBoth",
+                &["_", "=", "_"][..],
+                PatternKind::EqualityBoth,
+            ),
+        ] {
+            if *kind != parser_kind(&["Attr", node]) {
+                continue;
+            }
+            if args.len() != atoms.len() + 1 {
+                return Err(unsupported());
+            }
+            for (atom, text) in args.iter().zip(atoms) {
+                expect_atom(atom, text, "grind equality modifier")?;
+            }
+            if !expect_null_args(&args[atoms.len()], "grind generalization")?.is_empty() {
+                return Err(unsupported());
+            }
+            return Ok(Some(selection));
+        }
+        for (node, spellings, generalize, selection) in [
+            ("grindFwd", ["→", "->"], false, PatternKind::Forward),
+            ("grindBwd", ["←", "<-"], true, PatternKind::Backward),
+            ("grindLR", ["⇒", "=>"], false, PatternKind::LeftRight),
+            ("grindRL", ["⇐", "<="], false, PatternKind::RightLeft),
+            ("grindDef", [".", "·"], true, PatternKind::Default),
+        ] {
+            if *kind != parser_kind(&["Attr", node]) {
+                continue;
+            }
+            if args.len() != 1 + usize::from(generalize)
+                || (generalize && !expect_null_args(&args[1], "grind generalization")?.is_empty())
+            {
+                return Err(unsupported());
+            }
+            let [token] = expect_node(
+                &args[0],
+                &Name::from_components(["patternIgnore"]),
+                1,
+                "grind direction",
+            )?
+            else {
+                return Err(unsupported());
+            };
+            for spelling in spellings {
+                if let Ok([atom]) = expect_node(
+                    token,
+                    &Name::from_components(["token", spelling]),
+                    1,
+                    "grind direction token",
+                ) {
+                    expect_atom(atom, spelling, "grind direction")?;
+                    return Ok(Some(selection));
+                }
+            }
+            return Err(unsupported());
+        }
+        Err(unsupported())
+    }
+
+    fn grind_parameters<'a>(
+        &mut self,
+        syntax: &'a Syntax,
+    ) -> Result<Vec<(&'a Syntax, Option<PatternKind>)>, Error> {
+        let parts = expect_null_args(syntax, "grind parameters")?;
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let [open, entries, close] = parts else {
+            return Err(unsupported());
+        };
+        expect_atom(open, "[", "grind parameters")?;
+        expect_atom(close, "]", "grind parameters")?;
+        let entries = expect_null_args(entries, "grind parameters")?;
+        if !entries.is_empty() && entries.len() % 2 == 0 {
+            return Err(unsupported());
+        }
+        let mut terms = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            self.tick()?;
+            if index % 2 == 1 {
+                expect_atom(entry, ",", "grind parameter separator")?;
+                continue;
+            }
+            let [entry] = expect_node(
+                entry,
+                &parser_kind(&["Tactic", "grindParam"]),
+                1,
+                "grind parameter",
+            )
+            .map_err(|_| unsupported())?
+            else {
+                return Err(unsupported());
+            };
+            let [modifier, term] = expect_node(
+                entry,
+                &parser_kind(&["Tactic", "grindLemma"]),
+                2,
+                "grind lemma",
+            )
+            .map_err(|_| unsupported())?
+            else {
+                return Err(unsupported());
+            };
+            terms.push((term, self.grind_pattern_kind(modifier)?));
+        }
+        Ok(terms)
+    }
+
+    fn grind_global_lemma(&mut self, resolved: &Name) -> Result<(Typed, Vec<Name>), Error> {
+        self.grind_global_evidence(resolved, false)
+    }
+
+    fn grind_global_evidence(
+        &mut self,
+        resolved: &Name,
+        user_pattern: bool,
+    ) -> Result<(Typed, Vec<Name>), Error> {
+        let info = self
+            .txn
+            .env
+            .find(resolved)
+            .cloned()
+            .ok_or_else(unsupported)?;
+        let admitted = match &info {
+            fln_env::constants::ConstantInfo::Thm(_)
+            | fln_env::constants::ConstantInfo::Axiom(_)
+            | fln_env::constants::ConstantInfo::Ctor(_) => true,
+            fln_env::constants::ConstantInfo::Defn(definition) => {
+                user_pattern && definition.safety == fln_env::constants::DefinitionSafety::Safe
+            }
+            fln_env::constants::ConstantInfo::Opaque(value) => user_pattern && !value.is_unsafe,
+            _ => false,
+        };
+        if !admitted {
+            return Err(unsupported());
+        }
+        let base = info.constant_val();
+        let mut level_params = Vec::new();
+        for _ in &base.level_params {
+            // These names belong to this matching template, never to the
+            // caller's universe context. Every one must be instantiated
+            // from the selected ground applications before proof use.
+            level_params.push(self.fresh_name()?);
+        }
+        let levels: Vec<_> = level_params.iter().cloned().map(Level::param).collect();
+        let evidence = Typed {
+            value: Expr::const_(resolved.clone(), levels.clone()),
+            type_: self.instantiate_params(&base.type_, &base.level_params, &levels)?,
+        };
+        let evidence = Typed {
+            value: normalize(self, &evidence.value)?,
+            type_: normalize(self, &evidence.type_)?,
+        };
+        if !is_prop(self, &evidence.type_)? {
+            return Err(unsupported());
+        }
+        Ok((evidence, level_params))
+    }
+
+    fn grind_registered_pattern(
+        &mut self,
+        quantifiers: &mut Quantifiers,
+        row: &crate::grind_patterns::GrindPattern,
+    ) -> Result<(), Error> {
+        self.tick()?;
+        let (evidence, level_params) = self.grind_global_evidence(&row.declaration, true)?;
+        quantifiers.register_explicit(self, &evidence, &level_params, row)
+    }
+
+    /// A selected definition contributes its admitted equations, each with its
+    /// left-hand side as a trigger. The source command stream realizes those
+    /// equations through both checker seats before this tactic can read them.
+    fn grind_definition_equations(
+        &mut self,
+        syntax: &Syntax,
+        modifier: Option<PatternKind>,
+    ) -> Result<Option<Vec<Name>>, Error> {
+        let Syntax::Ident { val, .. } = syntax else {
+            return Ok(None);
+        };
+        if self.txn.lctx.find_by_user_name(val).is_some() {
+            return Ok(None);
+        }
+        let (Some(resolved), explicit_target) = self.resolve_unambiguous_identifier_name(syntax)?
+        else {
+            return Ok(None);
+        };
+        if !explicit_target && self.txn.lctx.find_by_user_name(&resolved).is_some() {
+            return Ok(None);
+        }
+        let Some(fln_env::constants::ConstantInfo::Defn(definition)) = self.txn.env.find(&resolved)
+        else {
+            return Ok(None);
+        };
+        if definition.safety != fln_env::constants::DefinitionSafety::Safe {
+            return Err(unsupported());
+        }
+        let reducibility = crate::reducibility::table(&self.txn.env).map_err(|problem| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(problem),
+            )))
+        })?;
+        if reducibility.get(&resolved).map_or(
+            definition.hints == fln_env::constants::ReducibilityHints::Abbrev,
+            |status| status == crate::reducibility::Reducibility::Reducible,
+        ) || !matches!(
+            modifier,
+            None | Some(PatternKind::Default | PatternKind::EqualityLeft)
+        ) {
+            // At the pin, reducible definitions are already unfolded and an
+            // explicit definition selection accepts only `=` or default.
+            return Err(unsupported());
+        }
+        let Some((_, equations)) = self.rewrite_rule_equations(syntax)? else {
+            return Err(unsupported());
+        };
+        Ok(Some(equations))
+    }
+
+    fn grind_lemma(&mut self, syntax: &Syntax) -> Result<(Typed, Vec<Name>), Error> {
+        if let Syntax::Ident { val, .. } = syntax {
+            // Bare local names are redundant parameters at the pin, which
+            // already activates quantified hypotheses automatically.
+            if self.txn.lctx.find_by_user_name(val).is_some() {
+                return Err(unsupported());
+            }
+            let resolved = self
+                .resolve_source_name(val)?
+                .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))?;
+            return self.grind_global_lemma(&resolved);
+        }
+        // As for rewrite/simp, do not re-enter the proof driver through a
+        // syntax client while this proof worklist frame is active.
+        let mut pending = vec![syntax];
+        while let Some(term) = pending.pop() {
+            self.tick()?;
+            if let Syntax::Node { kind, args, .. } = term {
+                if kind == &parser_kind(&["Term", "byTactic"]) {
+                    return Err(unsupported());
+                }
+                pending.extend(args);
+            }
+        }
+        let evidence = self.term(syntax, None)?;
+        let evidence = Typed {
+            value: normalize(self, &evidence.value)?,
+            type_: normalize(self, &evidence.type_)?,
+        };
+        if !is_prop(self, &evidence.type_)? {
+            return Err(unsupported());
+        }
+        Ok((evidence, Vec::new()))
+    }
+
+    pub(super) fn grind_proof_goal(
+        &mut self,
+        mut goal: ProofGoal,
+        syntax: &[Syntax],
+    ) -> Result<(), Error> {
+        self.require_declared_tactic(&["Lean", "Parser", "Tactic", "grind"])?;
+        if !self.txn.env.contains(&name("Lean.Parser.Tactic.grind")) {
+            return Err(failure(SourceInferenceError::UnknownConstant(name(
+                "Lean.Parser.Tactic.grind",
+            ))));
+        }
+        let [keyword, config, only, parameters, interactive] = syntax else {
+            return Err(unsupported());
+        };
+        expect_atom(keyword, "grind", "grind tactic")?;
+        if expect_default_config(config, "grind configuration").is_err() {
+            return Err(unsupported());
+        }
+        let only = match expect_null_args(only, "grind only")? {
+            [] => false,
+            [keyword] => {
+                expect_atom(keyword, "only", "grind only")?;
+                true
+            }
+            _ => return Err(unsupported()),
+        };
+        if !expect_null_args(interactive, "grind interactive block")?.is_empty() {
+            return Err(unsupported());
+        }
+        let parameters = self.grind_parameters(parameters)?;
+        let before = self.clone();
+        let result = (|| {
+            self.txn.lctx = goal.lctx.clone();
+            loop {
+                let target = normalize(self, &goal.target)?;
+                if !matches!(
+                    target.node(),
+                    ExprNode::ForallE { .. } | ExprNode::LetE { .. }
+                ) {
+                    break;
+                }
+                self.tick()?;
+                let name = self.fresh_name()?;
+                self.introduce_proof_binder(&mut goal, name)?;
+            }
+            goal.lctx = self.txn.lctx.clone();
+            let target = normalize(self, &goal.target)?;
+            if !is_prop(self, &target)? {
+                return Err(unsupported());
+            }
+            let mut state = State::default();
+            state.observe(self, &target)?;
+            for local in goal.lctx.decls().to_vec() {
+                self.tick()?;
+                if !self.is_matrix_hypothesis(&local) && is_prop(self, &local.type_)? {
+                    state.enqueue(
+                        self,
+                        Typed {
+                            type_: local.type_,
+                            value: Expr::fvar(local.id),
+                        },
+                    )?;
+                }
+            }
+            let registered = crate::grind_patterns::read(&self.txn.env)
+                .map_err(crate::source::grind_patterns::registry_error)?;
+            if !only {
+                for row in &registered {
+                    self.grind_registered_pattern(&mut state.quantifiers, row)?;
+                }
+            }
+            for (parameter, modifier) in parameters {
+                if modifier == Some(PatternKind::User) {
+                    // The pin uses `usr` only to restore a declaration's user
+                    // patterns in `grind only`; ordinary `[thm]` infers patterns.
+                    if !only || !matches!(parameter, Syntax::Ident { .. }) {
+                        return Err(unsupported());
+                    }
+                    let (Some(resolved), _) =
+                        self.resolve_unambiguous_identifier_name(parameter)?
+                    else {
+                        return Err(unsupported());
+                    };
+                    let mut found = false;
+                    for row in &registered {
+                        self.tick()?;
+                        if row.declaration == resolved {
+                            self.grind_registered_pattern(&mut state.quantifiers, row)?;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(unsupported());
+                    }
+                    continue;
+                }
+                if let Some(equations) = self.grind_definition_equations(parameter, modifier)? {
+                    for equation in equations {
+                        self.tick()?;
+                        let (evidence, level_params) = self.grind_global_lemma(&equation)?;
+                        if !state.quantifiers.register(
+                            self,
+                            &evidence,
+                            &level_params,
+                            PatternKind::Definition,
+                        )? {
+                            return Err(unsupported());
+                        }
+                    }
+                    continue;
+                }
+                let (evidence, level_params) = self.grind_lemma(parameter)?;
+                if matches!(evidence.type_.node(), ExprNode::ForallE { .. }) {
+                    // An unmodified global name takes the pin's `.infer` route, which
+                    // prefers minimal indexable triggers; a term parameter does not.
+                    let kind = modifier.unwrap_or(if matches!(parameter, Syntax::Ident { .. }) {
+                        PatternKind::Parameter
+                    } else {
+                        PatternKind::Default
+                    });
+                    if !state
+                        .quantifiers
+                        .register(self, &evidence, &level_params, kind)?
+                    {
+                        return Err(unsupported());
+                    }
+                } else {
+                    if modifier.is_some()
+                        || !level_params.is_empty()
+                        || matches!(parameter, Syntax::Ident { .. })
+                    {
+                        // A bare declaration uses the pin's theorem-pattern
+                        // path even when ground. In particular, `[falseAx]`
+                        // is invalid, while the explicit proof `[(falseAx)]`
+                        // is an extra fact. Ground declaration pattern
+                        // inference is not implemented by this fragment.
+                        return Err(unsupported());
+                    }
+                    state.enqueue(self, evidence)?;
+                }
+            }
+            let proof = state.solve(self, &target, 0)?.ok_or_else(unsupported)?;
+            self.close_proof_goal(goal, proof)
+        })();
+        if result.is_err() {
+            restore(self, before);
+        }
+        result
+    }
+}

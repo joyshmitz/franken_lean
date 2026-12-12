@@ -16,19 +16,60 @@
 
 use std::path::{Path, PathBuf};
 
-use fln::{Budget, Declaration, Engine, EngineAdmissionLimits, Environment, KVMap, Outcome};
+use fln::{
+    Budget, Declaration, Engine, EngineAdmissionLimits, Environment, KVMap, OleanCheckLimits,
+    Outcome,
+};
 use fln_env::constants::ConstantInfo;
 use fln_olean::decl::DeclDecoder;
 use fln_olean::region::{OleanView, WalkBudget};
 
+/// A module name with its exported, server and private `.olean` parts.
+type RawModule = (fln_core::name::Name, Vec<u8>, Vec<u8>, Vec<u8>);
+
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FLN_REFERENCE_LIB") {
-        let path = PathBuf::from(path);
-        return path.is_dir().then_some(path);
+    let tag = fln_olean::format::PIN_TAG;
+    let is_valid = |p: &Path| p.join("Init/Prelude.olean").is_file();
+    if let Some(path) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && is_valid(&path)
+    {
+        return Some(path);
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    path.is_dir().then_some(path)
+    if let Some(lean_bin) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && let Some(lib) = lean_bin
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("lib/lean"))
+        && is_valid(&lib)
+    {
+        return Some(lib);
+    }
+    if let Some(elan_home) = std::env::var_os("ELAN_HOME").map(PathBuf::from) {
+        let path = elan_home
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if is_valid(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let path = home
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if is_valid(&path) {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set but pinned Reference stdlib {tag} (Init/Prelude.olean) is absent"
+    );
+    eprintln!(
+        "SKIP: pinned Reference stdlib {tag} not installed (set FLN_REQUIRE_REFERENCE=1 to fail)"
+    );
+    None
 }
 
 fn pinned_nat_block(lib: &Path) -> fln_kernel::InductiveBlock {
@@ -77,11 +118,10 @@ fn pinned_nat_block(lib: &Path) -> fln_kernel::InductiveBlock {
 }
 
 #[test]
-#[ignore = "requires the pinned Lean v4.32.0 Init.Prelude companion chain"]
 fn pinned_init_nat_completes_the_two_checker_council() {
-    let lib = reference_lib().expect(
-        "pinned Reference library is unavailable; install Lean v4.32.0 or set FLN_REFERENCE_LIB before invoking this ignored real-artifact test",
-    );
+    let Some(lib) = reference_lib() else {
+        return;
+    };
     let block = pinned_nat_block(&lib);
 
     assert_eq!(block.types.len(), 1, "Nat is one inductive type");
@@ -115,6 +155,5769 @@ fn pinned_init_nat_completes_the_two_checker_council() {
         }
         Outcome::InternalFault(fault) => {
             panic!("pinned Nat council faulted: {fault:?}")
+        }
+    }
+}
+
+#[test]
+fn pinned_init_prelude_reaches_two_checker_council_frontier() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let base = lib.join("Init/Prelude.olean");
+    let exported = std::fs::read(&base).expect("read exported Prelude");
+    let server_path = base.with_extension("olean.server");
+    let server = std::fs::read(&server_path).expect("read Prelude server companion");
+    let private_path = base.with_extension("olean.private");
+    let private = std::fs::read(&private_path).expect("read Prelude private companion");
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(64 * 1024 * 1024, Budget::for_stack_bytes(2 * 1024 * 1024));
+    let result = engine.check_olean_artifact_parts(
+        &exported,
+        Some(&server),
+        Some(&private),
+        &KVMap::new(),
+        limits,
+    );
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!(
+                "COMPLETE: checked {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 2314);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
+    let lib = reference_lib()?;
+    let base = lib.join("Init/Prelude.olean");
+    let exported = std::fs::read(&base).expect("read exported Prelude");
+    let server_path = base.with_extension("olean.server");
+    let server = std::fs::read(&server_path).expect("read Prelude server companion");
+    let private_path = base.with_extension("olean.private");
+    let private = std::fs::read(&private_path).expect("read Prelude private companion");
+    let view = OleanView::parse_with_dependencies(&private, &[&exported, &server]).expect("parse");
+    let infos = DeclDecoder::new(&view, WalkBudget::default())
+        .decode_module_constants()
+        .expect("decode");
+    let owners: std::collections::BTreeMap<_, _> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name().clone(), i))
+        .collect();
+    let mut needed = std::collections::BTreeSet::new();
+    let mut queue = vec![fln_core::name::Name::from_components(
+        target.iter().copied(),
+    )];
+    loop {
+        let mut added = false;
+        while let Some(name) = queue.pop() {
+            if !needed.insert(name.clone()) {
+                continue;
+            }
+            added = true;
+            if let Some(&idx) = owners.get(&name) {
+                let info = &infos[idx];
+                let mut exprs = vec![info.constant_val().type_.clone()];
+                match info {
+                    ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                    ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                    ConstantInfo::Ctor(c) => exprs.push(c.base.type_.clone()),
+                    _ => {}
+                }
+                for e in exprs {
+                    let mut stack = vec![e];
+                    while let Some(cur) = stack.pop() {
+                        match cur.node() {
+                            fln_core::expr::ExprNode::Const { name, .. } => {
+                                if !needed.contains(name) {
+                                    queue.push(name.clone());
+                                }
+                            }
+                            fln_core::expr::ExprNode::App { f, a } => {
+                                stack.push(f.clone());
+                                stack.push(a.clone());
+                            }
+                            fln_core::expr::ExprNode::Lam {
+                                binder_type, body, ..
+                            }
+                            | fln_core::expr::ExprNode::ForallE {
+                                binder_type, body, ..
+                            } => {
+                                stack.push(binder_type.clone());
+                                stack.push(body.clone());
+                            }
+                            fln_core::expr::ExprNode::LetE {
+                                type_, value, body, ..
+                            } => {
+                                stack.push(type_.clone());
+                                stack.push(value.clone());
+                                stack.push(body.clone());
+                            }
+                            fln_core::expr::ExprNode::Proj { expr, .. } => {
+                                stack.push(expr.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for info in &infos {
+            match info {
+                ConstantInfo::Induct(ind) => {
+                    if needed.contains(&ind.base.name) || ind.all.iter().any(|m| needed.contains(m))
+                    {
+                        for m in &ind.all {
+                            if !needed.contains(m) {
+                                queue.push(m.clone());
+                            }
+                        }
+                        for c in &ind.ctors {
+                            if !needed.contains(c) {
+                                queue.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                ConstantInfo::Ctor(ctor) => {
+                    if needed.contains(&ctor.induct) || needed.contains(&ctor.base.name) {
+                        if !needed.contains(&ctor.induct) {
+                            queue.push(ctor.induct.clone());
+                        }
+                        if !needed.contains(&ctor.base.name) {
+                            queue.push(ctor.base.name.clone());
+                        }
+                    }
+                }
+                ConstantInfo::Rec(rec) => {
+                    if rec.all.iter().any(|m| needed.contains(m)) || needed.contains(&rec.base.name)
+                    {
+                        if !needed.contains(&rec.base.name) {
+                            queue.push(rec.base.name.clone());
+                        }
+                        for m in &rec.all {
+                            if !needed.contains(m) {
+                                queue.push(m.clone());
+                            }
+                        }
+                    }
+                }
+                ConstantInfo::Defn(defn) => {
+                    if defn.all.iter().any(|m| needed.contains(m)) {
+                        for m in &defn.all {
+                            if !needed.contains(m) {
+                                queue.push(m.clone());
+                            }
+                        }
+                    }
+                }
+                ConstantInfo::Quot(_) if needed.contains(info.name()) => {
+                    for q in [
+                        fln_core::name::Name::from_components(["Quot"]),
+                        fln_core::name::Name::from_components(["Quot", "mk"]),
+                        fln_core::name::Name::from_components(["Quot", "lift"]),
+                        fln_core::name::Name::from_components(["Quot", "ind"]),
+                    ] {
+                        if !needed.contains(&q) {
+                            queue.push(q);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if queue.is_empty() && !added {
+            break;
+        }
+    }
+    let subset: Vec<ConstantInfo> = infos
+        .into_iter()
+        .filter(|c| needed.contains(c.name()))
+        .collect();
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(64 * 1024 * 1024, Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut decoded =
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode");
+    decoded.constants = subset;
+    Some(
+        engine
+            .check_decoded_olean(decoded, &KVMap::new(), limits)
+            .expect("check_decoded_olean failed"),
+    )
+}
+
+#[test]
+fn inspect_char_of_nat_proof_2() {
+    let Some(outcome) = check_decl_closure(&["Char", "ofNat", "_proof_2"]) else {
+        return;
+    };
+    let Outcome::Complete(checked) = outcome else {
+        panic!("Char.ofNat._proof_2 dependency closure must pass council, got: {outcome:?}");
+    };
+    assert!(!checked.declarations.is_empty());
+}
+
+#[test]
+fn inspect_nat_mod_core_lt() {
+    let Some(outcome) = check_decl_closure(&["Nat", "modCore_lt"]) else {
+        return;
+    };
+    let Outcome::Complete(checked) = outcome else {
+        panic!("Nat.modCore_lt dependency closure must pass council, got: {outcome:?}");
+    };
+    assert!(!checked.declarations.is_empty());
+}
+
+#[test]
+fn inspect_lean_parser_descr() {
+    let Some(outcome) = check_decl_closure(&["Lean", "ParserDescr"]) else {
+        return;
+    };
+    let Outcome::Complete(checked) = outcome else {
+        panic!("Lean.ParserDescr dependency closure must pass council, got: {outcome:?}");
+    };
+    assert!(!checked.declarations.is_empty());
+}
+
+#[test]
+fn inspect_lean_syntax() {
+    let Some(outcome) = check_decl_closure(&["Lean", "Syntax"]) else {
+        return;
+    };
+    let Outcome::Complete(checked) = outcome else {
+        panic!("Lean.Syntax dependency closure must pass council, got: {outcome:?}");
+    };
+    assert!(!checked.declarations.is_empty());
+}
+
+#[test]
+fn inspect_lean_parser_descr_no_confusion() {
+    let Some(outcome) = check_decl_closure(&["Lean", "ParserDescr", "noConfusion"]) else {
+        return;
+    };
+    let Outcome::Complete(checked) = outcome else {
+        panic!(
+            "Lean.ParserDescr.noConfusion dependency closure must pass council, got: {outcome:?}"
+        );
+    };
+    assert!(!checked.declarations.is_empty());
+}
+
+#[test]
+fn pinned_init_coe_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 2);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn inspect_init_notation_module() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let notation_base = lib.join("Init/Notation.olean");
+    let exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let decoded = fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        .expect("decode Notation");
+
+    eprintln!("Init.Notation module imports:");
+    for import in &decoded.module.imports {
+        eprintln!("  import: {}", import.module.to_display_string());
+    }
+    eprintln!("Init.Notation constant count: {}", decoded.constants.len());
+    let mut inducts = Vec::new();
+    let mut ctors = Vec::new();
+    let mut recs = Vec::new();
+    let mut defs = Vec::new();
+    let mut thms = Vec::new();
+    let mut axioms = Vec::new();
+    let mut opaques = Vec::new();
+    let mut quots = Vec::new();
+    for c in &decoded.constants {
+        match c {
+            ConstantInfo::Induct(i) => inducts.push(i.base.name.to_display_string()),
+            ConstantInfo::Ctor(ctor) => ctors.push(ctor.base.name.to_display_string()),
+            ConstantInfo::Rec(r) => recs.push(r.base.name.to_display_string()),
+            ConstantInfo::Defn(d) => defs.push(d.base.name.to_display_string()),
+            ConstantInfo::Thm(t) => thms.push(t.base.name.to_display_string()),
+            ConstantInfo::Axiom(a) => axioms.push(a.base.name.to_display_string()),
+            ConstantInfo::Opaque(o) => opaques.push(o.base.name.to_display_string()),
+            ConstantInfo::Quot(q) => quots.push(q.base.name.to_display_string()),
+        }
+    }
+    eprintln!("Inductives ({}): {:?}", inducts.len(), inducts);
+    eprintln!("Ctors ({}): {:?}", ctors.len(), ctors);
+    eprintln!("Recs ({}): {:?}", recs.len(), recs);
+    eprintln!("Axioms ({}): {:?}", axioms.len(), axioms);
+    eprintln!("Opaques ({}): {:?}", opaques.len(), opaques);
+    eprintln!("Quots ({}): {:?}", quots.len(), quots);
+    eprintln!("Defs count: {}", defs.len());
+    eprintln!("Thms count: {}", thms.len());
+    for c in &decoded.constants {
+        if c.name()
+            .to_display_string()
+            .starts_with("Lean.Parser.Category")
+        {
+            eprintln!("  {:?}: {:?}", c.name().to_display_string(), c);
+        }
+    }
+}
+
+#[test]
+fn preflight_init_notation_dependencies() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let prelude = load("Init/Prelude");
+    let coe = load("Init/Coe");
+    let notation = load("Init/Notation");
+
+    let mut available = std::collections::BTreeSet::new();
+    for c in &prelude.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &coe.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &notation.constants {
+        available.insert(c.name().clone());
+    }
+
+    eprintln!(
+        "Total available constants: Prelude={}, Coe={}, Notation={}",
+        prelude.constants.len(),
+        coe.constants.len(),
+        notation.constants.len()
+    );
+
+    let mut missing = std::collections::BTreeSet::new();
+    for c in &notation.constants {
+        let mut exprs = vec![c.constant_val().type_.clone()];
+        match c {
+            ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+            ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+            ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+            _ => {}
+        }
+        for e in exprs {
+            let mut stack = vec![e];
+            while let Some(cur) = stack.pop() {
+                match cur.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } => {
+                        if !available.contains(name) {
+                            missing.insert((c.name().clone(), name.clone()));
+                        }
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => {
+                        stack.push(f.clone());
+                        stack.push(a.clone());
+                    }
+                    fln_core::expr::ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | fln_core::expr::ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(binder_type.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(type_.clone());
+                        stack.push(value.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::Proj { expr, .. } => {
+                        stack.push(expr.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    eprintln!("Missing constants count: {}", missing.len());
+    for (caller, dep) in &missing {
+        eprintln!(
+            "  caller {} needs missing: {}",
+            caller.to_display_string(),
+            dep.to_display_string()
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "all dependencies of Init.Notation must be available"
+    );
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 3);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn inspect_init_tactics_module() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let decoded = fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        .expect("decode Tactics");
+
+    eprintln!("Init.Tactics module imports:");
+    for import in &decoded.module.imports {
+        eprintln!("  import: {}", import.module.to_display_string());
+    }
+    eprintln!("Init.Tactics constant count: {}", decoded.constants.len());
+    let mut inducts = Vec::new();
+    let mut ctors = Vec::new();
+    let mut recs = Vec::new();
+    let mut defs = Vec::new();
+    let mut thms = Vec::new();
+    let mut axioms = Vec::new();
+    let mut opaques = Vec::new();
+    let mut quots = Vec::new();
+    for c in &decoded.constants {
+        match c {
+            ConstantInfo::Induct(i) => inducts.push(i.base.name.to_display_string()),
+            ConstantInfo::Ctor(ctor) => ctors.push(ctor.base.name.to_display_string()),
+            ConstantInfo::Rec(r) => recs.push(r.base.name.to_display_string()),
+            ConstantInfo::Defn(d) => defs.push(d.base.name.to_display_string()),
+            ConstantInfo::Thm(t) => thms.push(t.base.name.to_display_string()),
+            ConstantInfo::Axiom(a) => axioms.push(a.base.name.to_display_string()),
+            ConstantInfo::Opaque(o) => opaques.push(o.base.name.to_display_string()),
+            ConstantInfo::Quot(q) => quots.push(q.base.name.to_display_string()),
+        }
+    }
+    eprintln!("Inductives ({}): {:?}", inducts.len(), inducts);
+    eprintln!("Ctors ({}): {:?}", ctors.len(), ctors);
+    eprintln!("Recs ({}): {:?}", recs.len(), recs);
+    eprintln!("Axioms ({}): {:?}", axioms.len(), axioms);
+    eprintln!("Opaques ({}): {:?}", opaques.len(), opaques);
+    eprintln!("Quots ({}): {:?}", quots.len(), quots);
+    eprintln!("Defs count: {}", defs.len());
+    eprintln!("Thms count: {}", thms.len());
+}
+
+#[test]
+fn preflight_init_tactics_dependencies() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let prelude = load("Init/Prelude");
+    let coe = load("Init/Coe");
+    let notation = load("Init/Notation");
+    let tactics = load("Init/Tactics");
+
+    let mut available = std::collections::BTreeSet::new();
+    for c in &prelude.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &coe.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &notation.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &tactics.constants {
+        available.insert(c.name().clone());
+    }
+
+    eprintln!(
+        "Total available constants: Prelude={}, Coe={}, Notation={}, Tactics={}",
+        prelude.constants.len(),
+        coe.constants.len(),
+        notation.constants.len(),
+        tactics.constants.len()
+    );
+
+    let mut missing = std::collections::BTreeSet::new();
+    for c in &tactics.constants {
+        let mut exprs = vec![c.constant_val().type_.clone()];
+        match c {
+            ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+            ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+            ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+            _ => {}
+        }
+        for e in exprs {
+            let mut stack = vec![e];
+            while let Some(cur) = stack.pop() {
+                match cur.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } => {
+                        if !available.contains(name) {
+                            missing.insert((c.name().clone(), name.clone()));
+                        }
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => {
+                        stack.push(f.clone());
+                        stack.push(a.clone());
+                    }
+                    fln_core::expr::ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | fln_core::expr::ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(binder_type.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(type_.clone());
+                        stack.push(value.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::Proj { expr, .. } => {
+                        stack.push(expr.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    eprintln!("Missing constants count: {}", missing.len());
+    for (caller, dep) in &missing {
+        eprintln!(
+            "  caller {} needs missing: {}",
+            caller.to_display_string(),
+            dep.to_display_string()
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "all dependencies of Init.Tactics must be available"
+    );
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_tactics_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let tactics_exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let tactics_server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let tactics_private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tactics_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+        fln::OleanModuleInput {
+            name: &tactics_name,
+            artifact: &tactics_exported,
+            server_artifact: Some(&tactics_server),
+            private_artifact: Some(&tactics_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 4);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn inspect_init_sizeof_module() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let sizeof_base = lib.join("Init/SizeOf.olean");
+    let exported = std::fs::read(&sizeof_base).expect("read exported SizeOf");
+    let server =
+        std::fs::read(sizeof_base.with_extension("olean.server")).expect("read SizeOf server");
+    let private =
+        std::fs::read(sizeof_base.with_extension("olean.private")).expect("read SizeOf private");
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let decoded = fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        .expect("decode SizeOf");
+
+    eprintln!("Init.SizeOf module imports:");
+    for import in &decoded.module.imports {
+        eprintln!("  import: {}", import.module.to_display_string());
+    }
+    eprintln!("Init.SizeOf constant count: {}", decoded.constants.len());
+    let mut inducts = Vec::new();
+    let mut ctors = Vec::new();
+    let mut recs = Vec::new();
+    let mut defs = Vec::new();
+    let mut thms = Vec::new();
+    let mut axioms = Vec::new();
+    let mut opaques = Vec::new();
+    let mut quots = Vec::new();
+    for c in &decoded.constants {
+        match c {
+            ConstantInfo::Induct(i) => inducts.push(i.base.name.to_display_string()),
+            ConstantInfo::Ctor(ctor) => ctors.push(ctor.base.name.to_display_string()),
+            ConstantInfo::Rec(r) => recs.push(r.base.name.to_display_string()),
+            ConstantInfo::Defn(d) => defs.push(d.base.name.to_display_string()),
+            ConstantInfo::Thm(t) => thms.push(t.base.name.to_display_string()),
+            ConstantInfo::Axiom(a) => axioms.push(a.base.name.to_display_string()),
+            ConstantInfo::Opaque(o) => opaques.push(o.base.name.to_display_string()),
+            ConstantInfo::Quot(q) => quots.push(q.base.name.to_display_string()),
+        }
+    }
+    eprintln!("Inductives ({}): {:?}", inducts.len(), inducts);
+    eprintln!("Ctors ({}): {:?}", ctors.len(), ctors);
+    eprintln!("Recs ({}): {:?}", recs.len(), recs);
+    eprintln!("Axioms ({}): {:?}", axioms.len(), axioms);
+    eprintln!("Opaques ({}): {:?}", opaques.len(), opaques);
+    eprintln!("Quots ({}): {:?}", quots.len(), quots);
+    eprintln!("Defs count: {}", defs.len());
+    eprintln!("Thms count: {}", thms.len());
+    for c in &decoded.constants {
+        if c.name().to_display_string() == "Unit.sizeOf" {
+            eprintln!("Found Unit.sizeOf:");
+            eprintln!(
+                "  kind: {:?}",
+                match c {
+                    ConstantInfo::Thm(_) => "Thm",
+                    ConstantInfo::Defn(_) => "Defn",
+                    _ => "Other",
+                }
+            );
+            eprintln!("  type: {:?}", c.constant_val().type_);
+            if let ConstantInfo::Thm(t) = c {
+                eprintln!("  thm value: {:?}", t.value);
+            } else if let ConstantInfo::Defn(d) = c {
+                eprintln!("  defn value: {:?}", d.value);
+            }
+        }
+    }
+}
+
+#[test]
+fn preflight_init_sizeof_dependencies() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let prelude = load("Init/Prelude");
+    let coe = load("Init/Coe");
+    let notation = load("Init/Notation");
+    let tactics = load("Init/Tactics");
+    let sizeof = load("Init/SizeOf");
+
+    let mut available = std::collections::BTreeSet::new();
+    for c in &prelude.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &coe.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &notation.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &tactics.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &sizeof.constants {
+        available.insert(c.name().clone());
+    }
+
+    eprintln!(
+        "Total available constants before SizeOf: Prelude={}, Coe={}, Notation={}, Tactics={}",
+        prelude.constants.len(),
+        coe.constants.len(),
+        notation.constants.len(),
+        tactics.constants.len()
+    );
+    eprintln!("Init.SizeOf has {} constants", sizeof.constants.len());
+
+    let mut missing = std::collections::BTreeSet::new();
+    for c in &sizeof.constants {
+        let mut exprs = vec![c.constant_val().type_.clone()];
+        match c {
+            ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+            ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+            ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+            _ => {}
+        }
+        for e in exprs {
+            let mut stack = vec![e];
+            while let Some(cur) = stack.pop() {
+                match cur.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } => {
+                        if !available.contains(name) {
+                            missing.insert((c.name().clone(), name.clone()));
+                        }
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => {
+                        stack.push(f.clone());
+                        stack.push(a.clone());
+                    }
+                    fln_core::expr::ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | fln_core::expr::ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(binder_type.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(type_.clone());
+                        stack.push(value.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::Proj { expr, .. } => {
+                        stack.push(expr.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    eprintln!("Missing constants count: {}", missing.len());
+    for (caller, dep) in &missing {
+        eprintln!(
+            "  caller {} needs missing: {}",
+            caller.to_display_string(),
+            dep.to_display_string()
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "all dependencies of Init.SizeOf must be available"
+    );
+}
+
+#[test]
+fn inspect_init_core_module() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    let core_base = lib.join("Init/Core.olean");
+    let exported = std::fs::read(&core_base).expect("read exported Core");
+    let server = std::fs::read(core_base.with_extension("olean.server")).expect("read Core server");
+    let private =
+        std::fs::read(core_base.with_extension("olean.private")).expect("read Core private");
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let decoded = fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        .expect("decode Core");
+
+    eprintln!("Init.Core module imports:");
+    for import in &decoded.module.imports {
+        eprintln!("  import: {}", import.module.to_display_string());
+    }
+    eprintln!("Init.Core constant count: {}", decoded.constants.len());
+    let mut inducts = Vec::new();
+    let mut ctors = Vec::new();
+    let mut recs = Vec::new();
+    let mut defs = Vec::new();
+    let mut thms = Vec::new();
+    let mut axioms = Vec::new();
+    let mut opaques = Vec::new();
+    let mut quots = Vec::new();
+    for c in &decoded.constants {
+        match c {
+            ConstantInfo::Induct(i) => inducts.push(i.base.name.to_display_string()),
+            ConstantInfo::Ctor(ctor) => ctors.push(ctor.base.name.to_display_string()),
+            ConstantInfo::Rec(r) => recs.push(r.base.name.to_display_string()),
+            ConstantInfo::Defn(d) => defs.push(d.base.name.to_display_string()),
+            ConstantInfo::Thm(t) => thms.push(t.base.name.to_display_string()),
+            ConstantInfo::Axiom(a) => axioms.push(a.base.name.to_display_string()),
+            ConstantInfo::Opaque(o) => opaques.push(o.base.name.to_display_string()),
+            ConstantInfo::Quot(q) => quots.push(q.base.name.to_display_string()),
+        }
+    }
+    eprintln!("Inductives ({}): {:?}", inducts.len(), inducts);
+    eprintln!("Ctors ({}): {:?}", ctors.len(), ctors);
+    eprintln!("Recs ({}): {:?}", recs.len(), recs);
+    eprintln!("Axioms ({}): {:?}", axioms.len(), axioms);
+    eprintln!("Opaques ({}): {:?}", opaques.len(), opaques);
+    eprintln!("Quots ({}): {:?}", quots.len(), quots);
+    eprintln!("Defs count: {}", defs.len());
+    eprintln!("Thms count: {}", thms.len());
+    for c in &decoded.constants {
+        if c.name().to_display_string() == "Function.id_comp" {
+            eprintln!("FOUND Function.id_comp: {:?}", c);
+        }
+    }
+}
+
+#[test]
+fn inspect_init_control_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let inspect = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        let decoded =
+            fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+                .expect("decode");
+        eprintln!("=== Module {rel_path} ===");
+        eprintln!(
+            "  imports: {:?}",
+            decoded
+                .module
+                .imports
+                .iter()
+                .map(|i| i.module.to_display_string())
+                .collect::<Vec<_>>()
+        );
+        eprintln!("  total declarations: {}", decoded.constants.len());
+        let mut inducts = Vec::new();
+        let mut ctors = Vec::new();
+        let mut recs = Vec::new();
+        let mut defs = Vec::new();
+        let mut thms = Vec::new();
+        let mut axioms = Vec::new();
+        let mut opaques = Vec::new();
+        let mut quots = Vec::new();
+        for c in &decoded.constants {
+            match c {
+                ConstantInfo::Induct(i) => inducts.push(i.base.name.to_display_string()),
+                ConstantInfo::Ctor(ctor) => ctors.push(ctor.base.name.to_display_string()),
+                ConstantInfo::Rec(r) => recs.push(r.base.name.to_display_string()),
+                ConstantInfo::Defn(d) => defs.push(d.base.name.to_display_string()),
+                ConstantInfo::Thm(t) => thms.push(t.base.name.to_display_string()),
+                ConstantInfo::Axiom(a) => axioms.push(a.base.name.to_display_string()),
+                ConstantInfo::Opaque(o) => opaques.push(o.base.name.to_display_string()),
+                ConstantInfo::Quot(q) => quots.push(q.base.name.to_display_string()),
+            }
+        }
+        eprintln!("  Inducts ({}): {:?}", inducts.len(), inducts);
+        eprintln!("  Ctors ({}): {:?}", ctors.len(), ctors);
+        eprintln!("  Recs ({}): {:?}", recs.len(), recs);
+        eprintln!("  Defs count: {}", defs.len());
+        eprintln!("  Thms count: {}", thms.len());
+        eprintln!("  Axioms ({}): {:?}", axioms.len(), axioms);
+        eprintln!("  Opaques ({}): {:?}", opaques.len(), opaques);
+        eprintln!("  Quots ({}): {:?}", quots.len(), quots);
+        for d in defs.iter().take(10) {
+            eprintln!("    def sample: {d}");
+        }
+        for t in thms.iter().take(10) {
+            eprintln!("    thm sample: {t}");
+        }
+    };
+
+    inspect("Init/Control/MonadAttach");
+    inspect("Init/Control/Basic");
+    inspect("Init/Control/Id");
+    inspect("Init/Control/Except");
+    inspect("Init/Control/Reader");
+    inspect("Init/Control/State");
+    inspect("Init/Control/StateCps");
+    inspect("Init/Control/ExceptCps");
+    inspect("Init/Control/EState");
+    inspect("Init/Control/Option");
+    inspect("Init/Control/Lawful/MonadLift/Basic");
+    inspect("Init/Control/Lawful/MonadLift/Instances");
+    inspect("Init/Control/Lawful/MonadLift/Lemmas");
+    inspect("Init/Control/Lawful/MonadLift");
+    inspect("Init/Control/Lawful/MonadAttach/Instances");
+    inspect("Init/Control/Lawful/MonadAttach/Lemmas");
+    inspect("Init/Control/Lawful/MonadAttach");
+}
+
+#[test]
+fn preflight_init_control_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+    ];
+
+    let mut env = Environment::new();
+    for name in &base_modules {
+        let m = load(name);
+        for c in m.constants {
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!("Preloaded base environment has {} constants", env.len());
+
+    let engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let monad_attach = load("Init/Control/MonadAttach");
+    eprintln!(
+        "Checking Init/Control/MonadAttach ({} constants)...",
+        monad_attach.constants.len()
+    );
+    let outcome = engine
+        .check_decoded_olean(monad_attach, &KVMap::new(), limits)
+        .expect("check MonadAttach");
+    let monad_attach_engine = match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked MonadAttach with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 30);
+            checked.engine
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    };
+
+    let basic = load("Init/Control/Basic");
+    eprintln!(
+        "Checking Init/Control/Basic ({} constants)...",
+        basic.constants.len()
+    );
+    let outcome = monad_attach_engine
+        .check_decoded_olean(basic, &KVMap::new(), limits)
+        .expect("check Basic");
+    let basic_engine = match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked Basic with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 108);
+            checked.engine
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    };
+
+    let id = load("Init/Control/Id");
+    eprintln!(
+        "Checking Init/Control/Id ({} constants)...",
+        id.constants.len()
+    );
+    let outcome = basic_engine
+        .check_decoded_olean(id, &KVMap::new(), limits)
+        .expect("check Id");
+    let id_engine = match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked Id with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 12);
+            checked.engine
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    };
+
+    let except = load("Init/Control/Except");
+    eprintln!(
+        "Checking Init/Control/Except ({} constants)...",
+        except.constants.len()
+    );
+    let outcome = id_engine
+        .check_decoded_olean(except, &KVMap::new(), limits)
+        .expect("check Except");
+    let except_engine = match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked Except with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 62);
+            checked.engine
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    };
+
+    let reader = load("Init/Control/Reader");
+    eprintln!(
+        "Checking Init/Control/Reader ({} constants)...",
+        reader.constants.len()
+    );
+    let outcome = except_engine
+        .check_decoded_olean(reader, &KVMap::new(), limits)
+        .expect("check Reader");
+    let reader_engine = match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked Reader with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 9);
+            checked.engine
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    };
+
+    let state = load("Init/Control/State");
+    eprintln!(
+        "Checking Init/Control/State ({} constants)...",
+        state.constants.len()
+    );
+    let outcome = reader_engine
+        .check_decoded_olean(state, &KVMap::new(), limits)
+        .expect("check State");
+    match outcome {
+        Outcome::Complete(checked) => {
+            eprintln!(
+                "SUCCESS! Checked State with {} declarations!",
+                checked.declarations.len()
+            );
+            assert_eq!(checked.declarations.len(), 33);
+        }
+        Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
+        Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
+    }
+
+    eprintln!("ALL 6 CONTROL MODULES (254 DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!");
+}
+
+#[test]
+fn preflight_extended_12_modules_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+    ];
+
+    let mut env = Environment::new();
+    for name in &base_modules {
+        let m = load(name);
+        for c in m.constants {
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 13-module base environment has {} constants",
+        env.len()
+    );
+
+    let mut engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let candidates = [
+        ("Init/Control/Lawful/MonadLift/Basic", 16),
+        ("Init/Data/PLift", 7),
+        ("Init/Data/ULift", 7),
+        ("Init/Data/Zero", 13),
+        ("Init/Data/Cast", 15),
+        ("Init/Data/Option/Coe", 1),
+        ("Init/Data/LawfulHashable", 9),
+        ("Init/Data/Array/Set", 4),
+        ("Init/Data/Slice/Basic", 24),
+        ("Init/Data/Order/Classes", 109),
+        ("Init/Dynamic", 28),
+        ("Init/Try", 43),
+    ];
+
+    let mut total_new_decls = 0;
+    for (name, expected_count) in candidates {
+        let start = std::time::Instant::now();
+        let m = load(name);
+        eprintln!(
+            "Checking candidate {name} ({} declarations)...",
+            m.constants.len()
+        );
+        let outcome = engine
+            .check_decoded_olean(m, &KVMap::new(), limits)
+            .unwrap_or_else(|err| panic!("check failed for {name}: {err}"));
+        match outcome {
+            Outcome::Complete(checked) => {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "SUCCESS! Checked {name} with {} declarations in {:.2?}!",
+                    checked.declarations.len(),
+                    elapsed
+                );
+                assert_eq!(checked.declarations.len(), expected_count);
+                total_new_decls += checked.declarations.len();
+                engine = checked.engine;
+            }
+            Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE for {name}: {reason:?}"),
+            Outcome::InternalFault(fault) => panic!("FAULT for {name}: {fault:?}"),
+        }
+    }
+
+    assert_eq!(total_new_decls, 276);
+    eprintln!(
+        "ALL 12 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
+    );
+}
+
+#[test]
+fn preflight_extended_13_modules_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+    ];
+
+    let mut env = Environment::new();
+    let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+        let m = load(name);
+        for c in m.constants {
+            available_consts.insert(c.name().clone());
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 25-module base environment has {} constants",
+        env.len()
+    );
+
+    let mut engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let candidates = [
+        ("Init/Data/NeZero", 24),
+        ("Init/Syntax", 3),
+        ("Init/Grind/Annotated", 1),
+        ("Init/Grind/Attr", 28),
+        ("Init/Grind/Lint", 4),
+        ("Init/Internal/Order/Tactic", 1),
+        ("Init/Sym/DSimp/DSimprocDSL", 18),
+        ("Init/Sym/Simp/SimprocDSL", 25),
+        ("Init/SimpLemmas", 199),
+        ("Init/Grind/Interactive", 100),
+        ("Init/Grind/Tactics", 8),
+        ("Init/Data/Option/Basic", 120),
+        ("Init/Data/Nat/Basic", 477),
+    ];
+
+    let mut total_new_decls = 0;
+    for (name, expected_count) in candidates {
+        let start = std::time::Instant::now();
+        let m = load(name);
+        let num_decls = m.constants.len();
+        eprintln!("\n=== CANDIDATE {name} ({num_decls} declarations) ===");
+
+        let mut missing_imports = Vec::new();
+        for imp in &m.module.imports {
+            if !set_of_all.contains(&imp.module) {
+                missing_imports.push(imp.module.to_display_string());
+            }
+        }
+        assert!(
+            missing_imports.is_empty(),
+            "Candidate {name} has missing imports: {missing_imports:?}"
+        );
+
+        let mut check_consts = available_consts.clone();
+        for c in &m.constants {
+            check_consts.insert(c.name().clone());
+        }
+
+        let mut missing_consts = std::collections::BTreeSet::new();
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !check_consts.contains(cname) {
+                                missing_consts.insert(cname.clone());
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(
+            missing_consts.is_empty(),
+            "Candidate {name} has missing constant references: {missing_consts:?}"
+        );
+
+        eprintln!("All imports and constants closed! Running council check...");
+        let outcome = engine
+            .check_decoded_olean(m, &KVMap::new(), limits)
+            .unwrap_or_else(|err| panic!("check failed for {name}: {err}"));
+        match outcome {
+            Outcome::Complete(checked) => {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "PASS: Checked {name} with {} declarations in {:.2?}!",
+                    checked.declarations.len(),
+                    elapsed
+                );
+                assert_eq!(checked.declarations.len(), expected_count);
+                total_new_decls += checked.declarations.len();
+                set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+                for c in &checked.declarations {
+                    available_consts.insert(c.name.clone());
+                }
+                engine = checked.engine;
+            }
+            Outcome::Inconclusive(reason) => {
+                panic!("INCONCLUSIVE for {name}: {reason:?}");
+            }
+            Outcome::InternalFault(fault) => {
+                panic!("FAULT for {name}: {fault:?}");
+            }
+        }
+    }
+
+    assert_eq!(total_new_decls, 1008);
+    eprintln!(
+        "ALL 13 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
+    );
+}
+
+#[test]
+fn preflight_extended_18_modules_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+    ];
+
+    let mut env = Environment::new();
+    let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+        let m = load(name);
+        for c in m.constants {
+            available_consts.insert(c.name().clone());
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 38-module base environment has {} constants",
+        env.len()
+    );
+
+    let mut engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let candidates = [
+        ("Init/Control/Option", 22),
+        ("Init/Data/BitVec/BasicAux", 6),
+        ("Init/Data/Int/Basic", 104),
+        ("Init/Data/List/Notation", 8),
+        ("Init/Data/Option/Instances", 39),
+        ("Init/Grind/Cases", 0),
+        ("Init/WF", 129),
+        ("Init/WFTactics", 16),
+        ("Init/MetaTypes", 453),
+        ("Init/Control/Do", 10),
+        ("Init/Data/Nat/Div/Basic", 115),
+        ("Init/Data/List/Basic", 805),
+        ("Init/Data/ByteArray/Bootstrap", 21),
+        ("Init/Data/Int/DivMod/Basic", 41),
+        ("Init/Data/List/Scan/Basic", 10),
+        ("Init/Data/List/ToArrayImpl", 6),
+        ("Init/Data/Nat/Bitwise/Basic", 48),
+        ("Init/Task", 7),
+    ];
+
+    let mut total_new_decls = 0;
+    for (name, expected_count) in candidates {
+        let start = std::time::Instant::now();
+        let m = load(name);
+        let num_decls = m.constants.len();
+        eprintln!("\n=== CANDIDATE {name} ({num_decls} declarations) ===");
+
+        let mut missing_imports = Vec::new();
+        for imp in &m.module.imports {
+            if !set_of_all.contains(&imp.module) {
+                missing_imports.push(imp.module.to_display_string());
+            }
+        }
+        assert!(
+            missing_imports.is_empty(),
+            "Candidate {name} has missing imports: {missing_imports:?}"
+        );
+
+        let mut check_consts = available_consts.clone();
+        for c in &m.constants {
+            check_consts.insert(c.name().clone());
+        }
+
+        let mut missing_consts = std::collections::BTreeSet::new();
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !check_consts.contains(cname) {
+                                missing_consts.insert(cname.clone());
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(
+            missing_consts.is_empty(),
+            "Candidate {name} has missing constant references: {missing_consts:?}"
+        );
+
+        eprintln!("All imports and constants closed! Running council check...");
+        let outcome = engine
+            .check_decoded_olean(m, &KVMap::new(), limits)
+            .unwrap_or_else(|err| panic!("check failed for {name}: {err}"));
+        match outcome {
+            Outcome::Complete(checked) => {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "PASS: Checked {name} with {} declarations in {:.2?}!",
+                    checked.declarations.len(),
+                    elapsed
+                );
+                assert_eq!(checked.declarations.len(), expected_count);
+                total_new_decls += checked.declarations.len();
+                set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+                for c in &checked.declarations {
+                    available_consts.insert(c.name.clone());
+                }
+                engine = checked.engine;
+            }
+            Outcome::Inconclusive(reason) => {
+                panic!("INCONCLUSIVE for {name}: {reason:?}");
+            }
+            Outcome::InternalFault(fault) => {
+                panic!("FAULT for {name}: {fault:?}");
+            }
+        }
+    }
+
+    assert_eq!(total_new_decls, 1840);
+    eprintln!(
+        "ALL 18 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
+    );
+}
+
+#[test]
+fn preflight_extended_3_modules_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+    ];
+
+    let mut env = Environment::new();
+    let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+        let m = load(name);
+        for c in m.constants {
+            available_consts.insert(c.name().clone());
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 56-module base environment has {} constants",
+        env.len()
+    );
+
+    let mut engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let candidates = [
+        ("Init/Data/Fin/Basic", 90),
+        ("Init/Data/Int/Bitwise/Basic", 8),
+        ("Init/Grind/Config", 476),
+    ];
+
+    let mut total_new_decls = 0;
+    for (name, expected_count) in candidates {
+        let start = std::time::Instant::now();
+        let m = load(name);
+        let num_decls = m.constants.len();
+        eprintln!("\n=== CANDIDATE {name} ({num_decls} declarations) ===");
+
+        let mut missing_imports = Vec::new();
+        for imp in &m.module.imports {
+            if !set_of_all.contains(&imp.module) {
+                missing_imports.push(imp.module.to_display_string());
+            }
+        }
+        assert!(
+            missing_imports.is_empty(),
+            "Candidate {name} has missing imports: {missing_imports:?}"
+        );
+
+        let mut check_consts = available_consts.clone();
+        for c in &m.constants {
+            check_consts.insert(c.name().clone());
+        }
+
+        let mut missing_consts = std::collections::BTreeSet::new();
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !check_consts.contains(cname) {
+                                missing_consts.insert(cname.clone());
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(
+            missing_consts.is_empty(),
+            "Candidate {name} has missing constant references: {missing_consts:?}"
+        );
+
+        eprintln!("All imports and constants closed! Running council check...");
+        let outcome = engine
+            .check_decoded_olean(m, &KVMap::new(), limits)
+            .unwrap_or_else(|err| panic!("check failed for {name}: {err}"));
+        match outcome {
+            Outcome::Complete(checked) => {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "PASS: Checked {name} with {} declarations in {:.2?}!",
+                    checked.declarations.len(),
+                    elapsed
+                );
+                assert_eq!(checked.declarations.len(), expected_count);
+                total_new_decls += checked.declarations.len();
+                set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+                for c in &checked.declarations {
+                    available_consts.insert(c.name.clone());
+                }
+                engine = checked.engine;
+            }
+            Outcome::Inconclusive(reason) => {
+                panic!("INCONCLUSIVE for {name}: {reason:?}");
+            }
+            Outcome::InternalFault(fault) => {
+                panic!("FAULT for {name}: {fault:?}");
+            }
+        }
+    }
+
+    assert_eq!(total_new_decls, 574);
+    eprintln!(
+        "ALL 3 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
+    );
+}
+
+#[test]
+fn preflight_extended_1_module_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+    ];
+
+    let mut env = Environment::new();
+    let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+        let m = load(name);
+        for c in m.constants {
+            available_consts.insert(c.name().clone());
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 59-module base environment has {} constants",
+        env.len()
+    );
+
+    let engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let m = load("Init/Data/UInt/BasicAux");
+    let num_decls = m.constants.len();
+    eprintln!("\n=== CANDIDATE Init/Data/UInt/BasicAux ({num_decls} declarations) ===");
+
+    for imp in &m.module.imports {
+        assert!(
+            set_of_all.contains(&imp.module),
+            "Candidate Init/Data/UInt/BasicAux imports {} which is not available!",
+            imp.module.to_display_string()
+        );
+    }
+
+    let outcome = engine
+        .check_decoded_olean(m, &KVMap::new(), limits)
+        .expect("check_decoded_olean");
+    match outcome {
+        Outcome::Complete(checked) => {
+            assert_eq!(checked.declarations.len(), 89);
+            eprintln!("Init/Data/UInt/BasicAux (89 declarations) ADMITTED IN TWO-CHECKER COUNCIL!");
+        }
+        Outcome::Inconclusive(reason) => {
+            panic!("INCONCLUSIVE for Init/Data/UInt/BasicAux: {reason:?}");
+        }
+        Outcome::InternalFault(fault) => {
+            panic!("FAULT for Init/Data/UInt/BasicAux: {fault:?}");
+        }
+    }
+}
+
+#[test]
+fn preflight_extended_3_modules_to_63_council_fast_admission() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+        "Init/Data/UInt/BasicAux",
+    ];
+
+    let mut env = Environment::new();
+    let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+        let m = load(name);
+        for c in m.constants {
+            available_consts.insert(c.name().clone());
+            env = env.add_decl(c).expect("add decl to env");
+        }
+    }
+    eprintln!(
+        "Preloaded 60-module base environment has {} constants",
+        env.len()
+    );
+
+    let mut engine = Engine::from_environment(env);
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let candidates = [
+        ("Init/ByCases", 12),
+        ("Init/Data/Function", 33),
+        ("Init/MethodSpecsSimp", 16),
+    ];
+
+    let mut total_new_decls = 0;
+    for (name, expected_count) in candidates {
+        let start = std::time::Instant::now();
+        let m = load(name);
+        let num_decls = m.constants.len();
+        eprintln!("\n=== CANDIDATE {name} ({num_decls} declarations) ===");
+
+        let mut missing_imports = Vec::new();
+        for imp in &m.module.imports {
+            if !set_of_all.contains(&imp.module) {
+                missing_imports.push(imp.module.to_display_string());
+            }
+        }
+        assert!(
+            missing_imports.is_empty(),
+            "Candidate {name} has missing imports: {missing_imports:?}"
+        );
+
+        let outcome = engine
+            .check_decoded_olean(m, &KVMap::new(), limits)
+            .unwrap_or_else(|err| panic!("check failed for {name}: {err}"));
+        match outcome {
+            Outcome::Complete(checked) => {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "PASS: Checked {name} with {} declarations in {:.2?}!",
+                    checked.declarations.len(),
+                    elapsed
+                );
+                assert_eq!(checked.declarations.len(), expected_count);
+                total_new_decls += checked.declarations.len();
+                set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
+                for c in &checked.declarations {
+                    available_consts.insert(c.name.clone());
+                }
+                engine = checked.engine;
+            }
+            Outcome::Inconclusive(reason) => {
+                panic!("INCONCLUSIVE for {name}: {reason:?}");
+            }
+            Outcome::InternalFault(fault) => {
+                panic!("FAULT for {name}: {fault:?}");
+            }
+        }
+    }
+
+    assert_eq!(total_new_decls, 61);
+    eprintln!(
+        "ALL 3 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
+    );
+}
+
+#[test]
+fn preflight_init_core_dependencies() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let prelude = load("Init/Prelude");
+    let coe = load("Init/Coe");
+    let notation = load("Init/Notation");
+    let tactics = load("Init/Tactics");
+    let sizeof = load("Init/SizeOf");
+    let core = load("Init/Core");
+
+    let mut available = std::collections::BTreeSet::new();
+    for c in &prelude.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &coe.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &notation.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &tactics.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &sizeof.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &core.constants {
+        available.insert(c.name().clone());
+    }
+
+    eprintln!(
+        "Total available constants: Prelude={}, Coe={}, Notation={}, Tactics={}, SizeOf={}, Core={}",
+        prelude.constants.len(),
+        coe.constants.len(),
+        notation.constants.len(),
+        tactics.constants.len(),
+        sizeof.constants.len(),
+        core.constants.len()
+    );
+
+    let mut missing = std::collections::BTreeSet::new();
+    for c in &core.constants {
+        let mut exprs = vec![c.constant_val().type_.clone()];
+        match c {
+            ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+            ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+            ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+            _ => {}
+        }
+        for e in exprs {
+            let mut stack = vec![e];
+            while let Some(cur) = stack.pop() {
+                match cur.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } => {
+                        if !available.contains(name) {
+                            missing.insert((c.name().clone(), name.clone()));
+                        }
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => {
+                        stack.push(f.clone());
+                        stack.push(a.clone());
+                    }
+                    fln_core::expr::ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | fln_core::expr::ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(binder_type.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(type_.clone());
+                        stack.push(value.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::Proj { expr, .. } => {
+                        stack.push(expr.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    eprintln!("Missing constants count: {}", missing.len());
+    for (caller, dep) in &missing {
+        eprintln!(
+            "  caller {} needs missing: {}",
+            caller.to_display_string(),
+            dep.to_display_string()
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "all dependencies of Init.Core must be available"
+    );
+}
+
+#[test]
+fn preflight_init_bindernamehint_dependencies() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let prelude = load("Init/Prelude");
+    let coe = load("Init/Coe");
+    let notation = load("Init/Notation");
+    let tactics = load("Init/Tactics");
+    let sizeof = load("Init/SizeOf");
+    let core = load("Init/Core");
+    let bnh = load("Init/BinderNameHint");
+
+    let mut available = std::collections::BTreeSet::new();
+    for c in &prelude.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &coe.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &notation.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &tactics.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &sizeof.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &core.constants {
+        available.insert(c.name().clone());
+    }
+    for c in &bnh.constants {
+        available.insert(c.name().clone());
+    }
+
+    assert_eq!(
+        bnh.constants.len(),
+        2,
+        "Init.BinderNameHint has 2 declarations"
+    );
+
+    let mut missing = std::collections::BTreeSet::new();
+    for c in &bnh.constants {
+        let mut exprs = vec![c.constant_val().type_.clone()];
+        match c {
+            ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+            ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+            ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+            _ => {}
+        }
+        for e in exprs {
+            let mut stack = vec![e];
+            while let Some(cur) = stack.pop() {
+                match cur.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } => {
+                        if !available.contains(name) {
+                            missing.insert((c.name().clone(), name.clone()));
+                        }
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => {
+                        stack.push(f.clone());
+                        stack.push(a.clone());
+                    }
+                    fln_core::expr::ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | fln_core::expr::ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(binder_type.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(type_.clone());
+                        stack.push(value.clone());
+                        stack.push(body.clone());
+                    }
+                    fln_core::expr::ExprNode::Proj { expr, .. } => {
+                        stack.push(expr.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "all dependencies of Init.BinderNameHint must be available: {missing:?}"
+    );
+}
+
+#[test]
+fn preflight_candidate_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let module_names = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+    ];
+
+    let mut set_of_names = std::collections::BTreeSet::new();
+    for name in &module_names {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_names.insert(fln_name);
+    }
+
+    let mut total_consts = 0;
+    for name in &module_names {
+        let m = load(name);
+        total_consts += m.constants.len();
+        eprintln!("  module {}: {} declarations", name, m.constants.len());
+        for imp in &m.module.imports {
+            eprintln!("    imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_names.contains(&imp.module),
+                "Module {} imports {} which is NOT in the set!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+    }
+    let mut available_consts = std::collections::BTreeSet::new();
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &module_names {
+        let m = load(name);
+        for c in &m.constants {
+            available_consts.insert(c.name().clone());
+        }
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for (mod_name, missing) in &missing_by_module {
+        eprintln!(
+            "MODULE {} HAS {} MISSING CONSTANT REFS:",
+            mod_name,
+            missing.len()
+        );
+        for (decl, needed) in missing.iter().take(10) {
+            eprintln!(
+                "  decl {} needs {}",
+                decl.to_display_string(),
+                needed.to_display_string()
+            );
+        }
+    }
+    assert!(
+        missing_by_module.is_empty(),
+        "No modules in the candidate set should have missing constant references!"
+    );
+
+    eprintln!(
+        "ALL 13 MODULES HAVE CLOSED IMPORTS AND ZERO MISSING CONSTANTS! Total declarations: {}",
+        total_consts
+    );
+}
+
+#[test]
+fn scan_downstream_candidates() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let base_modules = [
+        "Init.Prelude",
+        "Init.Coe",
+        "Init.Notation",
+        "Init.Tactics",
+        "Init.SizeOf",
+        "Init.Core",
+        "Init.BinderNameHint",
+        "Init.Control.MonadAttach",
+        "Init.Control.Basic",
+        "Init.Control.Id",
+        "Init.Control.Except",
+        "Init.Control.Reader",
+        "Init.Control.State",
+        "Init.Control.Lawful.MonadLift.Basic",
+        "Init.Data.PLift",
+        "Init.Data.ULift",
+        "Init.Data.Zero",
+        "Init.Data.Cast",
+        "Init.Data.Option.Coe",
+        "Init.Data.LawfulHashable",
+        "Init.Data.Array.Set",
+        "Init.Data.Slice.Basic",
+        "Init.Data.Order.Classes",
+        "Init.Dynamic",
+        "Init.Try",
+        "Init.Data.NeZero",
+        "Init.Syntax",
+        "Init.Grind.Annotated",
+        "Init.Grind.Attr",
+        "Init.Grind.Lint",
+        "Init.Internal.Order.Tactic",
+        "Init.Sym.DSimp.DSimprocDSL",
+        "Init.Sym.Simp.SimprocDSL",
+        "Init.SimpLemmas",
+        "Init.Grind.Interactive",
+        "Init.Grind.Tactics",
+        "Init.Data.Option.Basic",
+        "Init.Data.Nat.Basic",
+        "Init.Control.Option",
+        "Init.Data.BitVec.BasicAux",
+        "Init.Data.Int.Basic",
+        "Init.Data.List.Notation",
+        "Init.Data.Option.Instances",
+        "Init.Grind.Cases",
+        "Init.WF",
+        "Init.WFTactics",
+        "Init.MetaTypes",
+        "Init.Control.Do",
+        "Init.Data.Nat.Div.Basic",
+        "Init.Data.List.Basic",
+        "Init.Data.ByteArray.Bootstrap",
+        "Init.Data.Int.DivMod.Basic",
+        "Init.Data.List.Scan.Basic",
+        "Init.Data.List.ToArrayImpl",
+        "Init.Data.Nat.Bitwise.Basic",
+        "Init.Task",
+        "Init.Data.Fin.Basic",
+        "Init.Data.Int.Bitwise.Basic",
+        "Init.Grind.Config",
+        "Init.Data.UInt.BasicAux",
+        "Init.Data.Char.Basic",
+        "Init.Data.String.Bootstrap",
+        "Init.Data.Format.Basic",
+        "Init.System.Platform",
+        "Init.Data.Repr",
+        "Init.Data.ToString.Basic",
+        "Init.Control.EState",
+        "Init.Data.Float",
+        "Init.Util",
+        "Init.Data.Float32",
+        "Init.Data.Option.BasicAux",
+    ];
+    let mut known: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        known.insert(fln_core::name::Name::from_components(name.split('.')));
+    }
+
+    let init_dir = lib.join("Init");
+    let mut olean_files = Vec::new();
+    fn visit_dir(dir: &Path, files: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit_dir(&path, files);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("olean") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    visit_dir(&init_dir, &mut olean_files);
+    olean_files.sort();
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let mut immediate_candidates = Vec::new();
+    for path in &olean_files {
+        let rel = path.strip_prefix(&lib).unwrap().with_extension("");
+        let components: Vec<&str> = rel.iter().map(|s| s.to_str().unwrap()).collect();
+        let fln_name = fln_core::name::Name::from_components(components);
+        if known.contains(&fln_name) {
+            continue;
+        }
+
+        let exported = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let server = std::fs::read(path.with_extension("olean.server")).unwrap_or_default();
+        let private = std::fs::read(path.with_extension("olean.private")).unwrap_or_default();
+        if let Ok(decoded) =
+            fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        {
+            let mut all_imports_satisfied = true;
+            let mut missing_imports = Vec::new();
+            for imp in &decoded.module.imports {
+                if !known.contains(&imp.module) {
+                    all_imports_satisfied = false;
+                    missing_imports.push(imp.module.to_display_string());
+                }
+            }
+            if all_imports_satisfied {
+                immediate_candidates.push((fln_name.to_display_string(), decoded.constants.len()));
+            } else {
+                eprintln!(
+                    "Unsatisfied: {} (needs: {:?})",
+                    fln_name.to_display_string(),
+                    missing_imports
+                );
+            }
+        }
+    }
+
+    eprintln!("\n=== IMMEDIATE CANDIDATE MODULES (ALL IMPORTS SATISFIED BY CURRENT 38) ===");
+    for (cand, count) in &immediate_candidates {
+        eprintln!("  Candidate: {} ({} declarations)", cand, count);
+    }
+}
+
+#[test]
+fn preflight_candidate_25_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+    ];
+
+    let candidate_modules = [
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+    ];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts = std::collections::BTreeSet::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone());
+        }
+    }
+
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        eprintln!(
+            "Checking candidate {}: {} declarations",
+            name,
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {} imports {} which is not available!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            available_consts.insert(c.name().clone());
+        }
+    }
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for (mod_name, missing) in &missing_by_module {
+        eprintln!(
+            "MODULE {} HAS {} MISSING CONSTANT REFS:",
+            mod_name,
+            missing.len()
+        );
+        for (decl, needed) in missing.iter().take(10) {
+            eprintln!(
+                "  decl {} needs {}",
+                decl.to_display_string(),
+                needed.to_display_string()
+            );
+        }
+    }
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    assert_eq!(total_decls, 4974);
+    eprintln!(
+        "ALL 25 MODULES ({total_decls} TOTAL DECLARATIONS) HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS!"
+    );
+}
+
+#[test]
+fn preflight_candidate_38_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+    ];
+
+    let candidate_modules = [
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+    ];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts = std::collections::BTreeSet::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone());
+        }
+    }
+
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        eprintln!(
+            "Checking candidate {}: {} declarations",
+            name,
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {} imports {} which is not available!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            available_consts.insert(c.name().clone());
+        }
+    }
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for (mod_name, missing) in &missing_by_module {
+        eprintln!(
+            "MODULE {} HAS {} MISSING CONSTANT REFS:",
+            mod_name,
+            missing.len()
+        );
+        for (decl, needed) in missing.iter().take(10) {
+            eprintln!(
+                "  decl {} needs {}",
+                decl.to_display_string(),
+                needed.to_display_string()
+            );
+        }
+    }
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    assert_eq!(total_decls, 5982);
+    eprintln!(
+        "ALL 38 MODULES ({total_decls} TOTAL DECLARATIONS) HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS!"
+    );
+}
+
+#[test]
+fn preflight_candidate_56_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+    ];
+
+    let candidate_modules = [
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+    ];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts: std::collections::BTreeMap<fln_core::name::Name, &str> =
+        std::collections::BTreeMap::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+
+    let mut candidate_decl_counts = Vec::new();
+    let mut duplicates = Vec::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        candidate_decl_counts.push((*name, m.constants.len()));
+        eprintln!(
+            "Checking candidate {}: {} declarations",
+            name,
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {} imports {} which is not available!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            if let Some(prev_mod) = available_consts.get(c.name()) {
+                eprintln!(
+                    "DUPLICATE CONSTANT in {name}: {} (previously in {})",
+                    c.name().to_display_string(),
+                    prev_mod
+                );
+                duplicates.push((*name, c.name().to_display_string(), *prev_mod));
+            }
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "No duplicate constants allowed: {duplicates:?}"
+    );
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains_key(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for (mod_name, missing) in &missing_by_module {
+        eprintln!(
+            "MODULE {} HAS {} MISSING CONSTANT REFS:",
+            mod_name,
+            missing.len()
+        );
+        for (decl, needed) in missing.iter().take(10) {
+            eprintln!(
+                "  decl {} needs {}",
+                decl.to_display_string(),
+                needed.to_display_string()
+            );
+        }
+    }
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    eprintln!("\nCandidate declaration counts:");
+    for (name, count) in candidate_decl_counts {
+        eprintln!("  {name}: {count}");
+    }
+    assert_eq!(total_decls, 7822);
+    eprintln!(
+        "ALL 18 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
+    );
+}
+
+#[test]
+fn preflight_candidate_59_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+    ];
+
+    let candidate_modules = [
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+    ];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts: std::collections::BTreeMap<fln_core::name::Name, &str> =
+        std::collections::BTreeMap::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+
+    let mut candidate_decl_counts = Vec::new();
+    let mut duplicates = Vec::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        candidate_decl_counts.push((*name, m.constants.len()));
+        eprintln!(
+            "Checking candidate {}: {} declarations",
+            name,
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {} imports {} which is not available!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            if let Some(prev_mod) = available_consts.get(c.name()) {
+                eprintln!(
+                    "DUPLICATE CONSTANT in {name}: {} (previously in {})",
+                    c.name().to_display_string(),
+                    prev_mod
+                );
+                duplicates.push((*name, c.name().to_display_string(), *prev_mod));
+            }
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "No duplicate constants allowed: {duplicates:?}"
+    );
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains_key(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for (mod_name, missing) in &missing_by_module {
+        eprintln!(
+            "MODULE {} HAS {} MISSING CONSTANT REFS:",
+            mod_name,
+            missing.len()
+        );
+        for (decl, needed) in missing.iter().take(10) {
+            eprintln!(
+                "  decl {} needs {}",
+                decl.to_display_string(),
+                needed.to_display_string()
+            );
+        }
+    }
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    eprintln!("\nCandidate declaration counts:");
+    for (name, count) in candidate_decl_counts {
+        eprintln!("  {name}: {count}");
+    }
+    assert_eq!(total_decls, 8396);
+    eprintln!(
+        "ALL CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
+    );
+}
+
+#[test]
+fn preflight_candidate_60_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+    ];
+
+    let candidate_modules = ["Init/Data/UInt/BasicAux"];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts: std::collections::BTreeMap<fln_core::name::Name, &str> =
+        std::collections::BTreeMap::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+
+    let mut candidate_decl_counts = Vec::new();
+    let mut duplicates = Vec::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        candidate_decl_counts.push((*name, m.constants.len()));
+        eprintln!(
+            "Checking candidate {}: {} declarations",
+            name,
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {} imports {} which is not available!",
+                name,
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            if let Some(prev_mod) = available_consts.get(c.name()) {
+                eprintln!(
+                    "DUPLICATE CONSTANT in {name}: {} (previously in {})",
+                    c.name().to_display_string(),
+                    prev_mod
+                );
+                duplicates.push((*name, c.name().to_display_string(), *prev_mod));
+            }
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "No duplicate constants allowed: {duplicates:?}"
+    );
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains_key(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    for (name, count) in candidate_decl_counts {
+        eprintln!("  {name}: {count}");
+    }
+    assert_eq!(total_decls, 8485);
+    eprintln!(
+        "ALL 60 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
+    );
+}
+
+#[test]
+fn preflight_candidate_63_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load = |name: &str| {
+        let base = lib.join(format!("{name}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        let limits =
+            OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+            .expect("decode")
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+        "Init/Data/UInt/BasicAux",
+    ];
+
+    let candidate_modules = ["Init/ByCases", "Init/Data/Function", "Init/MethodSpecsSimp"];
+
+    let mut set_of_all = std::collections::BTreeSet::new();
+    for name in base_modules.iter().chain(candidate_modules.iter()) {
+        let fln_name = fln_core::name::Name::from_components(name.split('/'));
+        set_of_all.insert(fln_name);
+    }
+
+    let mut available_consts: std::collections::BTreeMap<fln_core::name::Name, &str> =
+        std::collections::BTreeMap::new();
+    let mut total_decls = 0;
+    for name in &base_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        for c in &m.constants {
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+
+    let mut candidate_decl_counts = Vec::new();
+    let mut duplicates = Vec::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        total_decls += m.constants.len();
+        candidate_decl_counts.push((*name, m.constants.len()));
+        eprintln!(
+            "Checking candidate {name}: {} declarations",
+            m.constants.len()
+        );
+        for imp in &m.module.imports {
+            eprintln!("  imports: {}", imp.module.to_display_string());
+            assert!(
+                set_of_all.contains(&imp.module),
+                "Candidate {name} imports {} which is not available!",
+                imp.module.to_display_string()
+            );
+        }
+        for c in &m.constants {
+            if let Some(prev_mod) = available_consts.get(c.name()) {
+                if c.name().to_display_string() == "ite.congr_simp" {
+                    eprintln!(
+                        "BENIGN KNOWN REPEAT in {name}: {} (previously in {prev_mod})",
+                        c.name().to_display_string()
+                    );
+                } else {
+                    eprintln!(
+                        "DUPLICATE CONSTANT in {name}: {} (previously in {prev_mod})",
+                        c.name().to_display_string()
+                    );
+                    duplicates.push((*name, c.name().to_display_string(), *prev_mod));
+                }
+            }
+            available_consts.insert(c.name().clone(), *name);
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "No unexpected duplicate constants allowed: {duplicates:?}"
+    );
+
+    let mut missing_by_module: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeSet<(fln_core::name::Name, fln_core::name::Name)>,
+    > = std::collections::BTreeMap::new();
+    for name in &candidate_modules {
+        let m = load(name);
+        for c in &m.constants {
+            let mut exprs = vec![c.constant_val().type_.clone()];
+            match c {
+                ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
+                ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
+                ConstantInfo::Ctor(ctor) => exprs.push(ctor.base.type_.clone()),
+                _ => {}
+            }
+            for e in exprs {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    match cur.node() {
+                        fln_core::expr::ExprNode::Const { name: cname, .. } => {
+                            if !available_consts.contains_key(cname) {
+                                missing_by_module
+                                    .entry(*name)
+                                    .or_default()
+                                    .insert((c.name().clone(), cname.clone()));
+                            }
+                        }
+                        fln_core::expr::ExprNode::App { f, a } => {
+                            stack.push(f.clone());
+                            stack.push(a.clone());
+                        }
+                        fln_core::expr::ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | fln_core::expr::ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push(binder_type.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push(type_.clone());
+                            stack.push(value.clone());
+                            stack.push(body.clone());
+                        }
+                        fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            stack.push(expr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        missing_by_module.is_empty(),
+        "No candidates should have missing constant references!"
+    );
+
+    for (name, count) in candidate_decl_counts {
+        eprintln!("  {name}: {count}");
+    }
+    assert_eq!(total_decls, 8546);
+    eprintln!(
+        "ALL 63 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
+    );
+}
+
+#[test]
+fn diagnose_candidate_modules() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let base_modules = [
+        "Init/Prelude",
+        "Init/Coe",
+        "Init/Notation",
+        "Init/Tactics",
+        "Init/SizeOf",
+        "Init/Core",
+        "Init/BinderNameHint",
+        "Init/Control/MonadAttach",
+        "Init/Control/Basic",
+        "Init/Control/Id",
+        "Init/Control/Except",
+        "Init/Control/Reader",
+        "Init/Control/State",
+        "Init/Control/Lawful/MonadLift/Basic",
+        "Init/Data/PLift",
+        "Init/Data/ULift",
+        "Init/Data/Zero",
+        "Init/Data/Cast",
+        "Init/Data/Option/Coe",
+        "Init/Data/LawfulHashable",
+        "Init/Data/Array/Set",
+        "Init/Data/Slice/Basic",
+        "Init/Data/Order/Classes",
+        "Init/Dynamic",
+        "Init/Try",
+        "Init/Data/NeZero",
+        "Init/Syntax",
+        "Init/Grind/Annotated",
+        "Init/Grind/Attr",
+        "Init/Grind/Lint",
+        "Init/Internal/Order/Tactic",
+        "Init/Sym/DSimp/DSimprocDSL",
+        "Init/Sym/Simp/SimprocDSL",
+        "Init/SimpLemmas",
+        "Init/Grind/Interactive",
+        "Init/Grind/Tactics",
+        "Init/Data/Option/Basic",
+        "Init/Data/Nat/Basic",
+        "Init/Control/Option",
+        "Init/Data/BitVec/BasicAux",
+        "Init/Data/Int/Basic",
+        "Init/Data/List/Notation",
+        "Init/Data/Option/Instances",
+        "Init/Grind/Cases",
+        "Init/WF",
+        "Init/WFTactics",
+        "Init/MetaTypes",
+        "Init/Control/Do",
+        "Init/Data/Nat/Div/Basic",
+        "Init/Data/List/Basic",
+        "Init/Data/ByteArray/Bootstrap",
+        "Init/Data/Int/DivMod/Basic",
+        "Init/Data/List/Scan/Basic",
+        "Init/Data/List/ToArrayImpl",
+        "Init/Data/Nat/Bitwise/Basic",
+        "Init/Task",
+        "Init/Data/Fin/Basic",
+        "Init/Data/Int/Bitwise/Basic",
+        "Init/Grind/Config",
+        "Init/Data/UInt/BasicAux",
+        "Init/ByCases",
+        "Init/Data/Function",
+        "Init/MethodSpecsSimp",
+    ];
+
+    let mut known: std::collections::BTreeSet<fln_core::name::Name> =
+        std::collections::BTreeSet::new();
+    for name in &base_modules {
+        known.insert(fln_core::name::Name::from_components(name.split('/')));
+    }
+
+    let init_dir = lib.join("Init");
+    let mut olean_files = Vec::new();
+    fn visit_dir(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit_dir(&path, files);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("olean") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    visit_dir(&init_dir, &mut olean_files);
+    olean_files.sort();
+
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+
+    let mut immediate_candidates = Vec::new();
+    for path in &olean_files {
+        let rel = path.strip_prefix(&lib).unwrap().with_extension("");
+        let components: Vec<&str> = rel.iter().map(|s| s.to_str().unwrap()).collect();
+        let fln_name = fln_core::name::Name::from_components(components);
+        if known.contains(&fln_name) {
+            continue;
+        }
+
+        let exported = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let server = std::fs::read(path.with_extension("olean.server")).unwrap_or_default();
+        let private = std::fs::read(path.with_extension("olean.private")).unwrap_or_default();
+        if let Ok(decoded) =
+            fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        {
+            let mut all_imports_satisfied = true;
+            let mut missing_imports = Vec::new();
+            for imp in &decoded.module.imports {
+                if !known.contains(&imp.module) {
+                    all_imports_satisfied = false;
+                    missing_imports.push(imp.module.to_display_string());
+                }
+            }
+            if all_imports_satisfied {
+                let rel_slash = rel.to_str().unwrap().to_string();
+                immediate_candidates.push((
+                    rel_slash,
+                    fln_name.to_display_string(),
+                    decoded.constants.len(),
+                ));
+            }
+        }
+    }
+    eprintln!("\n=== IMMEDIATE CANDIDATE MODULES (ALL IMPORTS SATISFIED BY CURRENT 63) ===");
+    for (rel_path, name, count) in &immediate_candidates {
+        eprintln!(
+            "  Candidate: {} ({}) with {} declarations",
+            rel_path, name, count
+        );
+    }
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_tactics_sizeof_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let tactics_exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let tactics_server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let tactics_private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let sizeof_base = lib.join("Init/SizeOf.olean");
+    let sizeof_exported = std::fs::read(&sizeof_base).expect("read exported SizeOf");
+    let sizeof_server =
+        std::fs::read(sizeof_base.with_extension("olean.server")).expect("read SizeOf server");
+    let sizeof_private =
+        std::fs::read(sizeof_base.with_extension("olean.private")).expect("read SizeOf private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tactics_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sizeof_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+        fln::OleanModuleInput {
+            name: &tactics_name,
+            artifact: &tactics_exported,
+            server_artifact: Some(&tactics_server),
+            private_artifact: Some(&tactics_private),
+        },
+        fln::OleanModuleInput {
+            name: &sizeof_name,
+            artifact: &sizeof_exported,
+            server_artifact: Some(&sizeof_server),
+            private_artifact: Some(&sizeof_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 5);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 174);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_tactics_sizeof_core_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let tactics_exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let tactics_server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let tactics_private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let sizeof_base = lib.join("Init/SizeOf.olean");
+    let sizeof_exported = std::fs::read(&sizeof_base).expect("read exported SizeOf");
+    let sizeof_server =
+        std::fs::read(sizeof_base.with_extension("olean.server")).expect("read SizeOf server");
+    let sizeof_private =
+        std::fs::read(sizeof_base.with_extension("olean.private")).expect("read SizeOf private");
+
+    let core_base = lib.join("Init/Core.olean");
+    let core_exported = std::fs::read(&core_base).expect("read exported Core");
+    let core_server =
+        std::fs::read(core_base.with_extension("olean.server")).expect("read Core server");
+    let core_private =
+        std::fs::read(core_base.with_extension("olean.private")).expect("read Core private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tactics_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sizeof_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+    let core_name = fln_core::name::Name::from_components(["Init", "Core"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+        fln::OleanModuleInput {
+            name: &tactics_name,
+            artifact: &tactics_exported,
+            server_artifact: Some(&tactics_server),
+            private_artifact: Some(&tactics_private),
+        },
+        fln::OleanModuleInput {
+            name: &sizeof_name,
+            artifact: &sizeof_exported,
+            server_artifact: Some(&sizeof_server),
+            private_artifact: Some(&sizeof_private),
+        },
+        fln::OleanModuleInput {
+            name: &core_name,
+            artifact: &core_exported,
+            server_artifact: Some(&core_server),
+            private_artifact: Some(&core_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 6);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 174);
+            assert_eq!(checked.modules[5].declarations.len(), 1152);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_tactics_bindernamehint_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let tactics_exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let tactics_server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let tactics_private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let bnh_base = lib.join("Init/BinderNameHint.olean");
+    let bnh_exported = std::fs::read(&bnh_base).expect("read exported BinderNameHint");
+    let bnh_server =
+        std::fs::read(bnh_base.with_extension("olean.server")).expect("read BinderNameHint server");
+    let bnh_private = std::fs::read(bnh_base.with_extension("olean.private"))
+        .expect("read BinderNameHint private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tactics_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let bnh_name = fln_core::name::Name::from_components(["Init", "BinderNameHint"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+        fln::OleanModuleInput {
+            name: &tactics_name,
+            artifact: &tactics_exported,
+            server_artifact: Some(&tactics_server),
+            private_artifact: Some(&tactics_private),
+        },
+        fln::OleanModuleInput {
+            name: &bnh_name,
+            artifact: &bnh_exported,
+            server_artifact: Some(&bnh_server),
+            private_artifact: Some(&bnh_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 5);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 2);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_init_prelude_coe_notation_tactics_sizeof_core_bindernamehint_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let prelude_base = lib.join("Init/Prelude.olean");
+    let prelude_exported = std::fs::read(&prelude_base).expect("read exported Prelude");
+    let prelude_server =
+        std::fs::read(prelude_base.with_extension("olean.server")).expect("read Prelude server");
+    let prelude_private =
+        std::fs::read(prelude_base.with_extension("olean.private")).expect("read Prelude private");
+
+    let coe_base = lib.join("Init/Coe.olean");
+    let coe_exported = std::fs::read(&coe_base).expect("read exported Coe");
+    let coe_server =
+        std::fs::read(coe_base.with_extension("olean.server")).expect("read Coe server");
+    let coe_private =
+        std::fs::read(coe_base.with_extension("olean.private")).expect("read Coe private");
+
+    let notation_base = lib.join("Init/Notation.olean");
+    let notation_exported = std::fs::read(&notation_base).expect("read exported Notation");
+    let notation_server =
+        std::fs::read(notation_base.with_extension("olean.server")).expect("read Notation server");
+    let notation_private = std::fs::read(notation_base.with_extension("olean.private"))
+        .expect("read Notation private");
+
+    let tactics_base = lib.join("Init/Tactics.olean");
+    let tactics_exported = std::fs::read(&tactics_base).expect("read exported Tactics");
+    let tactics_server =
+        std::fs::read(tactics_base.with_extension("olean.server")).expect("read Tactics server");
+    let tactics_private =
+        std::fs::read(tactics_base.with_extension("olean.private")).expect("read Tactics private");
+
+    let sizeof_base = lib.join("Init/SizeOf.olean");
+    let sizeof_exported = std::fs::read(&sizeof_base).expect("read exported SizeOf");
+    let sizeof_server =
+        std::fs::read(sizeof_base.with_extension("olean.server")).expect("read SizeOf server");
+    let sizeof_private =
+        std::fs::read(sizeof_base.with_extension("olean.private")).expect("read SizeOf private");
+
+    let core_base = lib.join("Init/Core.olean");
+    let core_exported = std::fs::read(&core_base).expect("read exported Core");
+    let core_server =
+        std::fs::read(core_base.with_extension("olean.server")).expect("read Core server");
+    let core_private =
+        std::fs::read(core_base.with_extension("olean.private")).expect("read Core private");
+
+    let bnh_base = lib.join("Init/BinderNameHint.olean");
+    let bnh_exported = std::fs::read(&bnh_base).expect("read exported BinderNameHint");
+    let bnh_server =
+        std::fs::read(bnh_base.with_extension("olean.server")).expect("read BinderNameHint server");
+    let bnh_private = std::fs::read(bnh_base.with_extension("olean.private"))
+        .expect("read BinderNameHint private");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let notation_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tactics_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sizeof_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+    let core_name = fln_core::name::Name::from_components(["Init", "Core"]);
+    let bnh_name = fln_core::name::Name::from_components(["Init", "BinderNameHint"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exported,
+            server_artifact: Some(&prelude_server),
+            private_artifact: Some(&prelude_private),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exported,
+            server_artifact: Some(&coe_server),
+            private_artifact: Some(&coe_private),
+        },
+        fln::OleanModuleInput {
+            name: &notation_name,
+            artifact: &notation_exported,
+            server_artifact: Some(&notation_server),
+            private_artifact: Some(&notation_private),
+        },
+        fln::OleanModuleInput {
+            name: &tactics_name,
+            artifact: &tactics_exported,
+            server_artifact: Some(&tactics_server),
+            private_artifact: Some(&tactics_private),
+        },
+        fln::OleanModuleInput {
+            name: &sizeof_name,
+            artifact: &sizeof_exported,
+            server_artifact: Some(&sizeof_server),
+            private_artifact: Some(&sizeof_private),
+        },
+        fln::OleanModuleInput {
+            name: &core_name,
+            artifact: &core_exported,
+            server_artifact: Some(&core_server),
+            private_artifact: Some(&core_private),
+        },
+        fln::OleanModuleInput {
+            name: &bnh_name,
+            artifact: &bnh_exported,
+            server_artifact: Some(&bnh_server),
+            private_artifact: Some(&bnh_private),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 7);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 2);
+            assert_eq!(checked.modules[5].declarations.len(), 174);
+            assert_eq!(checked.modules[6].declarations.len(), 1152);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_init_control_companion_chain_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load_module = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        (exported, server, private)
+    };
+
+    let (prelude_exp, prelude_srv, prelude_prv) = load_module("Init/Prelude");
+    let (coe_exp, coe_srv, coe_prv) = load_module("Init/Coe");
+    let (not_exp, not_srv, not_prv) = load_module("Init/Notation");
+    let (tac_exp, tac_srv, tac_prv) = load_module("Init/Tactics");
+    let (sz_exp, sz_srv, sz_prv) = load_module("Init/SizeOf");
+    let (core_exp, core_srv, core_prv) = load_module("Init/Core");
+    let (bnh_exp, bnh_srv, bnh_prv) = load_module("Init/BinderNameHint");
+    let (ma_exp, ma_srv, ma_prv) = load_module("Init/Control/MonadAttach");
+    let (bas_exp, bas_srv, bas_prv) = load_module("Init/Control/Basic");
+    let (id_exp, id_srv, id_prv) = load_module("Init/Control/Id");
+    let (exc_exp, exc_srv, exc_prv) = load_module("Init/Control/Except");
+    let (rdr_exp, rdr_srv, rdr_prv) = load_module("Init/Control/Reader");
+    let (st_exp, st_srv, st_prv) = load_module("Init/Control/State");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let not_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tac_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sz_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+    let core_name = fln_core::name::Name::from_components(["Init", "Core"]);
+    let bnh_name = fln_core::name::Name::from_components(["Init", "BinderNameHint"]);
+    let ma_name = fln_core::name::Name::from_components(["Init", "Control", "MonadAttach"]);
+    let bas_name = fln_core::name::Name::from_components(["Init", "Control", "Basic"]);
+    let id_name = fln_core::name::Name::from_components(["Init", "Control", "Id"]);
+    let exc_name = fln_core::name::Name::from_components(["Init", "Control", "Except"]);
+    let rdr_name = fln_core::name::Name::from_components(["Init", "Control", "Reader"]);
+    let st_name = fln_core::name::Name::from_components(["Init", "Control", "State"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exp,
+            server_artifact: Some(&prelude_srv),
+            private_artifact: Some(&prelude_prv),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exp,
+            server_artifact: Some(&coe_srv),
+            private_artifact: Some(&coe_prv),
+        },
+        fln::OleanModuleInput {
+            name: &not_name,
+            artifact: &not_exp,
+            server_artifact: Some(&not_srv),
+            private_artifact: Some(&not_prv),
+        },
+        fln::OleanModuleInput {
+            name: &tac_name,
+            artifact: &tac_exp,
+            server_artifact: Some(&tac_srv),
+            private_artifact: Some(&tac_prv),
+        },
+        fln::OleanModuleInput {
+            name: &sz_name,
+            artifact: &sz_exp,
+            server_artifact: Some(&sz_srv),
+            private_artifact: Some(&sz_prv),
+        },
+        fln::OleanModuleInput {
+            name: &core_name,
+            artifact: &core_exp,
+            server_artifact: Some(&core_srv),
+            private_artifact: Some(&core_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bnh_name,
+            artifact: &bnh_exp,
+            server_artifact: Some(&bnh_srv),
+            private_artifact: Some(&bnh_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ma_name,
+            artifact: &ma_exp,
+            server_artifact: Some(&ma_srv),
+            private_artifact: Some(&ma_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bas_name,
+            artifact: &bas_exp,
+            server_artifact: Some(&bas_srv),
+            private_artifact: Some(&bas_prv),
+        },
+        fln::OleanModuleInput {
+            name: &id_name,
+            artifact: &id_exp,
+            server_artifact: Some(&id_srv),
+            private_artifact: Some(&id_prv),
+        },
+        fln::OleanModuleInput {
+            name: &exc_name,
+            artifact: &exc_exp,
+            server_artifact: Some(&exc_srv),
+            private_artifact: Some(&exc_prv),
+        },
+        fln::OleanModuleInput {
+            name: &rdr_name,
+            artifact: &rdr_exp,
+            server_artifact: Some(&rdr_srv),
+            private_artifact: Some(&rdr_prv),
+        },
+        fln::OleanModuleInput {
+            name: &st_name,
+            artifact: &st_exp,
+            server_artifact: Some(&st_srv),
+            private_artifact: Some(&st_prv),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 13);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 2);
+            assert_eq!(checked.modules[5].declarations.len(), 174);
+            assert_eq!(checked.modules[6].declarations.len(), 1152);
+            assert_eq!(checked.modules[7].declarations.len(), 108);
+            assert_eq!(checked.modules[8].declarations.len(), 30);
+            assert_eq!(checked.modules[9].declarations.len(), 12);
+            assert_eq!(checked.modules[10].declarations.len(), 62);
+            assert_eq!(checked.modules[11].declarations.len(), 9);
+            assert_eq!(checked.modules[12].declarations.len(), 33);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_extended_25_module_companion_chain_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load_module = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        (exported, server, private)
+    };
+
+    let (prelude_exp, prelude_srv, prelude_prv) = load_module("Init/Prelude");
+    let (coe_exp, coe_srv, coe_prv) = load_module("Init/Coe");
+    let (not_exp, not_srv, not_prv) = load_module("Init/Notation");
+    let (tac_exp, tac_srv, tac_prv) = load_module("Init/Tactics");
+    let (sz_exp, sz_srv, sz_prv) = load_module("Init/SizeOf");
+    let (core_exp, core_srv, core_prv) = load_module("Init/Core");
+    let (bnh_exp, bnh_srv, bnh_prv) = load_module("Init/BinderNameHint");
+    let (ma_exp, ma_srv, ma_prv) = load_module("Init/Control/MonadAttach");
+    let (bas_exp, bas_srv, bas_prv) = load_module("Init/Control/Basic");
+    let (id_exp, id_srv, id_prv) = load_module("Init/Control/Id");
+    let (exc_exp, exc_srv, exc_prv) = load_module("Init/Control/Except");
+    let (rdr_exp, rdr_srv, rdr_prv) = load_module("Init/Control/Reader");
+    let (st_exp, st_srv, st_prv) = load_module("Init/Control/State");
+    let (mlb_exp, mlb_srv, mlb_prv) = load_module("Init/Control/Lawful/MonadLift/Basic");
+    let (plift_exp, plift_srv, plift_prv) = load_module("Init/Data/PLift");
+    let (ulift_exp, ulift_srv, ulift_prv) = load_module("Init/Data/ULift");
+    let (zero_exp, zero_srv, zero_prv) = load_module("Init/Data/Zero");
+    let (cast_exp, cast_srv, cast_prv) = load_module("Init/Data/Cast");
+    let (optcoe_exp, optcoe_srv, optcoe_prv) = load_module("Init/Data/Option/Coe");
+    let (lh_exp, lh_srv, lh_prv) = load_module("Init/Data/LawfulHashable");
+    let (arrset_exp, arrset_srv, arrset_prv) = load_module("Init/Data/Array/Set");
+    let (slice_exp, slice_srv, slice_prv) = load_module("Init/Data/Slice/Basic");
+    let (ord_exp, ord_srv, ord_prv) = load_module("Init/Data/Order/Classes");
+    let (dyn_exp, dyn_srv, dyn_prv) = load_module("Init/Dynamic");
+    let (try_exp, try_srv, try_prv) = load_module("Init/Try");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let not_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tac_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sz_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+    let core_name = fln_core::name::Name::from_components(["Init", "Core"]);
+    let bnh_name = fln_core::name::Name::from_components(["Init", "BinderNameHint"]);
+    let ma_name = fln_core::name::Name::from_components(["Init", "Control", "MonadAttach"]);
+    let bas_name = fln_core::name::Name::from_components(["Init", "Control", "Basic"]);
+    let id_name = fln_core::name::Name::from_components(["Init", "Control", "Id"]);
+    let exc_name = fln_core::name::Name::from_components(["Init", "Control", "Except"]);
+    let rdr_name = fln_core::name::Name::from_components(["Init", "Control", "Reader"]);
+    let st_name = fln_core::name::Name::from_components(["Init", "Control", "State"]);
+    let mlb_name =
+        fln_core::name::Name::from_components(["Init", "Control", "Lawful", "MonadLift", "Basic"]);
+    let plift_name = fln_core::name::Name::from_components(["Init", "Data", "PLift"]);
+    let ulift_name = fln_core::name::Name::from_components(["Init", "Data", "ULift"]);
+    let zero_name = fln_core::name::Name::from_components(["Init", "Data", "Zero"]);
+    let cast_name = fln_core::name::Name::from_components(["Init", "Data", "Cast"]);
+    let optcoe_name = fln_core::name::Name::from_components(["Init", "Data", "Option", "Coe"]);
+    let lh_name = fln_core::name::Name::from_components(["Init", "Data", "LawfulHashable"]);
+    let arrset_name = fln_core::name::Name::from_components(["Init", "Data", "Array", "Set"]);
+    let slice_name = fln_core::name::Name::from_components(["Init", "Data", "Slice", "Basic"]);
+    let ord_name = fln_core::name::Name::from_components(["Init", "Data", "Order", "Classes"]);
+    let dyn_name = fln_core::name::Name::from_components(["Init", "Dynamic"]);
+    let try_name = fln_core::name::Name::from_components(["Init", "Try"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exp,
+            server_artifact: Some(&prelude_srv),
+            private_artifact: Some(&prelude_prv),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exp,
+            server_artifact: Some(&coe_srv),
+            private_artifact: Some(&coe_prv),
+        },
+        fln::OleanModuleInput {
+            name: &not_name,
+            artifact: &not_exp,
+            server_artifact: Some(&not_srv),
+            private_artifact: Some(&not_prv),
+        },
+        fln::OleanModuleInput {
+            name: &tac_name,
+            artifact: &tac_exp,
+            server_artifact: Some(&tac_srv),
+            private_artifact: Some(&tac_prv),
+        },
+        fln::OleanModuleInput {
+            name: &sz_name,
+            artifact: &sz_exp,
+            server_artifact: Some(&sz_srv),
+            private_artifact: Some(&sz_prv),
+        },
+        fln::OleanModuleInput {
+            name: &core_name,
+            artifact: &core_exp,
+            server_artifact: Some(&core_srv),
+            private_artifact: Some(&core_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bnh_name,
+            artifact: &bnh_exp,
+            server_artifact: Some(&bnh_srv),
+            private_artifact: Some(&bnh_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ma_name,
+            artifact: &ma_exp,
+            server_artifact: Some(&ma_srv),
+            private_artifact: Some(&ma_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bas_name,
+            artifact: &bas_exp,
+            server_artifact: Some(&bas_srv),
+            private_artifact: Some(&bas_prv),
+        },
+        fln::OleanModuleInput {
+            name: &id_name,
+            artifact: &id_exp,
+            server_artifact: Some(&id_srv),
+            private_artifact: Some(&id_prv),
+        },
+        fln::OleanModuleInput {
+            name: &exc_name,
+            artifact: &exc_exp,
+            server_artifact: Some(&exc_srv),
+            private_artifact: Some(&exc_prv),
+        },
+        fln::OleanModuleInput {
+            name: &rdr_name,
+            artifact: &rdr_exp,
+            server_artifact: Some(&rdr_srv),
+            private_artifact: Some(&rdr_prv),
+        },
+        fln::OleanModuleInput {
+            name: &st_name,
+            artifact: &st_exp,
+            server_artifact: Some(&st_srv),
+            private_artifact: Some(&st_prv),
+        },
+        fln::OleanModuleInput {
+            name: &mlb_name,
+            artifact: &mlb_exp,
+            server_artifact: Some(&mlb_srv),
+            private_artifact: Some(&mlb_prv),
+        },
+        fln::OleanModuleInput {
+            name: &plift_name,
+            artifact: &plift_exp,
+            server_artifact: Some(&plift_srv),
+            private_artifact: Some(&plift_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ulift_name,
+            artifact: &ulift_exp,
+            server_artifact: Some(&ulift_srv),
+            private_artifact: Some(&ulift_prv),
+        },
+        fln::OleanModuleInput {
+            name: &zero_name,
+            artifact: &zero_exp,
+            server_artifact: Some(&zero_srv),
+            private_artifact: Some(&zero_prv),
+        },
+        fln::OleanModuleInput {
+            name: &cast_name,
+            artifact: &cast_exp,
+            server_artifact: Some(&cast_srv),
+            private_artifact: Some(&cast_prv),
+        },
+        fln::OleanModuleInput {
+            name: &optcoe_name,
+            artifact: &optcoe_exp,
+            server_artifact: Some(&optcoe_srv),
+            private_artifact: Some(&optcoe_prv),
+        },
+        fln::OleanModuleInput {
+            name: &lh_name,
+            artifact: &lh_exp,
+            server_artifact: Some(&lh_srv),
+            private_artifact: Some(&lh_prv),
+        },
+        fln::OleanModuleInput {
+            name: &arrset_name,
+            artifact: &arrset_exp,
+            server_artifact: Some(&arrset_srv),
+            private_artifact: Some(&arrset_prv),
+        },
+        fln::OleanModuleInput {
+            name: &slice_name,
+            artifact: &slice_exp,
+            server_artifact: Some(&slice_srv),
+            private_artifact: Some(&slice_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ord_name,
+            artifact: &ord_exp,
+            server_artifact: Some(&ord_srv),
+            private_artifact: Some(&ord_prv),
+        },
+        fln::OleanModuleInput {
+            name: &dyn_name,
+            artifact: &dyn_exp,
+            server_artifact: Some(&dyn_srv),
+            private_artifact: Some(&dyn_prv),
+        },
+        fln::OleanModuleInput {
+            name: &try_name,
+            artifact: &try_exp,
+            server_artifact: Some(&try_srv),
+            private_artifact: Some(&try_prv),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 25);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 2);
+            assert_eq!(checked.modules[5].declarations.len(), 174);
+            assert_eq!(checked.modules[6].declarations.len(), 1152);
+            assert_eq!(checked.modules[7].declarations.len(), 28);
+            assert_eq!(checked.modules[8].declarations.len(), 43);
+            assert_eq!(checked.modules[9].declarations.len(), 108);
+            assert_eq!(checked.modules[10].declarations.len(), 30);
+            assert_eq!(checked.modules[11].declarations.len(), 12);
+            assert_eq!(checked.modules[12].declarations.len(), 62);
+            assert_eq!(checked.modules[13].declarations.len(), 9);
+            assert_eq!(checked.modules[14].declarations.len(), 33);
+            assert_eq!(checked.modules[15].declarations.len(), 15);
+            assert_eq!(checked.modules[16].declarations.len(), 9);
+            assert_eq!(checked.modules[17].declarations.len(), 7);
+            assert_eq!(checked.modules[18].declarations.len(), 7);
+            assert_eq!(checked.modules[19].declarations.len(), 13);
+            assert_eq!(checked.modules[20].declarations.len(), 4);
+            assert_eq!(checked.modules[21].declarations.len(), 1);
+            assert_eq!(checked.modules[22].declarations.len(), 109);
+            assert_eq!(checked.modules[23].declarations.len(), 24);
+            assert_eq!(checked.modules[24].declarations.len(), 16);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_extended_38_module_companion_chain_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load_module = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        (exported, server, private)
+    };
+
+    let (prelude_exp, prelude_srv, prelude_prv) = load_module("Init/Prelude");
+    let (coe_exp, coe_srv, coe_prv) = load_module("Init/Coe");
+    let (not_exp, not_srv, not_prv) = load_module("Init/Notation");
+    let (tac_exp, tac_srv, tac_prv) = load_module("Init/Tactics");
+    let (sz_exp, sz_srv, sz_prv) = load_module("Init/SizeOf");
+    let (core_exp, core_srv, core_prv) = load_module("Init/Core");
+    let (bnh_exp, bnh_srv, bnh_prv) = load_module("Init/BinderNameHint");
+    let (ma_exp, ma_srv, ma_prv) = load_module("Init/Control/MonadAttach");
+    let (bas_exp, bas_srv, bas_prv) = load_module("Init/Control/Basic");
+    let (id_exp, id_srv, id_prv) = load_module("Init/Control/Id");
+    let (exc_exp, exc_srv, exc_prv) = load_module("Init/Control/Except");
+    let (rdr_exp, rdr_srv, rdr_prv) = load_module("Init/Control/Reader");
+    let (st_exp, st_srv, st_prv) = load_module("Init/Control/State");
+    let (mlb_exp, mlb_srv, mlb_prv) = load_module("Init/Control/Lawful/MonadLift/Basic");
+    let (plift_exp, plift_srv, plift_prv) = load_module("Init/Data/PLift");
+    let (ulift_exp, ulift_srv, ulift_prv) = load_module("Init/Data/ULift");
+    let (zero_exp, zero_srv, zero_prv) = load_module("Init/Data/Zero");
+    let (cast_exp, cast_srv, cast_prv) = load_module("Init/Data/Cast");
+    let (optcoe_exp, optcoe_srv, optcoe_prv) = load_module("Init/Data/Option/Coe");
+    let (lh_exp, lh_srv, lh_prv) = load_module("Init/Data/LawfulHashable");
+    let (arrset_exp, arrset_srv, arrset_prv) = load_module("Init/Data/Array/Set");
+    let (slice_exp, slice_srv, slice_prv) = load_module("Init/Data/Slice/Basic");
+    let (ord_exp, ord_srv, ord_prv) = load_module("Init/Data/Order/Classes");
+    let (dyn_exp, dyn_srv, dyn_prv) = load_module("Init/Dynamic");
+    let (try_exp, try_srv, try_prv) = load_module("Init/Try");
+    let (nezero_exp, nezero_srv, nezero_prv) = load_module("Init/Data/NeZero");
+    let (syntax_exp, syntax_srv, syntax_prv) = load_module("Init/Syntax");
+    let (annot_exp, annot_srv, annot_prv) = load_module("Init/Grind/Annotated");
+    let (attr_exp, attr_srv, attr_prv) = load_module("Init/Grind/Attr");
+    let (lint_exp, lint_srv, lint_prv) = load_module("Init/Grind/Lint");
+    let (iot_exp, iot_srv, iot_prv) = load_module("Init/Internal/Order/Tactic");
+    let (dsimp_exp, dsimp_srv, dsimp_prv) = load_module("Init/Sym/DSimp/DSimprocDSL");
+    let (simp_exp, simp_srv, simp_prv) = load_module("Init/Sym/Simp/SimprocDSL");
+    let (sl_exp, sl_srv, sl_prv) = load_module("Init/SimpLemmas");
+    let (gi_exp, gi_srv, gi_prv) = load_module("Init/Grind/Interactive");
+    let (gt_exp, gt_srv, gt_prv) = load_module("Init/Grind/Tactics");
+    let (opt_exp, opt_srv, opt_prv) = load_module("Init/Data/Option/Basic");
+    let (nat_exp, nat_srv, nat_prv) = load_module("Init/Data/Nat/Basic");
+
+    let prelude_name = fln_core::name::Name::from_components(["Init", "Prelude"]);
+    let coe_name = fln_core::name::Name::from_components(["Init", "Coe"]);
+    let not_name = fln_core::name::Name::from_components(["Init", "Notation"]);
+    let tac_name = fln_core::name::Name::from_components(["Init", "Tactics"]);
+    let sz_name = fln_core::name::Name::from_components(["Init", "SizeOf"]);
+    let core_name = fln_core::name::Name::from_components(["Init", "Core"]);
+    let bnh_name = fln_core::name::Name::from_components(["Init", "BinderNameHint"]);
+    let ma_name = fln_core::name::Name::from_components(["Init", "Control", "MonadAttach"]);
+    let bas_name = fln_core::name::Name::from_components(["Init", "Control", "Basic"]);
+    let id_name = fln_core::name::Name::from_components(["Init", "Control", "Id"]);
+    let exc_name = fln_core::name::Name::from_components(["Init", "Control", "Except"]);
+    let rdr_name = fln_core::name::Name::from_components(["Init", "Control", "Reader"]);
+    let st_name = fln_core::name::Name::from_components(["Init", "Control", "State"]);
+    let mlb_name =
+        fln_core::name::Name::from_components(["Init", "Control", "Lawful", "MonadLift", "Basic"]);
+    let plift_name = fln_core::name::Name::from_components(["Init", "Data", "PLift"]);
+    let ulift_name = fln_core::name::Name::from_components(["Init", "Data", "ULift"]);
+    let zero_name = fln_core::name::Name::from_components(["Init", "Data", "Zero"]);
+    let cast_name = fln_core::name::Name::from_components(["Init", "Data", "Cast"]);
+    let optcoe_name = fln_core::name::Name::from_components(["Init", "Data", "Option", "Coe"]);
+    let lh_name = fln_core::name::Name::from_components(["Init", "Data", "LawfulHashable"]);
+    let arrset_name = fln_core::name::Name::from_components(["Init", "Data", "Array", "Set"]);
+    let slice_name = fln_core::name::Name::from_components(["Init", "Data", "Slice", "Basic"]);
+    let ord_name = fln_core::name::Name::from_components(["Init", "Data", "Order", "Classes"]);
+    let dyn_name = fln_core::name::Name::from_components(["Init", "Dynamic"]);
+    let try_name = fln_core::name::Name::from_components(["Init", "Try"]);
+    let nezero_name = fln_core::name::Name::from_components(["Init", "Data", "NeZero"]);
+    let syntax_name = fln_core::name::Name::from_components(["Init", "Syntax"]);
+    let annot_name = fln_core::name::Name::from_components(["Init", "Grind", "Annotated"]);
+    let attr_name = fln_core::name::Name::from_components(["Init", "Grind", "Attr"]);
+    let lint_name = fln_core::name::Name::from_components(["Init", "Grind", "Lint"]);
+    let iot_name = fln_core::name::Name::from_components(["Init", "Internal", "Order", "Tactic"]);
+    let dsimp_name = fln_core::name::Name::from_components(["Init", "Sym", "DSimp", "DSimprocDSL"]);
+    let simp_name = fln_core::name::Name::from_components(["Init", "Sym", "Simp", "SimprocDSL"]);
+    let sl_name = fln_core::name::Name::from_components(["Init", "SimpLemmas"]);
+    let gi_name = fln_core::name::Name::from_components(["Init", "Grind", "Interactive"]);
+    let gt_name = fln_core::name::Name::from_components(["Init", "Grind", "Tactics"]);
+    let opt_name = fln_core::name::Name::from_components(["Init", "Data", "Option", "Basic"]);
+    let nat_name = fln_core::name::Name::from_components(["Init", "Data", "Nat", "Basic"]);
+
+    let modules = [
+        fln::OleanModuleInput {
+            name: &prelude_name,
+            artifact: &prelude_exp,
+            server_artifact: Some(&prelude_srv),
+            private_artifact: Some(&prelude_prv),
+        },
+        fln::OleanModuleInput {
+            name: &coe_name,
+            artifact: &coe_exp,
+            server_artifact: Some(&coe_srv),
+            private_artifact: Some(&coe_prv),
+        },
+        fln::OleanModuleInput {
+            name: &not_name,
+            artifact: &not_exp,
+            server_artifact: Some(&not_srv),
+            private_artifact: Some(&not_prv),
+        },
+        fln::OleanModuleInput {
+            name: &tac_name,
+            artifact: &tac_exp,
+            server_artifact: Some(&tac_srv),
+            private_artifact: Some(&tac_prv),
+        },
+        fln::OleanModuleInput {
+            name: &sz_name,
+            artifact: &sz_exp,
+            server_artifact: Some(&sz_srv),
+            private_artifact: Some(&sz_prv),
+        },
+        fln::OleanModuleInput {
+            name: &core_name,
+            artifact: &core_exp,
+            server_artifact: Some(&core_srv),
+            private_artifact: Some(&core_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bnh_name,
+            artifact: &bnh_exp,
+            server_artifact: Some(&bnh_srv),
+            private_artifact: Some(&bnh_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ma_name,
+            artifact: &ma_exp,
+            server_artifact: Some(&ma_srv),
+            private_artifact: Some(&ma_prv),
+        },
+        fln::OleanModuleInput {
+            name: &bas_name,
+            artifact: &bas_exp,
+            server_artifact: Some(&bas_srv),
+            private_artifact: Some(&bas_prv),
+        },
+        fln::OleanModuleInput {
+            name: &id_name,
+            artifact: &id_exp,
+            server_artifact: Some(&id_srv),
+            private_artifact: Some(&id_prv),
+        },
+        fln::OleanModuleInput {
+            name: &exc_name,
+            artifact: &exc_exp,
+            server_artifact: Some(&exc_srv),
+            private_artifact: Some(&exc_prv),
+        },
+        fln::OleanModuleInput {
+            name: &rdr_name,
+            artifact: &rdr_exp,
+            server_artifact: Some(&rdr_srv),
+            private_artifact: Some(&rdr_prv),
+        },
+        fln::OleanModuleInput {
+            name: &st_name,
+            artifact: &st_exp,
+            server_artifact: Some(&st_srv),
+            private_artifact: Some(&st_prv),
+        },
+        fln::OleanModuleInput {
+            name: &mlb_name,
+            artifact: &mlb_exp,
+            server_artifact: Some(&mlb_srv),
+            private_artifact: Some(&mlb_prv),
+        },
+        fln::OleanModuleInput {
+            name: &plift_name,
+            artifact: &plift_exp,
+            server_artifact: Some(&plift_srv),
+            private_artifact: Some(&plift_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ulift_name,
+            artifact: &ulift_exp,
+            server_artifact: Some(&ulift_srv),
+            private_artifact: Some(&ulift_prv),
+        },
+        fln::OleanModuleInput {
+            name: &zero_name,
+            artifact: &zero_exp,
+            server_artifact: Some(&zero_srv),
+            private_artifact: Some(&zero_prv),
+        },
+        fln::OleanModuleInput {
+            name: &cast_name,
+            artifact: &cast_exp,
+            server_artifact: Some(&cast_srv),
+            private_artifact: Some(&cast_prv),
+        },
+        fln::OleanModuleInput {
+            name: &optcoe_name,
+            artifact: &optcoe_exp,
+            server_artifact: Some(&optcoe_srv),
+            private_artifact: Some(&optcoe_prv),
+        },
+        fln::OleanModuleInput {
+            name: &lh_name,
+            artifact: &lh_exp,
+            server_artifact: Some(&lh_srv),
+            private_artifact: Some(&lh_prv),
+        },
+        fln::OleanModuleInput {
+            name: &arrset_name,
+            artifact: &arrset_exp,
+            server_artifact: Some(&arrset_srv),
+            private_artifact: Some(&arrset_prv),
+        },
+        fln::OleanModuleInput {
+            name: &slice_name,
+            artifact: &slice_exp,
+            server_artifact: Some(&slice_srv),
+            private_artifact: Some(&slice_prv),
+        },
+        fln::OleanModuleInput {
+            name: &ord_name,
+            artifact: &ord_exp,
+            server_artifact: Some(&ord_srv),
+            private_artifact: Some(&ord_prv),
+        },
+        fln::OleanModuleInput {
+            name: &dyn_name,
+            artifact: &dyn_exp,
+            server_artifact: Some(&dyn_srv),
+            private_artifact: Some(&dyn_prv),
+        },
+        fln::OleanModuleInput {
+            name: &try_name,
+            artifact: &try_exp,
+            server_artifact: Some(&try_srv),
+            private_artifact: Some(&try_prv),
+        },
+        fln::OleanModuleInput {
+            name: &nezero_name,
+            artifact: &nezero_exp,
+            server_artifact: Some(&nezero_srv),
+            private_artifact: Some(&nezero_prv),
+        },
+        fln::OleanModuleInput {
+            name: &syntax_name,
+            artifact: &syntax_exp,
+            server_artifact: Some(&syntax_srv),
+            private_artifact: Some(&syntax_prv),
+        },
+        fln::OleanModuleInput {
+            name: &annot_name,
+            artifact: &annot_exp,
+            server_artifact: Some(&annot_srv),
+            private_artifact: Some(&annot_prv),
+        },
+        fln::OleanModuleInput {
+            name: &attr_name,
+            artifact: &attr_exp,
+            server_artifact: Some(&attr_srv),
+            private_artifact: Some(&attr_prv),
+        },
+        fln::OleanModuleInput {
+            name: &lint_name,
+            artifact: &lint_exp,
+            server_artifact: Some(&lint_srv),
+            private_artifact: Some(&lint_prv),
+        },
+        fln::OleanModuleInput {
+            name: &iot_name,
+            artifact: &iot_exp,
+            server_artifact: Some(&iot_srv),
+            private_artifact: Some(&iot_prv),
+        },
+        fln::OleanModuleInput {
+            name: &dsimp_name,
+            artifact: &dsimp_exp,
+            server_artifact: Some(&dsimp_srv),
+            private_artifact: Some(&dsimp_prv),
+        },
+        fln::OleanModuleInput {
+            name: &simp_name,
+            artifact: &simp_exp,
+            server_artifact: Some(&simp_srv),
+            private_artifact: Some(&simp_prv),
+        },
+        fln::OleanModuleInput {
+            name: &sl_name,
+            artifact: &sl_exp,
+            server_artifact: Some(&sl_srv),
+            private_artifact: Some(&sl_prv),
+        },
+        fln::OleanModuleInput {
+            name: &gi_name,
+            artifact: &gi_exp,
+            server_artifact: Some(&gi_srv),
+            private_artifact: Some(&gi_prv),
+        },
+        fln::OleanModuleInput {
+            name: &gt_name,
+            artifact: &gt_exp,
+            server_artifact: Some(&gt_srv),
+            private_artifact: Some(&gt_prv),
+        },
+        fln::OleanModuleInput {
+            name: &opt_name,
+            artifact: &opt_exp,
+            server_artifact: Some(&opt_srv),
+            private_artifact: Some(&opt_prv),
+        },
+        fln::OleanModuleInput {
+            name: &nat_name,
+            artifact: &nat_exp,
+            server_artifact: Some(&nat_srv),
+            private_artifact: Some(&nat_prv),
+        },
+    ];
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 38);
+            assert_eq!(checked.modules[0].declarations.len(), 2314);
+            assert_eq!(checked.modules[1].declarations.len(), 158);
+            assert_eq!(checked.modules[2].declarations.len(), 284);
+            assert_eq!(checked.modules[3].declarations.len(), 360);
+            assert_eq!(checked.modules[4].declarations.len(), 2);
+            assert_eq!(checked.modules[5].declarations.len(), 174);
+            assert_eq!(checked.modules[6].declarations.len(), 1152);
+            assert_eq!(checked.modules[7].declarations.len(), 28);
+            assert_eq!(checked.modules[8].declarations.len(), 199);
+            assert_eq!(checked.modules[9].declarations.len(), 43);
+            assert_eq!(checked.modules[10].declarations.len(), 108);
+            assert_eq!(checked.modules[11].declarations.len(), 30);
+            assert_eq!(checked.modules[12].declarations.len(), 12);
+            assert_eq!(checked.modules[13].declarations.len(), 62);
+            assert_eq!(checked.modules[14].declarations.len(), 9);
+            assert_eq!(checked.modules[15].declarations.len(), 33);
+            assert_eq!(checked.modules[16].declarations.len(), 15);
+            assert_eq!(checked.modules[17].declarations.len(), 9);
+            assert_eq!(checked.modules[18].declarations.len(), 7);
+            assert_eq!(checked.modules[19].declarations.len(), 7);
+            assert_eq!(checked.modules[20].declarations.len(), 13);
+            assert_eq!(checked.modules[21].declarations.len(), 24);
+            assert_eq!(checked.modules[22].declarations.len(), 1);
+            assert_eq!(checked.modules[23].declarations.len(), 28);
+            assert_eq!(checked.modules[24].declarations.len(), 100);
+            assert_eq!(checked.modules[25].declarations.len(), 4);
+            assert_eq!(checked.modules[26].declarations.len(), 8);
+            assert_eq!(checked.modules[27].declarations.len(), 4);
+            assert_eq!(checked.modules[28].declarations.len(), 3);
+            assert_eq!(checked.modules[29].declarations.len(), 477);
+            assert_eq!(checked.modules[30].declarations.len(), 120);
+            assert_eq!(checked.modules[31].declarations.len(), 1);
+            assert_eq!(checked.modules[32].declarations.len(), 109);
+            assert_eq!(checked.modules[33].declarations.len(), 24);
+            assert_eq!(checked.modules[34].declarations.len(), 1);
+            assert_eq!(checked.modules[35].declarations.len(), 18);
+            assert_eq!(checked.modules[36].declarations.len(), 25);
+            assert_eq!(checked.modules[37].declarations.len(), 16);
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_extended_60_module_companion_chain_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load_module = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        (exported, server, private)
+    };
+
+    let module_specs: [(&str, usize); 60] = [
+        ("Init/Prelude", 2314),
+        ("Init/Coe", 158),
+        ("Init/Notation", 284),
+        ("Init/Tactics", 360),
+        ("Init/SizeOf", 174),
+        ("Init/Core", 1152),
+        ("Init/BinderNameHint", 2),
+        ("Init/Control/MonadAttach", 30),
+        ("Init/Control/Basic", 108),
+        ("Init/Control/Id", 12),
+        ("Init/Control/Except", 62),
+        ("Init/Control/Reader", 9),
+        ("Init/Control/State", 33),
+        ("Init/Control/Lawful/MonadLift/Basic", 16),
+        ("Init/Data/PLift", 7),
+        ("Init/Data/ULift", 7),
+        ("Init/Data/Zero", 13),
+        ("Init/Data/Cast", 15),
+        ("Init/Data/Option/Coe", 1),
+        ("Init/Data/LawfulHashable", 9),
+        ("Init/Data/Array/Set", 4),
+        ("Init/Data/Slice/Basic", 24),
+        ("Init/Data/Order/Classes", 109),
+        ("Init/Dynamic", 28),
+        ("Init/Try", 43),
+        ("Init/Data/NeZero", 24),
+        ("Init/Syntax", 3),
+        ("Init/Grind/Annotated", 1),
+        ("Init/Grind/Attr", 28),
+        ("Init/Grind/Lint", 4),
+        ("Init/Internal/Order/Tactic", 1),
+        ("Init/Sym/DSimp/DSimprocDSL", 18),
+        ("Init/Sym/Simp/SimprocDSL", 25),
+        ("Init/SimpLemmas", 199),
+        ("Init/Grind/Interactive", 100),
+        ("Init/Grind/Tactics", 8),
+        ("Init/Data/Option/Basic", 120),
+        ("Init/Data/Nat/Basic", 477),
+        ("Init/Control/Option", 22),
+        ("Init/Data/BitVec/BasicAux", 6),
+        ("Init/Data/Int/Basic", 104),
+        ("Init/Data/List/Notation", 8),
+        ("Init/Data/Option/Instances", 39),
+        ("Init/Grind/Cases", 0),
+        ("Init/WF", 129),
+        ("Init/WFTactics", 16),
+        ("Init/MetaTypes", 453),
+        ("Init/Control/Do", 10),
+        ("Init/Data/Nat/Div/Basic", 115),
+        ("Init/Data/List/Basic", 805),
+        ("Init/Data/ByteArray/Bootstrap", 21),
+        ("Init/Data/Int/DivMod/Basic", 41),
+        ("Init/Data/List/Scan/Basic", 10),
+        ("Init/Data/List/ToArrayImpl", 6),
+        ("Init/Data/Nat/Bitwise/Basic", 48),
+        ("Init/Task", 7),
+        ("Init/Data/Fin/Basic", 90),
+        ("Init/Data/Int/Bitwise/Basic", 8),
+        ("Init/Grind/Config", 476),
+        ("Init/Data/UInt/BasicAux", 89),
+    ];
+
+    let raw_modules: Vec<RawModule> = module_specs
+        .iter()
+        .map(|(path, _)| {
+            let name = fln_core::name::Name::from_components(path.split('/'));
+            let (exp, srv, prv) = load_module(path);
+            (name, exp, srv, prv)
+        })
+        .collect();
+
+    let modules: Vec<fln::OleanModuleInput<'_>> = raw_modules
+        .iter()
+        .map(|(name, exp, srv, prv)| fln::OleanModuleInput {
+            name,
+            artifact: exp,
+            server_artifact: Some(srv),
+            private_artifact: Some(prv),
+        })
+        .collect();
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 60);
+            let mut total_verified = 0;
+            let checked_map: std::collections::BTreeMap<fln_core::name::Name, usize> = checked
+                .modules
+                .iter()
+                .map(|m| (m.name.clone(), m.declarations.len()))
+                .collect();
+            for (expected_path, expected_count) in &module_specs {
+                let expected_name = fln_core::name::Name::from_components(expected_path.split('/'));
+                let actual_count = checked_map.get(&expected_name).unwrap_or_else(|| {
+                    panic!("Missing checked module {expected_path}");
+                });
+                assert_eq!(
+                    *actual_count, *expected_count,
+                    "Mismatch for module {expected_path}"
+                );
+                total_verified += *actual_count;
+            }
+            assert_eq!(total_verified, 8485);
+            eprintln!(
+                "ALL 60 MODULES ({total_verified} DECLARATIONS) FULLY VERIFIED IN PARALLEL COUNCIL!"
+            );
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
+        }
+    }
+}
+
+#[test]
+fn pinned_extended_63_module_companion_chain_council_run() {
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+
+    let load_module = |rel_path: &str| {
+        let base = lib.join(format!("{rel_path}.olean"));
+        let exported = std::fs::read(&base).expect("read exported");
+        let server = std::fs::read(base.with_extension("olean.server")).expect("read server");
+        let private = std::fs::read(base.with_extension("olean.private")).expect("read private");
+        (exported, server, private)
+    };
+
+    let module_specs: [(&str, usize); 63] = [
+        ("Init/Prelude", 2314),
+        ("Init/Coe", 158),
+        ("Init/Notation", 284),
+        ("Init/Tactics", 360),
+        ("Init/SizeOf", 174),
+        ("Init/Core", 1152),
+        ("Init/BinderNameHint", 2),
+        ("Init/Control/MonadAttach", 30),
+        ("Init/Control/Basic", 108),
+        ("Init/Control/Id", 12),
+        ("Init/Control/Except", 62),
+        ("Init/Control/Reader", 9),
+        ("Init/Control/State", 33),
+        ("Init/Control/Lawful/MonadLift/Basic", 16),
+        ("Init/Data/PLift", 7),
+        ("Init/Data/ULift", 7),
+        ("Init/Data/Zero", 13),
+        ("Init/Data/Cast", 15),
+        ("Init/Data/Option/Coe", 1),
+        ("Init/Data/LawfulHashable", 9),
+        ("Init/Data/Array/Set", 4),
+        ("Init/Data/Slice/Basic", 24),
+        ("Init/Data/Order/Classes", 109),
+        ("Init/Dynamic", 28),
+        ("Init/Try", 43),
+        ("Init/Data/NeZero", 24),
+        ("Init/Syntax", 3),
+        ("Init/Grind/Annotated", 1),
+        ("Init/Grind/Attr", 28),
+        ("Init/Grind/Lint", 4),
+        ("Init/Internal/Order/Tactic", 1),
+        ("Init/Sym/DSimp/DSimprocDSL", 18),
+        ("Init/Sym/Simp/SimprocDSL", 25),
+        ("Init/SimpLemmas", 199),
+        ("Init/Grind/Interactive", 100),
+        ("Init/Grind/Tactics", 8),
+        ("Init/Data/Option/Basic", 120),
+        ("Init/Data/Nat/Basic", 477),
+        ("Init/Control/Option", 22),
+        ("Init/Data/BitVec/BasicAux", 6),
+        ("Init/Data/Int/Basic", 104),
+        ("Init/Data/List/Notation", 8),
+        ("Init/Data/Option/Instances", 39),
+        ("Init/Grind/Cases", 0),
+        ("Init/WF", 129),
+        ("Init/WFTactics", 16),
+        ("Init/MetaTypes", 453),
+        ("Init/Control/Do", 10),
+        ("Init/Data/Nat/Div/Basic", 115),
+        ("Init/Data/List/Basic", 805),
+        ("Init/Data/ByteArray/Bootstrap", 21),
+        ("Init/Data/Int/DivMod/Basic", 41),
+        ("Init/Data/List/Scan/Basic", 10),
+        ("Init/Data/List/ToArrayImpl", 6),
+        ("Init/Data/Nat/Bitwise/Basic", 48),
+        ("Init/Task", 7),
+        ("Init/Data/Fin/Basic", 90),
+        ("Init/Data/Int/Bitwise/Basic", 8),
+        ("Init/Grind/Config", 476),
+        ("Init/Data/UInt/BasicAux", 89),
+        ("Init/ByCases", 12),
+        ("Init/Data/Function", 33),
+        ("Init/MethodSpecsSimp", 16),
+    ];
+
+    let raw_modules: Vec<RawModule> = module_specs
+        .iter()
+        .map(|(path, _)| {
+            let name = fln_core::name::Name::from_components(path.split('/'));
+            let (exp, srv, prv) = load_module(path);
+            (name, exp, srv, prv)
+        })
+        .collect();
+
+    let modules: Vec<fln::OleanModuleInput<'_>> = raw_modules
+        .iter()
+        .map(|(name, exp, srv, prv)| fln::OleanModuleInput {
+            name,
+            artifact: exp,
+            server_artifact: Some(srv),
+            private_artifact: Some(prv),
+        })
+        .collect();
+
+    let engine = Engine::from_environment(Environment::new());
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
+    match result {
+        Ok(Outcome::Complete(checked)) => {
+            eprintln!("COMPLETE: checked {} modules!", checked.modules.len());
+            for m in &checked.modules {
+                eprintln!(
+                    "  module {}: {} declarations",
+                    m.name.to_display_string(),
+                    m.declarations.len()
+                );
+            }
+            assert_eq!(checked.modules.len(), 63);
+            let mut total_verified = 0;
+            let checked_map: std::collections::BTreeMap<fln_core::name::Name, usize> = checked
+                .modules
+                .iter()
+                .map(|m| (m.name.clone(), m.declarations.len()))
+                .collect();
+            for (expected_path, expected_count) in &module_specs {
+                let expected_name = fln_core::name::Name::from_components(expected_path.split('/'));
+                let actual_count = checked_map.get(&expected_name).unwrap_or_else(|| {
+                    panic!("Missing checked module {expected_path}");
+                });
+                assert_eq!(
+                    *actual_count, *expected_count,
+                    "Mismatch for module {expected_path}"
+                );
+                total_verified += *actual_count;
+            }
+            assert_eq!(total_verified, 8546);
+            eprintln!(
+                "ALL 63 MODULES ({total_verified} DECLARATIONS) FULLY VERIFIED IN PARALLEL COUNCIL!"
+            );
+        }
+        Ok(Outcome::Inconclusive(reason)) => {
+            panic!("INCONCLUSIVE: {reason:?}");
+        }
+        Ok(Outcome::InternalFault(fault)) => {
+            panic!("INTERNAL_FAULT: {fault:?}");
+        }
+        Err(error) => {
+            panic!("FRONTIER: {error}");
         }
     }
 }

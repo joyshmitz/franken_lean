@@ -42,7 +42,13 @@ HOST="$(uname -sr)"
 start_ns=$(date +%s%N)
 
 PIN_TAG="$(awk '/^reference /{for(i=1;i<=NF;i++) if ($i ~ /^tag=/) {sub(/^tag=/,"",$i); print $i}}' "$ROOT/SUITE.lock")"
-ELAN_TC="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG"
+if [ -n "${FLN_REFERENCE_LIB:-}" ] && [ -f "$(dirname "$(dirname "$FLN_REFERENCE_LIB")")/include/lean/lean.h" ]; then
+    ELAN_TC="$(dirname "$(dirname "$FLN_REFERENCE_LIB")")"
+elif [ -n "${FLN_REFERENCE_LEAN:-}" ] && [ -f "$(dirname "$(dirname "$FLN_REFERENCE_LEAN")")/include/lean/lean.h" ]; then
+    ELAN_TC="$(dirname "$(dirname "$FLN_REFERENCE_LEAN")")"
+else
+    ELAN_TC="${ELAN_HOME:-$HOME/.elan}/toolchains/leanprover--lean4---$PIN_TAG"
+fi
 GCC_BIN="${FLN_E2E_CC:-gcc}"
 STATUS_FILE="$ROOT/ci/ABI_EXPORT_STATUS.txt"
 
@@ -72,7 +78,11 @@ if CARGO_TARGET_DIR="$BUILD_TARGET" cargo test --offline -q -p fln-unsafe-abi >"
 else
     fail unit_suite "\"artifact\":\"unit.log\""
 fi
-if CARGO_TARGET_DIR="$BUILD_TARGET" cargo run --offline -q -p structure-guard >"$ART_DIR/guard.log" 2>&1; then
+# --bin: the package also builds fln-agent-anchor and fln-frontier-guard, and a bare
+# `cargo run -p structure-guard` refuses to choose ("could not determine which binary to
+# run"), which failed this lane, and bignum_vectors' C4 gauntlet with it, in
+# contract-drift run 37312172140.
+if CARGO_TARGET_DIR="$BUILD_TARGET" cargo run --offline -q -p structure-guard --bin structure-guard >"$ART_DIR/guard.log" 2>&1; then
     emit structure_guard passed "\"artifact\":\"guard.log\""
 else
     fail structure_guard "\"artifact\":\"guard.log\""
@@ -155,6 +165,9 @@ if [ "${FLN_E2E_DEEP:-0}" = "1" ]; then
     STAGE0_TUS+=("Init/Core.c")
 fi
 if [ -n "$skip_reference" ]; then
+    if [ -n "${FLN_REQUIRE_REFERENCE:-}" ]; then
+        fail reference_required "\"detail\":\"FLN_REQUIRE_REFERENCE is set but $skip_reference\""
+    fi
     note "lanes 4-8 SKIPPED (typed limitation): $skip_reference"
     emit stage0_demand_audit skipped "\"limitation\":\"$skip_reference\",\"level\":\"L1-local-only\""
     emit link_gauntlet skipped "\"limitation\":\"$skip_reference\""

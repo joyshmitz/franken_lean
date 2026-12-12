@@ -16,7 +16,12 @@ jobs:
   contract-drift:
     name: regenerate contracts against the pinned Reference
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # 360 is a GitHub-hosted job's maximum. 180 could not hold this job. In run
+    # 37286836414 the rgha suites alone ran 178 minutes before cancellation. One
+    # kernel_replay cell that decodes the whole pinned stdlib ran over 29 minutes
+    # in the dev profile on a fast local core. The grammar census adds about 32
+    # minutes and the extern census materialization about 14.
+    timeout-minutes: 360
     steps:
       - name: checkout FrankenLean
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -68,9 +73,54 @@ jobs:
           print(f"elan archive SHA-256: {actual}")
           PY
           tar -xzf "$archive" -C "$tool_root"
-          mv "$tool_root/elan-init" "$tool_root/elan"
-          chmod 0755 "$tool_root/elan"
-          printf 'ELAN_HOME=%s\n' "$HOME/.elan" >> "$GITHUB_ENV"
+          # Run elan-init in its installer mode. That is what creates $ELAN_HOME/bin with
+          # elan and its lean/lake/leanc/leanchecker proxies. Renaming the binary to `elan`
+          # skipped it, so every later bare `lake` failed with "command not found" and every
+          # weekly run from 2026-07-27 to 2026-09-28 stopped at the witness-tools build
+          # (bead franken_lean-z8j.1.17).
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          for proxy in elan lean lake leanc leanchecker; do
+            test -x "$ELAN_HOME/bin/$proxy"
+          done
+          printf 'ELAN_HOME=%s\n' "$ELAN_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+
+      # The G0-4 and diagnostic-projection lanes require `rg`, which the hosted
+      # ubuntu-24.04 image does not ship. Both died at their preflight in run
+      # 37312172140 ("setup failure: rg is required"). Pinned like elan: one release
+      # asset, its SHA-256 equal to the digest ripgrep publishes beside it.
+      - name: install pinned ripgrep
+        shell: bash
+        run: |
+          tool_root="$RUNNER_TEMP/ripgrep-bin"
+          archive="$RUNNER_TEMP/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"
+          mkdir "$tool_root"
+          python3 -I -S - "$archive" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+          import urllib.request
+
+          url = (
+              "https://github.com/BurntSushi/ripgrep/releases/download/"
+              "14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"
+          )
+          expected = "4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e"
+          limit = 16 * 1024 * 1024
+          with urllib.request.urlopen(url, timeout=60) as response:
+              payload = response.read(limit + 1)
+          if len(payload) > limit:
+              raise SystemExit(f"ripgrep archive exceeds {limit} bytes")
+          actual = hashlib.sha256(payload).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"ripgrep archive digest mismatch: {actual} != {expected}")
+          pathlib.Path(sys.argv[1]).write_bytes(payload)
+          print(f"ripgrep archive SHA-256: {actual}")
+          PY
+          tar -xzf "$archive" -C "$tool_root" --strip-components=1 \
+            ripgrep-14.1.1-x86_64-unknown-linux-musl/rg
+          "$tool_root/rg" --version | grep -F 'ripgrep 14.1.1'
           printf '%s\n' "$tool_root" >> "$GITHUB_PATH"
 
       - name: read the Reference tag from SUITE.lock
@@ -93,6 +143,7 @@ jobs:
           printf 'Reference tag from SUITE.lock: %s\n' "$pin_tag"
 
       - name: install the SUITE.lock-pinned Reference toolchain
+        id: toolchain
         shell: bash
         env:
           PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
@@ -102,8 +153,53 @@ jobs:
           toolchain_root="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG"
           test -x "$toolchain_root/bin/lean"
           "$toolchain_root/bin/lean" --version
+          # Every bare lean/lake below must resolve to the pin, inside or outside a
+          # directory carrying its own lean-toolchain file.
+          elan default "leanprover/lean4:$PIN_TAG"
+          pin_commit="$(sed -nE 's/^reference .*commit=([0-9a-f]{40}).*/\1/p' SUITE.lock)"
+          test -n "$pin_commit"
+          lean --version | grep -F "$pin_commit"
+          lake --version
+
+      # Every cargo step below builds FrankenLean, which rust-toolchain.toml pins to an
+      # exact nightly. Install it explicitly, as ci.yml does, rather than relying on
+      # rustup's implicit install from the toolchain file.
+      - name: install the pinned Rust toolchain
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          channel="$(python3 -I -S -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal \
+            --component rustfmt --component clippy
+          rustup run "$channel" rustc --version
+          rustup run "$channel" cargo --version
+
+      # Every step from here on runs whenever the pinned Reference installed, even after
+      # an earlier step failed: each lane is its own check, and stopping at the first red
+      # hid every later one (none of them had ever executed in CI before run
+      # 37276449789). The job still fails if any step fails.
+      - name: run the leanchecker witness lane (Reference-kernel oracle, franken_lean-z8j.1.17)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          step_root="target/e2e/contract-drift-leanchecker-witness-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          bash scripts/tribunal/leanchecker_witness.sh
+          mapfile -d '' -t runs < <(
+            find target/e2e -mindepth 1 -maxdepth 1 -type d \
+              -name 'leanchecker-witness-*' -print0
+          )
+          if (( ${#runs[@]} != 1 )); then
+            echo "the witness lane published ${#runs[@]} runs; expected one" >&2
+            exit 2
+          fi
+          # The pin is installed in this job, so a typed skip is a broken lane here, not
+          # an absent pin: require the run to have passed.
+          grep -q '"step":"run_end","status":"passed"' "${runs[0]}/run.ndjson"
+          mv "${runs[0]}" "$step_root"
 
       - name: build pinned certificate-format witness tools
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           lean4export_root="$GITHUB_WORKSPACE/target/ci-tools/lean4export"
@@ -129,11 +225,23 @@ jobs:
             cd "$lean4export_root"
             lake build
           )
+          # nanoda is a standalone cargo package. Built in place, cargo walks up from
+          # target/ci-tools/nanoda to FrankenLean's own Cargo.toml and refuses ("current
+          # package believes it's in a workspace when it's not"), which is how this step
+          # failed on its first execution (run 37276449789). Build a copy outside the
+          # workspace, from inside it, so neither FrankenLean's workspace nor its pinned
+          # nightly applies to the third-party tool. The revision check above is on the
+          # checkout; the copy is byte-identical including .git.
+          nanoda_build="$RUNNER_TEMP/fln-nanoda-src"
+          cp -a "$nanoda_root" "$nanoda_build"
+          test "$(git -C "$nanoda_build" rev-parse --verify 'HEAD^{commit}')" = "$nanoda_revision"
           nanoda_target="$RUNNER_TEMP/fln-nanoda-target"
-          cargo build --release --locked \
-            --manifest-path "$nanoda_root/Cargo.toml" \
-            --target-dir "$nanoda_target" \
-            --bin nanoda_bin
+          (
+            cd "$nanoda_build"
+            cargo build --release --locked \
+              --target-dir "$nanoda_target" \
+              --bin nanoda_bin
+          )
           lean4export_bin="$lean4export_root/.lake/build/bin/lean4export"
           nanoda_bin="$nanoda_target/release/nanoda_bin"
           test -x "$lean4export_bin"
@@ -146,6 +254,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: expose the toolchain/vendor identity joins
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         env:
           PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
@@ -158,22 +267,26 @@ jobs:
           ./scripts/verify_vendor_tree.sh
 
       - name: verify the pinned LSP wire inventory
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           python3 -I -S scripts/extract/gen_lsp_wire_census.py --check
 
       - name: verify the pinned CLI and Lake census
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           python3 -I -S scripts/extract/gen_cli_lake_census.py --check
           python3 -I -S scripts/extract/gen_cli_lake_census.py --check-probes
 
       - name: verify the joined public-surface contract
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           python3 -I -S scripts/extract/gen_public_surface_contract.py --check
 
       - name: materialize the extern/builtin census shards
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           # The extern row join reads the untracked builtin shards; with the pin
@@ -181,106 +294,33 @@ jobs:
           ./scripts/extract/census_materialize.sh
 
       - name: verify the extern row contract
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           python3 -I -S scripts/extract/gen_extern_rows.py --check
 
-      - name: pin-dependent conformance suites (fln-rgha)
+      - name: verify imported tag queries and real module publication
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         env:
           PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
         run: |
-          # Four binaries carry typed-skip sites cited by NINE terminal coverage rows in
-          # ci/VERIFICATION_MANIFEST.jsonl; the fifth is the manifest-complete LSP producer
-          # proof, the sixth is the G0-4 syntax/hygiene Reference differential, and the
-          # seventh is the per-frontend diagnostic projection differential. The eighth is
-          # the complete CLI/Lake census differential, and the ninth joins the option,
-          # CLI/Lake, and LSP products through fresh real processes. All nine are
-          # compiled PinRig entries. Until this step the nine cited rows
-          # had never executed in any workflow: ci.yml installs no Lean pin and this workflow
-          # ran no cargo, so the intersection was empty (bead fln-rgha).
-          #
-          # They run HERE, not in ci.yml, deliberately. ci.yml installs no elan on purpose --
-          # see the comment above its contract-handoff step, where a prior attempt produced a
-          # setup failure that LOOKED LIKE A REAL VERIFICATION, which is this bead's own
-          # defect. The pinned toolchain is 2.8 GB; that is not a per-push cost. Rust comes
-          # from rust-toolchain.toml, which auto-selects the pinned nightly.
-          #
-          # THE EXECUTION JOIN. Exit 0 and libtest's per-test `ok` cannot be the gate here.
-          # Measured by cc_3 at b45ff944 and independently by cc_2 at 9b6a7dfa: with the pin
-          # present and masked, cargo's externally visible dispositions are identical because
-          # each typed skip is an early return inside a test that then passes. Grepping the log
-          # merely changes cargo's capture policy and still cannot prove which assertions ran.
-          #
-          # Each registered pin rig therefore owns one structured record file. The record is
-          # written only after the assertion-bearing body completes, or as typed_skip_no_pin
-          # from the declining branch. The verifier below derives the expected set from the
-          # compiled PinRig registry and the live #[ignore] attributes, binds every record to
-          # SUITE.lock's tag and full commit, writes a first-class tally, and refuses missing,
-          # duplicate, stale, unexpected or skipped records. The directory is unique to this
-          # workflow attempt so a prior green cannot satisfy a later run.
-          artifact_root="target/e2e/contract-drift-rgha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          export FLN_RIG_EXECUTION_DIR="$PWD/$artifact_root/records"
-          export FLN_RIG_EXECUTION_SUMMARY="$PWD/$artifact_root/rig-execution-summary.txt"
-          mkdir -p "$FLN_RIG_EXECUTION_DIR"
-          log="$RUNNER_TEMP/rgha-suites.log"
-          set +e
-          cargo test --locked -p fln-conformance \
-            --test kernel_replay \
-            --test pin_option_defaults \
-            --test ext_observable_capture \
-            --test pin_ctor_inventory \
-            --test lsp_census_no_mock_e2e \
-            --test cli_lake_census_no_mock_e2e \
-            --test public_surface_no_mock_e2e \
-            --test g0_4_no_mock_e2e \
-            --test diag_render \
-            -- --nocapture > "$log" 2>&1
-          rc=$?
-          cargo test --locked -p fln-conformance \
-            --test ci_execution_join \
-            configured_pin_rig_records_prove_each_scheduled_rig_executed \
-            -- --exact --nocapture
-          collector_rc=$?
-          set -e
-          result_lines=$(grep -c '^test result:' "$log" || true)
-          passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" \
-            | paste -sd+ - | bc 2>/dev/null || echo 0)
-          [[ -z "$passed" ]] && passed=0
-          printf 'rgha-join: cargo_rc=%s collector_rc=%s result_lines=%s passed=%s\n' \
-            "$rc" "$collector_rc" "$result_lines" "$passed"
-          fail=0
-          if (( rc != 0 )); then
-            echo "rgha-join: REFUSED - cargo exited $rc; a real failure, not a skip question" >&2
-            fail=1
-          fi
-          if (( collector_rc != 0 )); then
-            echo "rgha-join: REFUSED - the structured per-rig execution join failed" >&2
-            fail=1
-          fi
-          # These two floors answer only whether the command shape collapsed. They do not
-          # carry execution evidence; the structured records above do.
-          if (( result_lines < 9 )); then
-            echo "rgha-join: REFUSED - only $result_lines of 9 binaries reported a result" >&2
-            fail=1
-          fi
-          if (( passed < 29 )); then
-            echo "rgha-join: REFUSED - only $passed tests ran (floor 29 after PublicSurface registration); a zero-test cargo success is not a run" >&2
-            fail=1
-          fi
-          (( fail )) && exit 2
-          cat "$FLN_RIG_EXECUTION_SUMMARY"
-          echo "rgha-join: PASS - exact structured record for every scheduled pin rig"
-          # WHAT THIS DOES NOT ESTABLISH: that the suites checked their subject CORRECTLY.
-          # It proves that the registered assertion-bearing bodies executed and did not
-          # silently skip; the soundness of the assertions remains their own obligation.
-
-      - name: verify imported tag queries and real module publication
-        shell: bash
-        run: |
           # The tag test uses checked-in bytes on every ordinary test run.
           # Regenerate those bytes here and also execute the module target's
           # installed-pin companion case, which fails on absent artifacts.
+          #
+          # real_module_fixtures_e2e and pinned_nat_council both fail closed when
+          # FLN_REQUIRE_REFERENCE is set (bead franken_lean-z8j.1.22). Name the
+          # installed SUITE.lock toolchain's library and refuse to run without it.
+          FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          FLN_REFERENCE_LEAN="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin/lean"
+          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" || ! -x "$FLN_REFERENCE_LEAN" ]]; then
+            echo "pinned Reference toolchain absent at $FLN_REFERENCE_LIB / $FLN_REFERENCE_LEAN: these pin-gated targets would skip, not run" >&2
+            exit 2
+          fi
+          export FLN_REFERENCE_LIB
+          export FLN_REFERENCE_LEAN
+          export FLN_REQUIRE_REFERENCE=1
           artifact_root="target/e2e/contract-drift-imported-tags-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           python3 -I -S scripts/extract/gen_attribute_state_census.py \
             --tag-oracle-output "$artifact_root/prelude.tsv"
@@ -293,9 +333,45 @@ jobs:
           cargo test --locked -p fln-conformance \
             --test real_attribute_fixtures_e2e \
             --test real_module_fixtures_e2e \
+            --test pinned_nat_council \
+            --test unfold_differential \
             --no-fail-fast -- --include-ignored --nocapture
 
+      - name: hold the Reference-differential ledger to the pinned Reference (fln-ew20)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          # The product gate enforces the seed-dialect freeze from the ledger
+          # without the pin; this is where every ledger row is re-derived from the
+          # real Reference. FLN_REQUIRE_REFERENCE turns the rig's typed SKIP into a
+          # failure, so an absent pin cannot pass as an agreeing ledger.
+          FLN_REQUIRE_REFERENCE=1 cargo test --locked -p fln-cli \
+            --test source_reference_differential --no-fail-fast
+
+      - name: measure ordinary Lean against the pinned Reference (fln-ordinary-lean-probe-g03u)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          # Measuring, not gating: prints one line per probe program and the
+          # acceptance triple into this log. It fails only when FrankenLean's
+          # `lean` accepts a program the Reference rejects, or on a broken scan.
+          FLN_REQUIRE_REFERENCE=1 cargo test --locked -p fln-cli \
+            --test ordinary_lean_probe --no-fail-fast -- --nocapture
+
+      - name: score the pin's own upstream suite through the drop-in (fln-upstream-suite-scoreboard-n04o)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          # Measuring with a ratchet, not gating on a score: one line per upstream
+          # test file and the per-directory, per-stratum and first-refusal summary.
+          # It fails only on a false accept, a regressed identical row, pin drift
+          # or a broken scan. Release, because the pin side elaborates 3,379 files.
+          FLN_REQUIRE_REFERENCE=1 cargo test --locked --release -p fln-cli \
+            --test upstream_suite_scoreboard --no-fail-fast -- --ignored --nocapture \
+            upstream_suite_scoreboard_measures
+
       - name: run the certificate-format independent-checker lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-certificate-format-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -319,6 +395,7 @@ jobs:
             --artifact-root "$artifact"
 
       - name: run the certificate-cartridge no-mock lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-cartridge-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -342,12 +419,14 @@ jobs:
             --artifact-root "$artifact"
 
       - name: run the bignum-vectors no-mock lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-bignum-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir "$step_root"
           FLN_E2E_ART_ROOT="$PWD/$step_root" \
             FLN_E2E_CACHE_STATE="github-actions-contract-drift" \
+            FLN_REQUIRE_REFERENCE=1 \
             ./scripts/e2e/bignum_vectors.sh
           mapfile -d '' -t bundles < <(
             find "$step_root" -mindepth 1 -maxdepth 1 -type d -print0
@@ -365,6 +444,7 @@ jobs:
             --artifact-root "$artifact"
 
       - name: run the suite-upgrade isolated-candidate no-mock lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-suite-upgrade-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -388,6 +468,7 @@ jobs:
             --digest "$artifact/manifest.digest" --offline
 
       - name: run the G0-4 syntax and hygiene no-mock lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-g04-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -411,6 +492,7 @@ jobs:
             --digest "$artifact/manifest.digest" --offline
 
       - name: run the per-frontend diagnostic projection no-mock lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-diagnostic-projection-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -434,16 +516,25 @@ jobs:
             --digest "$artifact/manifest.digest" --offline
 
       - name: run the governed kernel replay evidence lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           # Registration and shellcheck never established that this lane ran. Execute the
           # actual script in the pin-bearing workflow and retain its committed fln.e2e/2
           # admission child. The outer fln.e2e/1 journal is legacy compatibility evidence;
           # the independently validated child is the authoritative receipt.
+          #
+          # Its supervised admission replay runs the whole kernel_replay binary, which
+          # took 3,522 s on this runner in run 37312172140's suites step. The lane's
+          # default 30-minute supervisor (FLN_E2E_TIMEOUT_MS) cut that replay off as
+          # inconclusive/timeout in the same run, before it could answer. The budget is
+          # raised to 90 minutes, and the lane records it in its evidence
+          # (budgets.step_timeout_ms). A timeout is still an inconclusive non-answer.
           step_root="target/e2e/contract-drift-kernel-replay-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir "$step_root"
           FLN_E2E_ART_ROOT="$PWD/$step_root" \
             FLN_E2E_CACHE_STATE="github-actions-contract-drift" \
+            FLN_E2E_TIMEOUT_MS=5400000 \
             ./scripts/e2e/kernel_replay.sh
           mapfile -d '' -t bundles < <(
             find "$step_root" -mindepth 1 -maxdepth 1 -type d -print0
@@ -462,6 +553,7 @@ jobs:
             --artifact-root "$child"
 
       - name: verify the epoch lab and run Reference-vs-Reference E2E
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           # This lane belongs here rather than in ci.yml: it requires the 2.8 GB
@@ -492,6 +584,7 @@ jobs:
             --artifact-root "$artifact"
 
       - name: run the seeded contract drift lane
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         shell: bash
         run: |
           step_root="target/e2e/contract-drift-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -521,6 +614,129 @@ jobs:
             crates/fln-olean/src/format.rs \
             crates/fln-conformance/src/public_surface_generated.rs
 
+      # OchreLynx's grammar census drift check (bead fln-vokf): regenerates both census files
+      # from the pin into scratch and diffs them; exit 1 is drift. The full check replays
+      # every Init/Std source file (about 5-10 CPU-minutes per 100 files), so it runs last
+      # and runs even when an earlier lane failed, as long as the pin installed.
+      - name: check the pinned grammar census for drift (fln-vokf)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        timeout-minutes: 90
+        shell: bash
+        env:
+          FLN_GRAMMAR_CENSUS_JOBS: 4
+        run: |
+          ./scripts/extract/gen_grammar_census.sh --check
+          python3 -I -S scripts/extract/gen_g3_file_ladder.py --check
+
+      - name: pin-dependent conformance suites (fln-rgha)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          # This is the job's longest step, so it runs LAST, after every other lane has
+          # reported. In run 37286836414 it sat third and ran 178 minutes before the job
+          # limit cancelled it, and every lane after it was skipped. Nothing else reads
+          # its records. Its whole-corpus cells (present_olean_* in kernel_replay decode
+          # each of the pin's 2,433 stdlib modules) are slow in the dev profile. That
+          # profile is not raised: build_profile_calibration (bead 4o3n) refuses an
+          # optimised build that keeps debug assertions, because the kernel's stack bound
+          # would then name a configuration it was not measured in.
+          #
+          # Four binaries carry typed-skip sites cited by NINE terminal coverage rows in
+          # ci/VERIFICATION_MANIFEST.jsonl; the fifth is the manifest-complete LSP producer
+          # proof, the sixth is the G0-4 syntax/hygiene Reference differential, and the
+          # seventh is the per-frontend diagnostic projection differential. The eighth is
+          # the complete CLI/Lake census differential, and the ninth joins the option,
+          # CLI/Lake, and LSP products through fresh real processes. The tenth has the
+          # pinned leanchecker and lean consume a FrankenLean-written module that imports
+          # the Reference's Init (the mixed-producer seed, franken_lean-0nz). All ten are
+          # compiled PinRig entries. Until this step the nine cited rows
+          # had never executed in any workflow: ci.yml installs no Lean pin and this workflow
+          # ran no cargo, so the intersection was empty (bead fln-rgha).
+          #
+          # They run HERE, not in ci.yml, deliberately. ci.yml installs no elan on purpose --
+          # see the comment above its contract-handoff step, where a prior attempt produced a
+          # setup failure that LOOKED LIKE A REAL VERIFICATION, which is this bead's own
+          # defect. The pinned toolchain is 2.8 GB; that is not a per-push cost. Rust comes
+          # from rust-toolchain.toml, which auto-selects the pinned nightly.
+          #
+          # THE EXECUTION JOIN. Exit 0 and libtest's per-test `ok` cannot be the gate here.
+          # Measured by cc_3 at b45ff944 and independently by cc_2 at 9b6a7dfa: with the pin
+          # present and masked, cargo's externally visible dispositions are identical because
+          # each typed skip is an early return inside a test that then passes. Grepping the log
+          # merely changes cargo's capture policy and still cannot prove which assertions ran.
+          #
+          # Each registered pin rig therefore owns one structured record file. The record is
+          # written only after the assertion-bearing body completes, or as typed_skip_no_pin
+          # from the declining branch. The verifier below derives the expected set from the
+          # compiled PinRig registry and the live #[ignore] attributes, binds every record to
+          # SUITE.lock's tag and full commit, writes a first-class tally, and refuses missing,
+          # duplicate, stale, unexpected or skipped records. The directory is unique to this
+          # workflow attempt so a prior green cannot satisfy a later run.
+          artifact_root="target/e2e/contract-drift-rgha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export FLN_RIG_EXECUTION_DIR="$PWD/$artifact_root/records"
+          export FLN_RIG_EXECUTION_SUMMARY="$PWD/$artifact_root/rig-execution-summary.txt"
+          mkdir -p "$FLN_RIG_EXECUTION_DIR"
+          log="$RUNNER_TEMP/rgha-suites.log"
+          set +e
+          # The suites' output also goes to the job log, as it runs. Run 37286836414
+          # spent three hours here with it all in $log, and the job's timeout destroyed
+          # the only record of which cell was running. cargo's own status is taken
+          # from PIPESTATUS, not tee's. --no-fail-fast: in run 37312172140 one red
+          # kernel_replay cell stopped cargo, so five of the ten binaries never ran
+          # and the rig join could not be decided.
+          cargo test --locked --no-fail-fast -p fln-conformance \
+            --test kernel_replay \
+            --test pin_option_defaults \
+            --test ext_observable_capture \
+            --test pin_ctor_inventory \
+            --test lsp_census_no_mock_e2e \
+            --test cli_lake_census_no_mock_e2e \
+            --test public_surface_no_mock_e2e \
+            --test g0_4_no_mock_e2e \
+            --test olean_mixed_producer_no_mock_e2e \
+            --test diag_render \
+            -- --nocapture 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          cargo test --locked -p fln-conformance \
+            --test ci_execution_join \
+            configured_pin_rig_records_prove_each_scheduled_rig_executed \
+            -- --exact --nocapture
+          collector_rc=$?
+          set -e
+          result_lines=$(grep -c '^test result:' "$log" || true)
+          passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" \
+            | paste -sd+ - | bc 2>/dev/null || echo 0)
+          [[ -z "$passed" ]] && passed=0
+          printf 'rgha-join: cargo_rc=%s collector_rc=%s result_lines=%s passed=%s\n' \
+            "$rc" "$collector_rc" "$result_lines" "$passed"
+          fail=0
+          if (( rc != 0 )); then
+            echo "rgha-join: REFUSED - cargo exited $rc; a real failure, not a skip question" >&2
+            fail=1
+          fi
+          if (( collector_rc != 0 )); then
+            echo "rgha-join: REFUSED - the structured per-rig execution join failed" >&2
+            fail=1
+          fi
+          # These two floors answer only whether the command shape collapsed. They do not
+          # carry execution evidence; the structured records above do.
+          if (( result_lines < 10 )); then
+            echo "rgha-join: REFUSED - only $result_lines of 10 binaries reported a result" >&2
+            fail=1
+          fi
+          if (( passed < 30 )); then
+            echo "rgha-join: REFUSED - only $passed tests ran (floor 30 after mixed-producer registration); a zero-test cargo success is not a run" >&2
+            fail=1
+          fi
+          (( fail )) && exit 2
+          cat "$FLN_RIG_EXECUTION_SUMMARY"
+          echo "rgha-join: PASS - exact structured record for every scheduled pin rig"
+          # WHAT THIS DOES NOT ESTABLISH: that the suites checked their subject CORRECTLY.
+          # It proves that the registered assertion-bearing bodies executed and did not
+          # silently skip; the soundness of the assertions remains their own obligation.
+
       - name: archive contract drift evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -530,3 +746,283 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
+
+  pin-gated-differentials:
+    name: run the pin-gated differentials terminal coverage rows cite
+    runs-on: ubuntu-24.04
+    # Its own job, not a step of contract-drift above. That job used 340 of its 360
+    # minutes in run 37411709185, and its last lane (the rgha suites) would be the one
+    # cut off. Measured locally at 70e6b559 with the pin and FLN_REQUIRE_REFERENCE=1,
+    # dev profile, 64 cores:
+    # - the four fln targets: 325 s with their build, 6+3+1+2 tests;
+    # - the three fln-cli targets: 34 s, 10+1+3 tests;
+    # - all of fln-olean: 52 s, 562 tests.
+    # All passed.
+    timeout-minutes: 180
+    steps:
+      - name: checkout FrankenLean
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: install pinned elan
+        shell: bash
+        run: |
+          tool_root="$RUNNER_TEMP/elan-bin"
+          archive="$RUNNER_TEMP/elan-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir "$tool_root"
+          python3 -I -S - "$archive" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+          import urllib.request
+
+          url = (
+              "https://github.com/leanprover/elan/releases/download/"
+              "v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz"
+          )
+          expected = "4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c"
+          limit = 32 * 1024 * 1024
+          with urllib.request.urlopen(url, timeout=60) as response:
+              payload = response.read(limit + 1)
+          if len(payload) > limit:
+              raise SystemExit(f"elan archive exceeds {limit} bytes")
+          actual = hashlib.sha256(payload).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"elan archive digest mismatch: {actual} != {expected}")
+          pathlib.Path(sys.argv[1]).write_bytes(payload)
+          print(f"elan archive SHA-256: {actual}")
+          PY
+          tar -xzf "$archive" -C "$tool_root"
+          # Run elan-init in its installer mode. That is what creates $ELAN_HOME/bin with
+          # elan and its lean/lake/leanc/leanchecker proxies. Renaming the binary to `elan`
+          # skipped it, so every later bare `lake` failed with "command not found" and every
+          # weekly run from 2026-07-27 to 2026-09-28 stopped at the witness-tools build
+          # (bead franken_lean-z8j.1.17).
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          for proxy in elan lean lake leanc leanchecker; do
+            test -x "$ELAN_HOME/bin/$proxy"
+          done
+          printf 'ELAN_HOME=%s\n' "$ELAN_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: read the Reference tag from SUITE.lock
+        id: reference
+        shell: bash
+        run: |
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          if (( ${#reference_rows[@]} != 1 )); then
+            echo "SUITE.lock must contain exactly one reference row" >&2
+            exit 2
+          fi
+          pin_tag="$(
+            sed -E 's/.*tag=([^ ]+).*/\1/' <<<"${reference_rows[0]}"
+          )"
+          if [[ ! "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "SUITE.lock Reference tag cannot name an elan toolchain: $pin_tag" >&2
+            exit 2
+          fi
+          printf 'pin_tag=%s\n' "$pin_tag" >> "$GITHUB_OUTPUT"
+          printf 'Reference tag from SUITE.lock: %s\n' "$pin_tag"
+
+      - name: install the SUITE.lock-pinned Reference toolchain
+        id: toolchain
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          elan --version
+          elan toolchain install "leanprover/lean4:$PIN_TAG"
+          toolchain_root="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG"
+          test -x "$toolchain_root/bin/lean"
+          "$toolchain_root/bin/lean" --version
+          # Every bare lean/lake below must resolve to the pin, inside or outside a
+          # directory carrying its own lean-toolchain file.
+          elan default "leanprover/lean4:$PIN_TAG"
+          pin_commit="$(sed -nE 's/^reference .*commit=([0-9a-f]{40}).*/\1/p' SUITE.lock)"
+          test -n "$pin_commit"
+          lean --version | grep -F "$pin_commit"
+          lake --version
+
+      - name: install the pinned Rust toolchain
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          channel="$(python3 -I -S -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal \
+            --component rustfmt --component clippy
+          rustup run "$channel" rustc --version
+          rustup run "$channel" cargo --version
+
+      - name: run the pin-gated differentials with the pin required
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          # These targets compare FrankenLean with the pinned Reference: instance
+          # selection under Init.Core, imported aliases and protected names, frontier
+          # blocking over a pinned council, .olean headers the pin wrote, and the pin's
+          # stdlib rebuilt byte-identical. Without the pin, each pin-gated test prints a
+          # SKIP line and passes. That is how scripts/check.sh and every rch worker run
+          # them. Terminal coverage rows cite these targets: fln-52qv, fln-vm35, fln-gkhu,
+          # fln-export-aliases-ub7i, fln-eq4k, fln-wh2j, franken_lean-etj.1, fln-sv7x and
+          # franken_lean-l8bj (fln-olean decl_decode), and through their fln-olean and
+          # fln-cli citations also fln-fur.1 and fln-frontier-oom-abort-w9dx. So this job
+          # is the only place CI executes that evidence.
+          #
+          # FLN_REQUIRE_REFERENCE turns every pin-absent skip (including fln-olean's
+          # stdlib tests and real_module_fixtures_e2e) into a hard failure. Name the
+          # installed SUITE.lock toolchain's library and binary and refuse to run without them.
+          FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          FLN_REFERENCE_LEAN="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin/lean"
+          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" || ! -x "$FLN_REFERENCE_LEAN" ]]; then
+            echo "pinned Reference toolchain absent at $FLN_REFERENCE_LIB / $FLN_REFERENCE_LEAN: these pin-gated targets would skip, not run" >&2
+            exit 2
+          fi
+          export FLN_REFERENCE_LIB
+          export FLN_REFERENCE_LEAN
+          export FLN_REQUIRE_REFERENCE=1
+          rc=0
+          # Raw import fixtures must activate the pin's class journals, and the
+          # checked bounded-word adapter must survive real module admission,
+          # evaluation and canonical FLBC replay. Keep the original installed
+          # equality comparison required so formatter gaps cannot silently skip.
+          cargo test --locked -p fln --lib \
+            source_intrinsics::io::fs::bytes::word::tests -- --nocapture || rc=1
+          cargo test --locked -p fln --test source_imported_arrays \
+            actual_imported_bounded_word_construction_executes_and_replays \
+            -- --exact --nocapture || rc=1
+          # Run the complete String fixtures with their actual Prelude context,
+          # then exercise admitted imports and computed Name layout contracts.
+          # The ordinary quality gate can skip these when the pin is absent.
+          cargo test --locked -p fln --lib \
+            source_intrinsics::string_bootstrap::tests -- --nocapture || rc=1
+          cargo test --locked -p fln --lib \
+            runtime::implemented_by::tests -- --nocapture || rc=1
+          cargo test --locked -p fln \
+            --test runtime_imported_string_internal \
+            --test source_imported_structure_parents --no-fail-fast -- --nocapture || rc=1
+          cargo test --locked -p fln-cli \
+            --test source_equality_decisions --no-fail-fast -- --nocapture || rc=1
+          cargo test --locked -p fln \
+            --test source_instance_index --test source_import_aliases \
+            --test source_instance_transparency --test olean_frontier --no-fail-fast || rc=1
+          # The physical-module target has fresh native and pinned consumers for
+          # aliases, namespaces and strict record/macro-inline initialization.
+          # Ordinary CI can skip those Reference bodies; here the installed pin
+          # is required. Keep the complete runtime and alias controls beside it.
+          cargo test --locked -p fln \
+            --test runtime_existential_records --test source_alias_members \
+            --test source_module_artifacts --no-fail-fast -- --nocapture || rc=1
+          cargo test --locked -p fln-cli \
+            --test lake_module_build --test check_olean_progress_crash \
+            --test olean_header_pin --no-fail-fast || rc=1
+          cargo test --locked -p fln-olean --no-fail-fast || rc=1
+          # The kernel's 13-case Reference differential, including its
+          # Reference-REJECTED cases (D23: accepting one is release-blocking). Until
+          # this line it ran nowhere with the pin installed (bead fln-lst4).
+          cargo test --locked -p fln-kernel --test reference_differential --no-fail-fast || rc=1
+          # Two-seat council (K1 + fln-checker) rule-shape reject/accept differential
+          # against the live pinned Reference binary (bead fln-kernel-reject-side-at-scale-bemc).
+          cargo test --locked -p fln-conformance --test reference_reject_council --no-fail-fast -- --nocapture || rc=1
+          # Real Reference-built plugin door + single-calling-convention + live
+          # Reference oracle suites (beads franken_lean-z8j.1.22, franken_lean-z8j.1.24).
+          cargo test --locked -p fln-unsafe-abi --lib \
+            door_loads_a_reference_built_plugin_end_to_end -- --exact --nocapture || rc=1
+          cargo test --locked -p fln-vm \
+            --test calling_convention --test runtime_arrays --no-fail-fast -- --nocapture || rc=1
+          # Parser Reference pin identity, category inventory, and scoped-layout differential.
+          cargo test --locked -p fln-parse \
+            --test reference_parse_tree --test parser_category_inventory \
+            --test scoped_layout --no-fail-fast || rc=1
+          exit "$rc"
+
+      - name: run the installed Init import regression with the pin required (7vn7)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          set -euo pipefail
+          export FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          export FLN_REQUIRE_REFERENCE=1
+          test -s "$FLN_REFERENCE_LIB/Init.olean"
+          test -s "$FLN_REFERENCE_LIB/Init.ir"
+          cargo test --locked --release -p fln-cli --test source_equality_decisions \
+            installed_command_imports_headerless_init_and_repeated_tag_module_closure \
+            -- --ignored --exact --nocapture
+
+      - name: compare the original upstream notation regressions with the pin (luf8)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          set -euo pipefail
+          export FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          export FLN_REQUIRE_REFERENCE=1
+          cargo test --locked --release -p fln-cli --test source_check_notations \
+            upstream_notation_printing_regressions_match_the_pin \
+            -- --ignored --exact --nocapture
+
+      - name: run the whole-stdlib derived-declaration frontier (fln-derived-declaration-frontier-cj7s)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          set -euo pipefail
+          export FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          test -f "$FLN_REFERENCE_LIB/Init/Prelude.olean"
+          cargo run --locked --release -p fln --bin derived-frontier-probe -- "$FLN_REFERENCE_LIB"
+
+      - name: run the reduced reject-side mutant lane (fln-kernel-reject-side-at-scale-bemc)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        env:
+          PIN_TAG: ${{ steps.reference.outputs.pin_tag }}
+        run: |
+          # The bead's acceptance 5: a reduced, fixed-seed reject-side run as a
+          # required step of the scheduled pinned workflow. The generator runs
+          # ONLY under the stock pinned binary (D8); every judged mutant rides
+          # unchecked in a synthetic Bemc.* module; the join judges each unit
+          # per declaration and FAILS on any pin=reject/FrankenLean=accept row
+          # (plan R7 stop-ship), with inconclusive counted as unattributed
+          # coverage and joined-vs-table conservation enforced. Seeds are
+          # fixed, so a red here is a kernel change, never sampling noise.
+          toolchain_bin="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin"
+          test -x "$toolchain_bin/lean"
+          export FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          export FLN_REFERENCE_LEAN="$toolchain_bin/lean"
+          export FLN_REQUIRE_REFERENCE=1
+          bemc_root="$RUNNER_TEMP/bemc-root"
+          mkdir -p "$bemc_root"
+          PATH="$toolchain_bin:$PATH" "$toolchain_bin/lean" --run \
+            scripts/tribunal/bemc_mutant_generator.lean \
+            Init.Data.Nat.Basic 7 4 100 "$bemc_root"
+          PATH="$toolchain_bin:$PATH" "$toolchain_bin/lean" --run \
+            scripts/tribunal/bemc_mutant_generator.lean \
+            Init.Data.List.Basic 7 4 100 "$bemc_root"
+          PATH="$toolchain_bin:$PATH" "$toolchain_bin/lean" --run \
+            scripts/tribunal/bemc_mutant_generator.lean \
+            Init.Prelude 7 4 100 "$bemc_root"
+          rc=0
+          FLN_BEMC_MIN_CHECKER_REJECTS=220 \
+          FLN_BEMC_ROOT="$bemc_root" FLN_BEMC_MODULE=Bemc.Init.Data.Nat.Basic \
+            cargo test --locked -p fln-conformance --test kernel_replay \
+            bemc_synthetic_module_pin_and_kernel_verdicts_join \
+            -- --ignored --exact --nocapture || rc=1
+          FLN_BEMC_MIN_CHECKER_REJECTS=280 \
+          FLN_BEMC_ROOT="$bemc_root" FLN_BEMC_MODULE=Bemc.Init.Data.List.Basic \
+            cargo test --locked -p fln-conformance --test kernel_replay \
+            bemc_synthetic_module_pin_and_kernel_verdicts_join \
+            -- --ignored --exact --nocapture || rc=1
+          FLN_BEMC_MIN_CHECKER_REJECTS=280 \
+          FLN_BEMC_ROOT="$bemc_root" FLN_BEMC_MODULE=Bemc.Init.Prelude \
+            cargo test --locked -p fln-conformance --test kernel_replay \
+            bemc_synthetic_module_pin_and_kernel_verdicts_join \
+            -- --ignored --exact --nocapture || rc=1
+          exit "$rc"

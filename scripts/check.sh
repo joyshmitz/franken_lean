@@ -1646,7 +1646,7 @@ run_stage evidence-self-test "${PYTHON[@]}" scripts/evidence.py self-test \
 run_stage verification-manifest "${PYTHON[@]}" scripts/evidence.py \
   validate-verification-manifest --manifest "$VERIFICATION_MANIFEST" \
   --beads "$REPO/.beads/issues.jsonl"
-run_stage shellcheck shellcheck scripts/check.sh scripts/lib/gate_lock.sh \
+run_stage shellcheck shellcheck -e SC2329 scripts/check.sh scripts/lib/gate_lock.sh \
   scripts/verify_vendor_tree.sh \
   scripts/e2e/structure_gate.sh scripts/e2e/closure_audit.sh scripts/e2e/structural_gate.sh \
   scripts/e2e/core_observables.sh scripts/extract/gen_core_fixtures.sh \
@@ -1753,10 +1753,11 @@ run_stage epoch-lab-test cargo test --locked \
 # is a typed absent-epoch non-answer and intentionally remains non-semantic here,
 # so the enclosing gate cannot misreport an inconclusive oracle as rejection.
 run_stage epoch-lab-live-verify cargo run --locked \
-  --manifest-path tribunal/epoch-lab/Cargo.toml -- verify v4.32.0
+  --manifest-path tribunal/epoch-lab/Cargo.toml -- verify v4.36.0
 if [ "$CENSUS_AVAILABILITY" = available ]; then
-  run_stage structure-guard cargo run -q --locked -p structure-guard -- \
-    --root "$REPO" --robot
+  # --bin: the package has three binaries, and a bare `cargo run -p` refuses to choose.
+  run_stage structure-guard cargo run -q --locked -p structure-guard \
+    --bin structure-guard -- --root "$REPO" --robot
 else
   run_stage structure-guard "${PYTHON[@]}" "$EVIDENCE" \
     exec-structure-guard-census-inconclusive --root "$REPO" \

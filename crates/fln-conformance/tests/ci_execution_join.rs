@@ -137,13 +137,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fln_conformance::execution::{
-    CiJob, Field, GOVERNED_E2E_SCHEMA, PIN_COORDINATES, autodiscovery_overrides,
-    check_sh_reaches_workspace, ci_jobs, e2e_scenario_keys, feature_gated_modules,
-    features_off_by_default, ignored_tests, installs_reference_pin, invokes_check_sh, is_terminal,
-    logical_lines, module_path_prefix, names_scenario_in_code, reach_covers,
-    reaches_the_pinned_reference, record_field, scenario_assignments, shell_code_only,
-    test_function_citation, test_functions, test_reach, unmodelled_feature_cfgs,
-    workspace_member_patterns,
+    CiJob, ELAN_ROOTS, ELAN_TOOLCHAINS_SEGMENT, Field, GOVERNED_E2E_SCHEMA, PIN_COORDINATES,
+    autodiscovery_overrides, check_sh_reaches_workspace, ci_jobs, code_only, e2e_scenario_keys,
+    feature_gated_modules, features_off_by_default, file_module_declarations, ignored_tests,
+    installs_reference_pin, invokes_check_sh, is_terminal, logical_lines, module_path_prefix,
+    names_scenario_in_code, reach_covers, reaches_the_pinned_reference, record_field,
+    scenario_assignments, shell_code_only, test_function_citation, test_functions, test_reach,
+    unmodelled_feature_cfgs, workspace_member_patterns,
 };
 use fln_conformance::pin::{
     self, PinRig, RIG_EXECUTION_DIR_ENV, RigDisposition, RigExecutionRecord,
@@ -177,18 +177,7 @@ const RIG_EXECUTION_SUMMARY_SCHEMA: &str = "fln.rig-execution-summary/1";
 ///
 /// **The only legitimate edit is a deletion**, and the equality check below forces one the
 /// moment a row leaves the population — see [`judge`].
-const UNEXECUTED_EVIDENCE_ALLOWANCE: &[&str] = &[
-    "fln-ffam",
-    "franken_lean-2jht",
-    "franken_lean-c24a",
-    "franken_lean-ext-observable-fixture-drift-gap-vqnu",
-    "fln-0bw5",
-    "fln-mandated-mutant-join-unwatched-uagk",
-    "fln-7li",
-    "fln-lld",
-    "fln-sv7x",
-    "franken_lean-l8bj",
-];
+const UNEXECUTED_EVIDENCE_ALLOWANCE: &[&str] = &[];
 
 /// The high-water mark of [`UNEXECUTED_EVIDENCE_ALLOWANCE`], asserted by **equality**.
 ///
@@ -235,7 +224,57 @@ const UNEXECUTED_EVIDENCE_ALLOWANCE: &[&str] = &[
 /// the rows migrate off the surface.
 ///
 /// 11 -> 10 at franken_lean-zht's closure: migrated to pin-independent k1_judgments + kernel_contract suites.
-const UNEXECUTED_EVIDENCE_CEILING: usize = 10;
+///
+/// 10 -> 13 on 2026-10-05, when the scan stopped missing elan paths built in two pieces
+/// (`execution::reaches_the_elan_layout_in_pieces`, bead franken_lean-z8j.1.22). That made two
+/// fln-cli surfaces pin-reaching that always had been: `crates/fln-cli/src/lib.rs`
+/// (`doctor_reference_toolchain`, the doctor's informational oracle check) and
+/// `crates/fln-cli/tests/cli_personalities_and_verbs.rs` (the `#[ignore]`d
+/// `check_olean_continue_resolves_imports_across_roots`). The second also became pin-reaching
+/// under the contiguous rule the same day, when `ec3a213c` (merged by `f3037037`) added
+/// `olean_verify_rebuild_chain_fixture_is_the_pinned_init_prelude` with a literal
+/// `.elan/toolchains`. Three closed rows cite tests on those surfaces: rgsg (`lib::tests::source_run_sidecar_is_exact_and_published_before_its_
+/// product`), z8j.1.3 (the doctor tests) and z8j.1.4 (verify-capsule, the reserved verbs,
+/// doctor's argument refusal). None of the cited tests is the pin-gated one. Measured
+/// 2026-10-05 on an rch worker with `ELAN_HOME` pointing nowhere: 9 of the 10 distinct cited
+/// tests pass. The tenth, `doctor_reports_a_missing_reference_toolchain_without_failing`,
+/// reports the Reference missing as intended and fails only its outside-a-checkout
+/// assertion (`checkout_pins` found the synced `SUITE.lock`, because that worker's temp
+/// directory sits inside the checkout), which is not a pin dependence. They are the same
+/// surface-granularity debt as fln-7li and fln-lld, newly visible rather than newly
+/// created; it shrinks when CI runs those surfaces with the pin or the rows migrate off
+/// them.
+///
+/// 13 -> 21 on 2026-10-06 (coordinator, session projects-c9). Eighteen terminal rows had joined the
+/// population; eight of them left it by repair. Seven left because contract-drift's
+/// `pin-gated-differentials` job now runs their pin-gated targets with the pin and
+/// FLN_REQUIRE_REFERENCE=1: fln-52qv, fln-vm35, fln-gkhu, fln-export-aliases-ub7i, fln-eq4k, fln-wh2j
+/// and franken_lean-etj.1, measured passing locally at 70e6b559. One more, franken_lean-z8j.1.14,
+/// left when its row stopped citing an `#[ignore]`d test. The same job runs all of fln-olean with
+/// the pin, so the 8 -> 10 entry's decl_decode debt is repaired too: fln-sv7x and franken_lean-l8bj
+/// leave, as that entry said they would once CI installed the pin (decl_decode 97/0 with the pin).
+///
+/// The ten declared here share ONE cause. `crates/fln/src/lib.rs` became pin-reaching at
+/// `79b5e477`, and its only pin coordinate sits in the `#[ignore]`d decoder differential
+/// `every_declaration_under_the_roots_reads_the_same_to_both_decoders`, which IGNORED_PRODUCER_ALLOWANCE
+/// declares. Each of the ten cites that surface:
+/// - fln-32rr, fln-5njk, fln-frontier-oom-abort-w9dx and fln-fur.1 through pin-free `fln::lib` unit
+///   tests;
+/// - the six council rows (…-9m8q, -b443, -kipb, -1yyb, -aiwk, -w4xk) by the file itself. Their
+///   pinned_nat_council evidence already runs with the pin in the imported-tags step.
+///
+/// Measured on an rch worker, which has no pin: all seven cited `fln::lib` tests pass, and none
+/// prints a SKIP. This is the fln-7li and fln-lld surface-granularity debt again: no cited test
+/// needs the pin, and the pin-reaching test in that file is `#[ignore]`d, so CI never runs it. It
+/// shrinks when that differential's locator leaves `lib.rs`, or when these rows migrate off the
+/// surface.
+/// 21 -> 0 on 2026-11-04: product-gate.yml now configures the whole workspace with the
+/// Reference installed. None of its five named skips is one of these cited tests. The real
+/// join measures zero after resolving the current library module aliases. This establishes
+/// configured reach only; it does not establish that a GitHub Actions run succeeded. The
+/// mutation campaign now plants an explicit pinless job, because no real unserved surface
+/// remains to use as its control.
+const UNEXECUTED_EVIDENCE_CEILING: usize = 0;
 
 /// Files whose text carries a pin coordinate for a reason other than reaching the pin.
 ///
@@ -291,6 +330,91 @@ const PIN_REACH_SCAN_EXCLUSION_CEILING: usize = 2;
 /// repair is exactly that migration. See residue item 4 in the module header.
 const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
     (
+        "crates/fln-cli/tests/source_check_notations.rs",
+        "upstream_notation_printing_regressions_match_the_pin",
+        "a whole-Init differential explicitly dispatched with --ignored --exact and \
+         FLN_REQUIRE_REFERENCE=1 by contract-drift's upstream notation regression step. \
+         Ordinary cargo test does not execute these original upstream programs; the \
+         nonignored tests in this target hold the bounded notation cases, not this \
+         whole-Init comparison. The configured scheduled route is not a completed run",
+    ),
+    (
+        "crates/fln-cli/tests/source_equality_decisions.rs",
+        "installed_command_imports_headerless_init_and_repeated_tag_module_closure",
+        "a whole-Init and repeated-tag import regression explicitly dispatched with \
+         --ignored --exact and FLN_REQUIRE_REFERENCE=1 by contract-drift's installed Init \
+         import step. The nonignored installed natural-equality test holds its four \
+         native decisions against the pin, not this whole closure. Ordinary cargo test \
+         does not execute this regression and configured dispatch is not a successful run",
+    ),
+    (
+        "crates/fln/src/source_intrinsics/string_bootstrap/tests.rs",
+        "extract_pinned_string_dependency_inventory",
+        "an explicit data generator requiring FLN_REFERENCE_LIB and a caller-chosen \
+         FLN_STRING_INVENTORY_OUTPUT. It must never refresh expected data in ordinary \
+         tests. The nonignored actual_string_inventories_close_the_pin_and_share_only_successful_checks \
+         rechecks the frozen inventories against the pin's real declarations; checked-text, \
+         positioned and substring adapter tests execute and replay the native rows. \
+         Generating an inventory itself proves neither execution nor parity",
+    ),
+    (
+        "crates/fln-syntax/tests/pin_syntax_corpus.rs",
+        "pin_syntax_corpus_against_the_pin",
+        "an on-demand pin-gated lane (bead fln-pin-syntax-corpus-7b5b): the pinned frontend dumps \
+         1,077 Init and Std files on first use (about 6 minutes; 6 s from its cache), checks every \
+         dump against the checked-in manifest and asserts the lossless round trip over all 72,092 \
+         commands; with FLN_PIN_SYNTAX_WRITE=1 it is the manifest's only writer. Per commit, \
+         every_vendored_init_and_std_source_has_its_manifest_row holds the population, the \
+         source digests and the producer, and fln-syntax's pin_syntax unit tests hold the round \
+         trip and its refusals on planted dumps",
+    ),
+    (
+        "crates/fln-parse/tests/pin_syntax_frontier.rs",
+        "pin_syntax_frontier_a_measures_the_production_parser",
+        "a measurement lane over the pin syntax corpus cache (bead fln-pin-syntax-corpus-7b5b \\
+         item 4, the metric franken_lean-z8j.1.10 asks for): FrankenLean's production parser on \\
+         all 72,092 commands against the pin's trees, typed SKIP without the cache. It fails \\
+         only on a broken scan, so it gates nothing yet; per commit, \\
+         the_comparison_names_shape_and_position_differences holds its classification",
+    ),
+    (
+        "crates/fln-cli/tests/source_olean_imports.rs",
+        "existential_notation_and_nested_anonymous_constructors",
+        "an on-demand council of the 51-module Init.NotationExtra closure (about a minute in \
+         release). Nothing per commit elaborates the pin's `∃` macro or nested `⟨…⟩` against \
+         the real closure, so no coverage row may cite this test for a per-commit claim",
+    ),
+    (
+        "crates/fln-cli/tests/string_extern_probes.rs",
+        "string_extern_probe_programs_agree_with_the_pin_or_refuse_typed",
+        "an on-demand lane (bead fln-ingress-string-field-projection-funz): the installed \
+         `lean` and the pinned `lean` on nine held-out String programs with their implicit \
+         whole Init, whose council admission is far too slow per push. Per commit, the pin-gated \
+         fln lib tests `positioned_adapters_execute_checked_source_and_replay_bytecode` and \
+         `actual_string_inventories_close_the_pin_and_share_only_successful_checks` hold the \
+         native String rows these programs reach against the pin's own values and declaration \
+         closures, and fln-vm's `positioned_string_rows_port_the_pin_runtime` holds the rows' \
+         runtime semantics. Nothing per commit runs the nine programs end to end, and no \
+         coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln-cli/tests/upstream_suite_scoreboard.rs",
+        "upstream_suite_scoreboard_measures_the_drop_in_against_the_pin",
+        "an on-demand pin-gated lane over 3,379 upstream files, run by contract-drift with \
+         FLN_REQUIRE_REFERENCE=1 (bead fln-upstream-suite-scoreboard-n04o); per commit, \
+         the_checked_in_tables_name_exactly_the_upstream_suite holds the population, oracle \
+         and ledger bijection, and the planted false-accept, ratchet, drift and scan tests hold \
+         the scoring law without the pin",
+    ),
+    (
+        "crates/fln-cli/tests/upstream_suite_scoreboard.rs",
+        "regenerate_the_upstream_oracle_from_the_pin",
+        "the oracle's only writer, run by hand for a pin or vendor change behind \
+         FLN_UPSTREAM_ORACLE_WRITE=1 (bead fln-upstream-suite-scoreboard-n04o); the \
+         pin-gated scoreboard's drift check holds the recorded oracle to the live pin, and \
+         the per-commit bijection check holds it to the vendored population",
+    ),
+    (
         "crates/fln-conformance/tests/kernel_replay.rs",
         "pinned_present_olean_kernel_differential",
         "fln-8zsq made its census guard SOURCE-level precisely because this producer is \
@@ -311,6 +435,25 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
          remains keyed by pin, so advancing SUITE.lock makes the file absent rather than stale \
          (93te's retention law). Wall-clock telemetry belongs to the retained producing run and \
          is excluded from semantic identity; row order, counts, verdicts, and stream digests are not",
+    ),
+    (
+        "crates/fln-conformance/tests/kernel_replay.rs",
+        "fln_4hol_units_accept_within_their_step_ceilings",
+        "the whole-stdlib differential catches the accepted-or-not half of the fln-4hol \
+         units on demand (subject_no_answer=0 at 0eb03c7b), and the step CEILINGS this lane \
+         adds are consumption bands, not verdicts: a recurrence of the e7cdcbbc unfolding \
+         pathology also reddens the corpus thread-matrix wall and the frontier runs, which \
+         is where it was found the first time. Bead franken_lean-z8j.1.13 comment 3319 \
+         records the measured values and this placement decision",
+    ),
+    (
+        "crates/fln-conformance/tests/kernel_replay.rs",
+        "bemc_synthetic_module_pin_and_kernel_verdicts_join",
+        "the join logic itself runs per commit as bemc_join_cells_classify_and_conserve, \
+         where the rig's planted mutants die; the full lane needs a pinned generator run, \
+         and the scheduled contract-drift workflow executes it weekly with fixed seeds, \
+         failing on any pin=reject/FrankenLean=accept row (bead \
+         fln-kernel-reject-side-at-scale-bemc, acceptance 5)",
     ),
     (
         "crates/fln-conformance/tests/kernel_replay.rs",
@@ -395,6 +538,170 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
         "not evidence for any claim — a regeneration ceremony that only PRINTS rows for a \
          human to review, and never writes the corpus",
     ),
+    (
+        "crates/fln-cli/tests/cli_personalities_and_verbs.rs",
+        "check_olean_continue_resolves_imports_across_roots",
+        "on demand for its cost (Init.Prelude through the council, 108 s in a debug build) and \
+         the pin. The root join itself is held per commit by \
+         `check_olean_continue_joins_module_set_roots`, and resolution across modules by fln's \
+         pin-dependent `olean_frontier` tests. Nothing per commit re-derives resolution ACROSS \
+         ROOTS through the CLI, and this declaration does not claim otherwise",
+    ),
+    (
+        "crates/fln-olean/tests/pinned_header_scan.rs",
+        "every_pinned_stdlib_part_passes_the_full_surface_audit",
+        "an on-demand whole-pin lane: it reads all 1.7 GB of the pinned stdlib's 7,295 parts \
+         (5.3 s in release) and needs the pin, so it never runs per push. Run it with `cargo \
+         test --release -p fln-olean --test pinned_header_scan -- --ignored`. What holds the \
+         same law per commit is a planted case, not the pin: \
+         `hostile_input::spare_capacity_is_refused_rather_than_walked_over` refuses spare \
+         string and array capacity, and the header half is the non-ignored, header-only \
+         `every_pinned_stdlib_part_carries_the_pinned_header`. Nothing per commit re-audits the \
+         pin's own parts, and no coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln-olean/tests/pinned_header_scan.rs",
+        "every_pinned_constant_decodes_under_the_shape_laws",
+        "an on-demand whole-pin lane: it decodes all 215,136 constants of the pin's 2,433 modules \
+         (12.7 s in release, 1.7 GB read) and needs the pin, so it never runs per push. Run it \
+         with `cargo test --release -p fln-olean --test pinned_header_scan -- --ignored`. The \
+         payload-tag law it re-checks over the pin is held per commit on a planted constant by \
+         fln-olean's `decl::tests::a_constant_payload_with_a_nonzero_constructor_tag_is_refused`. \
+         Nothing per commit re-decodes the pin's constants, and no coverage row may cite this \
+         function as a CI run",
+    ),
+    (
+        "crates/fln-olean/tests/pinned_header_scan.rs",
+        "every_part_under_the_scan_roots_passes_the_three_laws",
+        "not evidence for any per-commit claim: an operator-run scan of the trees named in \
+         FLN_OLEAN_SCAN_ROOTS (for example a built Mathlib corpus the host provisions \
+         externally), skipped when that variable is unset. Its one recorded run (`e17c8b19`: \
+         25,930 parts, 0 refused) is a bounded observation of that corpus at that commit. The \
+         laws it applies are the two pin lanes above plus the header pin, each with its \
+         per-commit planted case, and no coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln/src/lib.rs",
+        "every_declaration_under_the_roots_reads_the_same_to_both_decoders",
+        "an on-demand whole-library lane (bead franken_lean-z8j.1.14): it reads every \
+         declaration of every module under FLN_READING_DIFF_ROOTS, else the pinned \
+         toolchain's lib/lean, through both fln-olean and the checker's own reader. Its \
+         recorded runs (79b5e477): pinned stdlib 215,136/215,136 identical, and Mathlib plus \
+         packages 587,010/587,010. It needs the pin or a provisioned corpus and walks gigabytes, \
+         so it never runs per push. Run it with `cargo test --release -p fln --lib -- \
+         --ignored every_declaration_under_the_roots_reads_the_same_to_both_decoders`. What \
+         holds the comparison per commit is planted, not the pin: \
+         `the_checker_reads_every_fixture_as_the_primary_decodes_it` compares both readings \
+         over every fixture shape and framing, and \
+         `a_planted_primary_misreading_of_a_binder_is_a_council_disagreement` shows a \
+         misreading reaches the council as a disagreement. Nothing per commit re-reads the \
+         pin's own modules through both readers, and no coverage row may cite this function \
+         as a CI run",
+    ),
+    (
+        "crates/fln-cli/tests/source_import_reuse.rs",
+        "nested_nat_comparisons_under_import_init_fit_the_default_budget",
+        "an on-demand lane (bead fln-52qv): `fln check-source` on `import Init` with two \
+         nested Nat comparisons, which needs the discrimination-tree filter to fit the default \
+         elaboration budget. A fresh record store admits the whole pinned Init through the council \
+         first (about 16 minutes in release), so it never runs per push. Run it with \
+         `FLN_REQUIRE_REFERENCE=1 cargo test --release -p fln-cli --test source_import_reuse -- \
+         --ignored --exact nested_nat_comparisons_under_import_init_fit_the_default_budget`, \
+         which fails rather than skips without the pin. \
+         What holds the filter per commit is a council-admitted Init.Core closure: \
+         `decidable_comparisons_on_nat_narrow_to_the_pins_list_under_init_core` (the pin's \
+         list) and `the_filter_keeps_every_candidate_the_selection_step_applies_under_init_core` \
+         (the superset differential), both pin-gated. Nothing per commit elaborates against \
+         the whole Init, and no coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln-olean/tests/ir.rs",
+        "every_ir_file_of_the_pinned_toolchain_decodes_to_what_the_pin_prints",
+        "an on-demand whole-pin lane (bead fln-ir-decoder-call-graph-sjzl): it decodes every \
+         `.ir` file under the pinned toolchain's lib/lean, or under FLN_REFERENCE_LIB, and has \
+         the pinned `lean` print each declaration through scripts/tribunal/ir_dump.lean for a \
+         character-for-character comparison. Its recorded runs (2026-10-07): pinned toolchain \
+         394,720/394,720 declarations equal across 2,431 files (250 s at opt-level 2), and the \
+         Mathlib corpus 317,777/317,777 across 8,265. It launches the pin once per 64 files, so \
+         it never runs per push, and nothing dispatches it. Run it with `cargo test -p fln-olean \
+         --test ir -- --ignored`; the recorded runs set CARGO_PROFILE_TEST_OPT_LEVEL=2, and the \
+         unoptimized time was not measured. What holds the comparison per commit is two real \
+         `.ir` files committed beside the pin's printout of them: \
+         `two_real_ir_files_decode_to_exactly_what_the_pin_prints` (87 declarations, 25 of the \
+         28 IR forms the pin stores), with `the_committed_files_and_printouts_are_the_pins_own` \
+         re-deriving both where the pin is installed. Nothing per commit re-decodes the pin's \
+         other 2,429 files, and no coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln-olean/tests/ir_demand.rs",
+        "the_corpus_demand_on_the_toolchain_under_both_readings",
+        "an on-demand measurement, not a gate (beads fln-ir-decoder-call-graph-sjzl item 5 and \
+         fln-mirror-price-cszo): it decodes every `.ir` file of the pinned toolchain and of a \
+         built Mathlib checkout named by FLN_MATHLIB_CORPUS, joins the call graph to the \
+         untracked census partition (FLN_BUILTIN_PARTITION), and prints what the corpus's own \
+         declarations demand of the toolchain under two readings. It needs three inputs no CI \
+         host has, so it never runs per push, and it skips typed without any of them. Its one \
+         recorded run (2026-10-07, about 80 s with CARGO_PROFILE_TEST_OPT_LEVEL=2): 755,838 \
+         nodes, 1,492,181 edges; 2,008 toolchain-API constants reached directly and 383 \
+         externs reached through every body. What holds the graph and both stopping rules per \
+         commit is hand-built: `reach_looks_through_exactly_what_descend_accepts`, \
+         `the_graph_keeps_the_first_declaration_and_names_what_nothing_declares` and \
+         `the_two_readings_stop_at_different_walls`. Nothing per commit re-derives the corpus \
+         figures, and no coverage row may cite this function as a CI run",
+    ),
+    (
+        "crates/fln-conformance/tests/kernel_replay.rs",
+        "selected_real_module_units_resource_probe",
+        "not evidence for any claim — the multi-unit companion to \
+         `selected_real_module_resource_probe` so localizing which declaration(s) in a \
+         provisioned module cross a step threshold decodes the import closure once rather than \
+         `N` times. NOTHING compensates per commit by design, and no coverage row may cite it",
+    ),
+    (
+        "crates/fln-conformance/tests/kernel_replay.rs",
+        "s26_k1_step_regression_units_accept_within_their_step_ceilings",
+        "an on-demand Mathlib three-closure step-band regression lane (~17 min release across \
+         ~2,635..2,905 modules, requires FLN_MATHLIB_CORPUS; bead \
+         fln-frontier-k1-step-stops-since-s25-uvm6 comments 12658 and 12659). Compensated per \
+         commit by `fln-core::lib::expr::tests::alpha_equiv_matches_pin_expr_eq_fn_false_and_remains_stack_safe` \
+         and `fln-kernel::lib::tc::tests::{equiv_manager_closes_transitivity_and_congruence_while_invalidating_stale_scopes, \
+         lazy_delta_compares_same_regular_head_arguments_before_unfolding, \
+         delta_priority_ranks_regular_zero_strictly_above_theorems_and_opaque_hints}`; no \
+         coverage row may cite this ignored function as CI-executed evidence",
+    ),
+    (
+        "crates/fln-admission/tests/pg1_phase_profile.rs",
+        "pg1_profile_prelude_and_target_modules",
+        "an on-demand PG-1 phase-profiling harness against pinned v4.32.0 stdlib .olean files \
+         (bead fln-kfdr): intended for manual release-mode wall-time attribution rather than \
+         per-commit CI gating. Compensated per commit for the Wave 1/Wave 2 hot-path invariants \
+         by `fln-checker::defeq::a_chain_of_same_head_steps_compares_its_arguments_once`, \
+         `fln-checker::defeq::lazy_delta_resources_cancellation_and_recursion_are_typed_and_recoverable`, \
+         and `fln-checker::whnf::conversion_normalizes_its_own_results_without_copying_them_again`; \
+         no coverage row may cite this ignored profiler as CI-executed evidence",
+    ),
+    (
+        "crates/fln-parse/tests/pin_syntax_frontier.rs",
+        "pin_syntax_frontier_stage5_generated_registry",
+        "an on-demand Stage 5 measurement lane over the ~/.cache/fln/pin-syntax corpus cache \
+         (71,015 Init+Std commands; bead franken_lean-z8j.1.10), matching its sibling \
+         `pin_syntax_frontier_a_measures_the_production_parser`. Compensated per commit by \
+         `fln-parse::pin_syntax_frontier::generated_registry_parses_scopes_open_in_verso_and_local_syntax` \
+         and `fln-parse::pin_syntax_frontier::mutant_changing_builtin_arrow_precedence_fails_reference_tree_comparison`; \
+         no coverage row may cite this ignored corpus run as CI-executed evidence",
+    ),
+    (
+        "crates/fln-wasm/tests/verify_capsule.rs",
+        "wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi",
+        "an explicit-artifact WASI parity test requiring a prebuilt wasm32-wasip1 \
+         `fln-wasm-judge.wasm` binary and Node `node:wasi` (bead franken_lean-gii). Actively \
+         executed per commit in `product-gate.yml`'s `lint-and-wasm` job via `cargo build \
+         --locked --target wasm32-wasip1 -p fln-wasm --bin fln-wasm-judge` followed by \
+         `cargo test --locked -p fln-wasm --test verify_capsule \
+         wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi -- --ignored --exact`; \
+         native in-process capsule verification runs per commit in the non-ignored tests of \
+         `crates/fln-wasm/tests/verify_capsule.rs`",
+    ),
 ];
 
 /// The ratchet for [`IGNORED_PRODUCER_ALLOWANCE`], by equality, for the reason
@@ -439,7 +746,83 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
 /// latter is an hours-scale bounded corpus observation. Declaring them prevents an
 /// ignored run from masquerading as per-commit evidence without inventing a ceremony
 /// that cannot provide equivalent coverage.
-const IGNORED_PRODUCER_CEILING: usize = 13;
+///
+/// 13 -> 14 for `check_olean_continue_resolves_imports_across_roots`, which `12e358b1`
+/// landed `#[ignore]`d and undeclared, reddening this suite for every pane from
+/// 2026-09-26. Declared from its own docstring. The remainder (no per-commit
+/// cross-root resolution through the CLI) is stated in the entry, not papered over.
+///
+/// 14 -> 17 for `crates/fln-olean/tests/pinned_header_scan.rs`'s three scans (bead
+/// `fln-fur.1`): `26a58548` landed the two whole-pin lanes and `e17c8b19` the scan-roots
+/// lane, all `#[ignore]`d and undeclared, which reddened this suite from 2026-10-05.
+/// Declared from their own docstrings and commit measurements as on-demand lanes, each
+/// with the planted per-commit case that holds its law and the statement that nothing per
+/// commit re-reads the pin itself. One commit, three entries, one ceiling move.
+///
+/// 17 -> 18 for `crates/fln/src/lib.rs`'s decoder differential (bead
+/// `franken_lean-z8j.1.14`): `79b5e477` landed it `#[ignore]`d and undeclared, which reddened
+/// this suite from 2026-10-05. Declared from its docstring and that commit's measurement as an
+/// on-demand lane, with the two planted per-commit cells that hold the comparison.
+///
+/// 18 -> 19 for `crates/fln-cli/tests/source_import_reuse.rs`'s fln-52qv budget lane, declared
+/// in the same commit that adds it: a whole-Init council is too slow per push, and the entry
+/// names the pin-gated Init.Core tests that hold the filter per commit.
+///
+/// 19 -> 21 for two kernel_replay lanes that landed `#[ignore]`d and UNDECLARED, by this
+/// author's own earlier commits (`0ce8af8c`, `1bdbe78f`), which reddened this suite until
+/// repaired here — the miss disclosed rather than smoothed: the fln-4hol step-ceiling lane
+/// (its accepted-or-not half held on demand by the stdlib differential, its consumption
+/// bands also visible in the corpus matrix wall; bead `franken_lean-z8j.1.13` comment 3319)
+/// and the bemc reject-side join (its join logic running per commit as
+/// `bemc_join_cells_classify_and_conserve` where the rig's planted mutants die, the full
+/// lane executed weekly with fixed seeds by the scheduled contract-drift workflow, failing
+/// on any pin=reject/FrankenLean=accept row; bead `fln-kernel-reject-side-at-scale-bemc`,
+/// acceptance 5).
+///
+/// 21 -> 24 for `crates/fln-cli/tests/upstream_suite_scoreboard.rs`'s two lanes (bead
+/// `fln-upstream-suite-scoreboard-n04o`), declared in the commit that adds them: the
+/// scoreboard is too slow per push (3,379 pinned elaborations) and the oracle writer runs
+/// only for a pin change, each entry naming what holds its law per commit; and
+/// `source_olean_imports.rs`'s `existential_notation_and_nested_anonymous_constructors`
+/// (`bef21b47`), which landed undeclared and kept this suite red. Declared from its own
+/// docstring by the coordinator, stating that nothing per commit compensates, so it may not
+/// be cited as per-commit evidence; its author may supply a stronger entry.
+///
+/// 24 -> 25 for `crates/fln-olean/tests/ir.rs`'s whole-pin `.ir` differential (bead
+/// `fln-ir-decoder-call-graph-sjzl`), declared in the commit that adds it: it launches the
+/// pinned `lean` over 2,431 files, which is minutes, and the entry names the two committed
+/// real files that hold the same comparison per commit.
+///
+/// 25 -> 26 for `crates/fln-olean/tests/ir_demand.rs`'s corpus demand measurement (beads
+/// `fln-ir-decoder-call-graph-sjzl` and `fln-mirror-price-cszo`), declared in the commit that
+/// adds it: it needs the pin, a built Mathlib and the untracked census partition, and the
+/// entry says it is a measurement, not a gate, and names the hand-built tests that hold its
+/// rules per commit.
+///
+/// 26 -> 27 for `crates/fln-syntax/tests/pin_syntax_corpus.rs`'s pinned lane (bead
+/// `fln-pin-syntax-corpus-7b5b`), declared in the commit that adds it: the pinned frontend over
+/// 1,077 files is minutes on first use, and the entry names what holds the corpus per commit.
+/// 27 -> 28 for `crates/fln-parse/tests/pin_syntax_frontier.rs`'s frontier A, in the same change:
+/// a measurement over that corpus's cache, which no CI host holds.
+/// 28 -> 29 for `crates/fln-cli/tests/string_extern_probes.rs`'s pin differential over the nine
+/// held-out String programs (bead `fln-ingress-string-field-projection-funz`), declared in the
+/// commit that adds it: each needs the whole pinned Init admitted, and the entry names the
+/// pin-gated unit tests that hold the native String rows per commit.
+/// 29 -> 32 on 2026-11-04: disclose two existing scheduled whole-Init regressions and the
+/// existing explicit String inventory generator. No test becomes ignored in this change.
+/// 32 -> 34 on 2026-11-13: declare the two `kernel_replay` on-demand Mathlib lanes that landed
+/// `#[ignore]`d and undeclared during `fln-frontier-k1-step-stops-since-s25-uvm6` diagnosis
+/// (`selected_real_module_units_resource_probe` and
+/// `s26_k1_step_regression_units_accept_within_their_step_ceilings`), disclosed rather than
+/// smoothed, alongside removing the ignored citation from `uvm6`'s coverage row.
+///
+/// 34 -> 37 on 2026-12-04: declare three `#[ignore]`d lanes that landed undeclared on `main`
+/// (`crates/fln-admission/tests/pg1_phase_profile.rs::pg1_profile_prelude_and_target_modules`,
+/// `crates/fln-parse/tests/pin_syntax_frontier.rs::pin_syntax_frontier_stage5_generated_registry`,
+/// and `crates/fln-wasm/tests/verify_capsule.rs::wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi`,
+/// the third actively dispatched per commit in `product-gate.yml`'s `lint-and-wasm` job),
+/// alongside migrating `fln-kfdr`'s coverage row off its coarse ignored-only file citation.
+const IGNORED_PRODUCER_CEILING: usize = 37;
 
 /// Scenario tokens that name a gate stage rather than an `fln.e2e/2` lane.
 const NON_E2E_SCENARIOS: &[&str] = &["quality_gate", "gate_self_test"];
@@ -589,6 +972,7 @@ const FILE_GRANULAR_EVIDENCE_ALLOWANCE: &[&str] = &[
     "fln-2bn5",
     "fln-46mw",
     "fln-49c",
+    "fln-51y8",
     "fln-7vzi",
     "fln-8138",
     "fln-8gz3",
@@ -599,8 +983,14 @@ const FILE_GRANULAR_EVIDENCE_ALLOWANCE: &[&str] = &[
     "fln-c78c",
     "fln-census-out-of-git-2ya9",
     "fln-env-merge-resource-envelope-9m74",
+    "fln-extended-25-modules-council-4974-9m8q",
     "fln-ffam",
     "fln-glml",
+    "fln-init-bnh-council-4444-b443",
+    "fln-init-chain-council-3116-kipb",
+    "fln-init-control-council-4698-1yyb",
+    "fln-init-core-council-4442-aiwk",
+    "fln-init-sizeof-council-3290-w4xk",
     "fln-judgement-row-not-bound-to-its-closure-iumd",
     "fln-kernel-loc-disclosure-foreign-counter-c118",
     "fln-mandated-mutant-join-unwatched-uagk",
@@ -627,7 +1017,6 @@ const FILE_GRANULAR_EVIDENCE_ALLOWANCE: &[&str] = &[
     "franken_lean-eh0c",
     "franken_lean-ex54",
     "franken_lean-ext-observable-fixture-drift-gap-vqnu",
-    "franken_lean-h40t",
     "franken_lean-h5z1",
     "franken_lean-hv9m",
     "franken_lean-kernel-loc-covenant-not-disclosed-t0g7",
@@ -667,24 +1056,15 @@ const FILE_GRANULAR_EVIDENCE_ALLOWANCE: &[&str] = &[
 /// The sanctioned repair is unchanged and belongs to each row's owner: cite the function,
 /// delete the id from this list, and lower this number by one.
 ///
-/// **61 -> 62 for `franken_lean-h40t`, and this member is NOT a debt — for it the sanctioned
-/// repair above is FORBIDDEN, which is the first entry here that inverts the rule.** My own
-/// close of that bead turned its row terminal and this guard correctly flagged four
-/// citations of the form `scripts/tribunal/python_isolation_probe.sh: <outcome>`. Migrating
-/// them to `test:<pkg>::<target>::<fn>` would look like a repair and would silently break a
-/// working mechanism: `evidence_finalization`'s
-/// `the_interpreter_isolation_probe_runs_and_produces_every_outcome_cited_for_it` scans the
-/// manifest for exactly that `<probe path>: ` prefix, extracts the outcome names, RUNS the
-/// probe, and requires equality in BOTH directions between what the row cites and what the
-/// run produced. The file-granular form is that guard's INPUT. So these citations are a
-/// citation *kind this guard does not model* — a shell probe's named outcome, bound to a real
-/// run by a sibling guard — rather than a row that never got around to naming its function.
-///
-/// **Two guards in this repository want opposite things about the same four strings**, and
-/// the one that would lose is the one actually executing a probe. Recorded here rather than
-/// left for the next pane to discover by "repairing" it: if this entry is ever removed, check
-/// that the probe binding still has citations to parse before believing the green.
-const FILE_GRANULAR_EVIDENCE_CEILING: usize = 62;
+/// **61 -> 62 for `franken_lean-h40t`**, and subsequently **62 -> 68**: `franken_lean-h40t`
+/// shrank and was retired from the allowance (-1), while registering the pinned nat council
+/// in CI admitted seven companion chain council rows (`fln-51y8`,
+/// `fln-extended-25-modules-council-4974-9m8q`, `fln-init-bnh-council-4444-b443`,
+/// `fln-init-chain-council-3116-kipb`, `fln-init-control-council-4698-1yyb`,
+/// `fln-init-core-council-4442-aiwk`, `fln-init-sizeof-council-3290-w4xk`) into execution
+/// where they carry source-level boundary citations in `artifacts` (+7), moving the ceiling
+/// to 68.
+const FILE_GRANULAR_EVIDENCE_CEILING: usize = 68;
 
 // ---------------------------------------------------------------------------
 // The residue list, bound to the premises it rests on
@@ -842,12 +1222,19 @@ struct Derivation {
     /// `<stem>` → path, for every integration target cargo auto-discovers. Replaces the old
     /// stem map, which was **not injective**: it ingested every `.rs` under a `tests/` tree, so
     /// the three `tests/common/mod.rs` modules all claimed the stem `mod` and two vanished
-    /// silently — a key used as an identity with nobody checking, live at `29852ec1`.
-    targets: BTreeMap<String, String>,
-    /// `<stem>` → the `#[test]` functions inside that integration target.
-    target_tests: BTreeMap<String, BTreeSet<String>>,
+    /// `(<package>, <stem>)` → path, for every integration target cargo auto-discovers.
+    targets: BTreeMap<(String, String), String>,
+    /// `(<package>, <stem>)` → the `#[test]` functions inside that integration target, a test
+    /// in one of its file modules spelled `<module>::<fn>` as libtest runs it.
+    target_tests: BTreeMap<(String, String), BTreeSet<String>>,
+    /// `(<package>, <stem>)` → module name → file, for each file module the target's root
+    /// declares (`#[path = "admit/k_like.rs"] mod k_like;`). It is what the `#[ignore]` join reads
+    /// to find the file a `<module>::<fn>` citation's attribute would sit in.
+    target_modules: BTreeMap<(String, String), BTreeMap<String, String>>,
     /// `<package>` → `(module path prefix, function)` for every lib unit test.
     lib_tests: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Physical lib source file → its logical module prefix, including literal path aliases.
+    lib_prefixes: BTreeMap<(String, String), String>,
     /// member directory → the package name its manifest **declares**. Read, never inferred
     /// from the directory name, which merely happens to match for all 33 members today.
     packages: BTreeMap<String, String>,
@@ -857,13 +1244,214 @@ struct Derivation {
     /// stage makes citations to it unbound again, which is the correct direction.
     ci_manifest_packages: BTreeSet<String>,
     /// `(where, reason)` for everything that makes the layout-derived target set incomplete:
-    /// a manifest override, a directory-style target, a stem collision, a `#[path]` attribute.
+    /// a manifest override, a directory-style target, a stem collision, an unresolved path.
     granularity_preconditions: Vec<(String, String)>,
 }
 
 fn read(root: &Path, relative: &str) -> String {
     fs::read_to_string(root.join(relative))
         .unwrap_or_else(|error| fixture_panic!("{relative} must be readable: {error}"))
+}
+
+/// The suffix a physical descendant keeps when its ancestor file is aliased.
+fn physical_module_suffix(path: &str, ancestor: &str) -> Option<String> {
+    if path == ancestor {
+        return Some(String::new());
+    }
+    let directory = ancestor
+        .strip_suffix("/mod.rs")
+        .or_else(|| ancestor.strip_suffix(".rs"))?;
+    let relative = path
+        .strip_prefix(&format!("{directory}/"))?
+        .strip_suffix(".rs")?;
+    let relative = relative.strip_suffix("/mod").unwrap_or(relative);
+    Some(relative.replace('/', "::"))
+}
+
+/// Resolve literal file-module aliases before binding library test citations.
+/// Paths outside an inline module are relative to the declaring file's directory;
+/// descendants keep their physical suffix under the alias's logical prefix.
+/// Unsupported attributes, missing files, ambiguous aliases and cycles remain refusals.
+fn library_module_prefixes(
+    member: &str,
+    surfaces: &BTreeMap<String, String>,
+    preconditions: &mut Vec<(String, String)>,
+) -> BTreeMap<String, String> {
+    let candidates: BTreeMap<String, String> = surfaces
+        .keys()
+        .filter_map(|path| module_path_prefix(path).map(|prefix| (path.clone(), prefix)))
+        .collect();
+    let mut original: BTreeMap<String, String> = candidates
+        .iter()
+        .filter(|(path, _)| path.starts_with(&format!("{member}/src/")))
+        .map(|(path, prefix)| (path.clone(), prefix.clone()))
+        .collect();
+    let mut aliases = Vec::new();
+    let mut pending: Vec<_> = original.keys().cloned().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let text = &surfaces[&path];
+        let modules: Vec<_> = file_module_declarations(text)
+            .into_iter()
+            .filter(|module| module.path.is_some())
+            .collect();
+        let attributes = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[path"))
+            .count();
+        if attributes != modules.len() {
+            preconditions.push((
+                path.clone(),
+                "carries an unmodelled path attribute".to_string(),
+            ));
+        }
+        let (directory, _) = path.rsplit_once('/').expect("a lib source has a directory");
+        for module in modules {
+            let relative = module.path.expect("only path attributes selected");
+            let mut components: Vec<_> = directory.split('/').collect();
+            let mut valid = !relative.starts_with('/') && !relative.contains('\\');
+            for component in relative.split('/') {
+                match component {
+                    "" | "." => {}
+                    ".." => valid &= components.pop().is_some(),
+                    value => components.push(value),
+                }
+            }
+            let target = components.join("/");
+            if !valid || !candidates.contains_key(&target) {
+                preconditions.push((
+                    path.clone(),
+                    format!(
+                        "path module {} does not resolve to one known lib source: {relative:?}",
+                        module.name
+                    ),
+                ));
+                continue;
+            }
+            // A library can share a source module with another workspace member. Keep its
+            // binding local to this package rather than overwriting the defining package's.
+            for (candidate, prefix) in &candidates {
+                if physical_module_suffix(candidate, &target).is_some()
+                    && !original.contains_key(candidate)
+                {
+                    original.insert(candidate.clone(), prefix.clone());
+                    pending.push(candidate.clone());
+                }
+            }
+            aliases.push((path.clone(), module.name, target));
+        }
+    }
+    let mut prefixes = original.clone();
+    for _ in 0..=aliases.len() {
+        let mut next = original.clone();
+        for path in original.keys() {
+            let mut chosen: Option<(usize, String)> = None;
+            for (parent, module, target) in &aliases {
+                let Some(suffix) = physical_module_suffix(path, target) else {
+                    continue;
+                };
+                let parent = &prefixes[parent];
+                let mut logical = if parent.is_empty() {
+                    module.clone()
+                } else {
+                    format!("{parent}::{module}")
+                };
+                if !suffix.is_empty() {
+                    logical.push_str("::");
+                    logical.push_str(&suffix);
+                }
+                match &chosen {
+                    Some((length, previous)) if *length == target.len() && *previous != logical => {
+                        preconditions
+                            .push((path.clone(), "has ambiguous module aliases".to_string()));
+                    }
+                    Some((length, _)) if *length >= target.len() => {}
+                    _ => chosen = Some((target.len(), logical)),
+                }
+            }
+            if let Some((_, logical)) = chosen {
+                next.insert(path.clone(), logical);
+            }
+        }
+        if next == prefixes {
+            return next;
+        }
+        prefixes = next;
+    }
+    preconditions.push((
+        member.to_string(),
+        "module path aliases contain a cycle".to_string(),
+    ));
+    prefixes
+}
+
+#[test]
+fn library_path_aliases_resolve_test_modules_and_physical_descendants() {
+    let surfaces = BTreeMap::from([
+        ("crates/x/src/lib.rs".to_string(), "mod parent;".to_string()),
+        (
+            "crates/x/src/parent.rs".to_string(),
+            "#[path = \"renamed.rs\"]\nmod logical;".to_string(),
+        ),
+        (
+            "crates/x/src/renamed.rs".to_string(),
+            "#[cfg(test)]\n#[path = \"renamed/checks.rs\"]\nmod tests;".to_string(),
+        ),
+        (
+            "crates/x/src/renamed/checks.rs".to_string(),
+            "#[path = \"../peer.rs\"]\nmod sibling;".to_string(),
+        ),
+        ("crates/x/src/renamed/child.rs".to_string(), String::new()),
+        (
+            "crates/x/src/peer.rs".to_string(),
+            "#[path = \"../../y/src/shared.rs\"]\nmod shared;".to_string(),
+        ),
+        ("crates/y/src/lib.rs".to_string(), String::new()),
+        ("crates/y/src/shared.rs".to_string(), String::new()),
+    ]);
+    let mut problems = Vec::new();
+    let prefixes = library_module_prefixes("crates/x", &surfaces, &mut problems);
+    assert!(problems.is_empty(), "{problems:?}");
+    for (file, expected) in [
+        ("lib.rs", ""),
+        ("parent.rs", "parent"),
+        ("renamed.rs", "parent::logical"),
+        ("renamed/checks.rs", "parent::logical::tests"),
+        ("renamed/child.rs", "parent::logical::child"),
+        ("peer.rs", "parent::logical::tests::sibling"),
+    ] {
+        assert_eq!(prefixes[&format!("crates/x/src/{file}")], expected);
+    }
+    assert_eq!(
+        prefixes["crates/y/src/shared.rs"],
+        "parent::logical::tests::sibling::shared"
+    );
+    let other = library_module_prefixes("crates/y", &surfaces, &mut problems);
+    assert_eq!(other["crates/y/src/shared.rs"], "shared");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn library_path_aliases_refuse_missing_unknown_escaping_ambiguous_and_cyclic_shapes() {
+    for declaration in [
+        "#[path = \"absent.rs\"]\nmod child;",
+        "#[cfg(feature = \"unknown\")]\n#[path = \"known.rs\"]\nmod child;",
+        "#[path = \"../../../../outside.rs\"]\nmod child;",
+        "#[path = \"/crates/x/src/known.rs\"]\nmod child;",
+        "#[path = \"known.rs\"]\nmod first;\n#[path = \"known.rs\"]\nmod second;",
+        "#[path = \"lib.rs\"]\nmod recursive;",
+    ] {
+        let surfaces = BTreeMap::from([
+            ("crates/x/src/lib.rs".to_string(), declaration.to_string()),
+            ("crates/x/src/known.rs".to_string(), String::new()),
+        ]);
+        let mut problems = Vec::new();
+        library_module_prefixes("crates/x", &surfaces, &mut problems);
+        assert!(!problems.is_empty(), "{declaration}");
+    }
 }
 
 /// The package name a manifest **declares**. One definition, read by every site that needs it —
@@ -1008,6 +1596,19 @@ fn collect_rs(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
     }
 }
 
+/// The pin-reaching subset of `surfaces`. One function, so a planted surface is judged by
+/// exactly the filter the real derivation uses.
+fn pin_reaching_surfaces(
+    surfaces: &BTreeMap<String, String>,
+    excluded: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    surfaces
+        .iter()
+        .filter(|(path, text)| !excluded.contains(*path) && reaches_the_pinned_reference(text))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 fn derive(root: &Path) -> Derivation {
     let members = member_dirs(root);
 
@@ -1022,11 +1623,7 @@ fn derive(root: &Path) -> Derivation {
         .iter()
         .map(|(path, _)| (*path).to_string())
         .collect();
-    let pin_reaching: BTreeSet<String> = surfaces
-        .iter()
-        .filter(|(path, text)| !excluded.contains(*path) && reaches_the_pinned_reference(text))
-        .map(|(path, _)| path.clone())
-        .collect();
+    let pin_reaching = pin_reaching_surfaces(&surfaces, &excluded);
 
     // Every lane script, read by directory listing rather than by any list of names. The
     // Reference-vs-Reference producer lives under scripts/tribunal while the product lanes
@@ -1147,45 +1744,8 @@ fn derive(root: &Path) -> Derivation {
     // `29852ec1`; no row cited it, so it produced no wrong answer *yet*. Restricting to
     // top-level `tests/*.rs` under a declared member drops exactly that key and moves no
     // terminal row's resolved surface set — measured before the change, not assumed.
-    let mut targets: BTreeMap<String, String> = BTreeMap::new();
-    let mut preconditions: Vec<(String, String)> = Vec::new();
-    for path in surfaces.keys() {
-        let Some((member, file)) = path.rsplit_once("/tests/") else {
-            continue;
-        };
-        if file.contains('/') || !members.iter().any(|m| m == member) {
-            continue;
-        }
-        let Some(stem) = file.strip_suffix(".rs") else {
-            continue;
-        };
-        if let Some(previous) = targets.insert(stem.to_string(), path.clone()) {
-            preconditions.push((
-                path.clone(),
-                format!(
-                    "shares its file stem with {previous}, so `cargo-test:<stem>` has stopped \
-                     denoting one target — a key used as an identity without injectivity"
-                ),
-            ));
-        }
-    }
-    let target_tests: BTreeMap<String, BTreeSet<String>> = targets
-        .iter()
-        .map(|(stem, path)| {
-            (
-                stem.clone(),
-                test_functions(&surfaces[path]).into_iter().collect(),
-            )
-        })
-        .collect();
-    let by_stem = targets.clone();
-
-    // The lib half: a `src/*.rs`'s unit tests compile into the crate's ONE lib target, so the
-    // file is not a selectable unit at all. Keyed by package because that is what `-p` takes.
     let mut packages: BTreeMap<String, String> = BTreeMap::new();
-    let mut lib_tests: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-    let mut cfg_gated: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut cfg_gated_modules: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut preconditions: Vec<(String, String)> = Vec::new();
     for member in &members {
         let manifest = read(root, &format!("{member}/Cargo.toml"));
         let name = package_name(&manifest).unwrap_or_else(|| {
@@ -1211,6 +1771,98 @@ fn derive(root: &Path) -> Derivation {
             }
         }
         packages.insert(member.clone(), name.clone());
+    }
+
+    let mut targets: BTreeMap<(String, String), String> = BTreeMap::new();
+    for path in surfaces.keys() {
+        let Some((member, file)) = path.rsplit_once("/tests/") else {
+            continue;
+        };
+        if file.contains('/') || !members.iter().any(|m| m == member) {
+            continue;
+        }
+        let Some(stem) = file.strip_suffix(".rs") else {
+            continue;
+        };
+        let Some(package) = packages.get(member) else {
+            continue;
+        };
+        if let Some(previous) = targets.insert((package.clone(), stem.to_string()), path.clone()) {
+            preconditions.push((
+                path.clone(),
+                format!(
+                    "shares its package and file stem with {previous}, so `cargo-test:<package>::<stem>` has stopped \
+                     denoting one target — a key used as an identity without injectivity"
+                ),
+            ));
+        }
+    }
+    // A target root's FILE modules compile into the same test binary, and libtest names their
+    // tests `<module>::<fn>`. Resolved by rustc's rule for a crate root: relative to the root
+    // file's directory, through `#[path]` when present, else `<name>.rs` or `<name>/mod.rs`.
+    // Before this, the sixteen `#[path]` children of `crates/fln-checker/tests/admit.rs` were
+    // invisible, and seven terminal rows citing `admit::<module>::<fn>` were reported unbound
+    // for naming functions `cargo test --test admit -- --exact` runs. A declaration this cannot
+    // resolve (a `..` path, a missing file) stays unindexed, so it fails loud, never silent.
+    let mut target_modules: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+    for (key, path) in &targets {
+        let Some((directory, _)) = path.rsplit_once('/') else {
+            continue;
+        };
+        for module in file_module_declarations(&surfaces[path]) {
+            let candidates = match &module.path {
+                Some(relative) if relative.split('/').any(|part| part == "..") => Vec::new(),
+                Some(relative) => vec![format!("{directory}/{relative}")],
+                None => vec![
+                    format!("{directory}/{}.rs", module.name),
+                    format!("{directory}/{}/mod.rs", module.name),
+                ],
+            };
+            if let Some(file) = candidates
+                .into_iter()
+                .find(|candidate| surfaces.contains_key(candidate))
+            {
+                target_modules
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(module.name, file);
+            }
+        }
+    }
+    let target_tests: BTreeMap<(String, String), BTreeSet<String>> = targets
+        .iter()
+        .map(|(key, path)| {
+            let mut names: BTreeSet<String> = test_functions(&surfaces[path]).into_iter().collect();
+            for (module, file) in target_modules.get(key).into_iter().flatten() {
+                names.extend(
+                    test_functions(&surfaces[file])
+                        .into_iter()
+                        .map(|function| format!("{module}::{function}")),
+                );
+            }
+            (key.clone(), names)
+        })
+        .collect();
+    let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ((_package, stem), path) in &targets {
+        by_stem.entry(stem.clone()).or_default().push(path.clone());
+    }
+
+    // The lib half: a `src/*.rs`'s unit tests compile into the crate's ONE lib target, so the
+    // file is not a selectable unit at all. Keyed by package because that is what `-p` takes.
+    let mut lib_tests: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut lib_prefixes = BTreeMap::new();
+    let mut cfg_gated: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut cfg_gated_modules: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for member in &members {
+        let manifest = read(root, &format!("{member}/Cargo.toml"));
+        let name = &packages[member];
+        let prefixes = library_module_prefixes(member, &surfaces, &mut preconditions);
+        lib_prefixes.extend(
+            prefixes
+                .iter()
+                .map(|(path, prefix)| ((name.clone(), path.clone()), prefix.clone())),
+        );
 
         // A `#[cfg(feature = "…")]` on a `mod` declaration removes that module — and every
         // `#[test]` inside it — from a default `cargo test`, with no `#[ignore]` anywhere.
@@ -1218,16 +1870,14 @@ fn derive(root: &Path) -> Derivation {
         // `lib.rs` carries the attribute, `poison.rs` carries the tests.
         let features_off = features_off_by_default(&manifest);
         let mut gated_roots: BTreeSet<String> = BTreeSet::new();
-        for (path, text) in &surfaces {
-            if !path.starts_with(&format!("{member}/src/")) {
-                continue;
-            }
+        for (path, prefix) in &prefixes {
+            let text = &surfaces[path];
             for attribute in unmodelled_feature_cfgs(text) {
                 preconditions.push((
                     path.clone(),
                     format!(
                         "carries {attribute:?}, a feature `#[cfg]` shape this scan does not \
-                         decide, so a module it gates would look live"
+                          decide, so a module it gates would look live"
                     ),
                 ));
             }
@@ -1235,9 +1885,6 @@ fn derive(root: &Path) -> Derivation {
                 if !features_off.contains(&feature) {
                     continue;
                 }
-                let Some(prefix) = module_path_prefix(path) else {
-                    continue;
-                };
                 let path = if prefix.is_empty() {
                     module
                 } else {
@@ -1248,29 +1895,11 @@ fn derive(root: &Path) -> Derivation {
             }
         }
 
-        for (path, text) in &surfaces {
-            if !path.starts_with(&format!("{member}/src/")) {
-                continue;
-            }
-            // A `#[path]` attribute decouples a module's name from its file, which is the one
-            // thing that makes `module_path_prefix` wrong rather than merely partial.
-            if text
-                .lines()
-                .any(|line| line.trim_start().starts_with("#[path"))
-            {
-                preconditions.push((
-                    path.clone(),
-                    "carries a #[path] attribute, so a module path can no longer be derived \
-                     from the file layout"
-                        .to_string(),
-                ));
-            }
-            let Some(prefix) = module_path_prefix(path) else {
-                continue;
-            };
+        for (path, prefix) in &prefixes {
+            let text = &surfaces[path];
             let gated = gated_roots
                 .iter()
-                .any(|root| prefix == *root || prefix.starts_with(&format!("{root}::")));
+                .any(|root| prefix == root || prefix.starts_with(&format!("{root}::")));
             for function in test_functions(text) {
                 if gated {
                     cfg_gated.insert((name.clone(), prefix.clone(), function.clone()));
@@ -1335,17 +1964,11 @@ fn derive(root: &Path) -> Derivation {
                         // whose layout prefix it begins with, longest prefix winning so
                         // `foo::bar` prefers `foo/bar.rs` over `foo.rs`.
                         let mut best: Option<(usize, String)> = None;
-                        for candidate in surfaces.keys() {
-                            let Some(member) = candidate.split("/src/").next() else {
-                                continue;
-                            };
-                            if packages.get(member).map(String::as_str) != Some(package) {
+                        for ((name, candidate), prefix) in &lib_prefixes {
+                            if name != package {
                                 continue;
                             }
-                            let Some(prefix) = module_path_prefix(candidate) else {
-                                continue;
-                            };
-                            if prefix.is_empty() || path.starts_with(prefix.as_str()) {
+                            if prefix.is_empty() || path.starts_with(&format!("{prefix}::")) {
                                 let score = prefix.len();
                                 if best.as_ref().is_none_or(|(best, _)| *best < score) {
                                     best = Some((score, candidate.clone()));
@@ -1355,7 +1978,9 @@ fn derive(root: &Path) -> Derivation {
                         if let Some((_, path)) = best {
                             cited.insert(path);
                         }
-                    } else if let Some(path) = targets.get(target) {
+                    } else if let Some(path) =
+                        targets.get(&(package.to_string(), target.to_string()))
+                    {
                         cited.insert(path.clone());
                     }
                 }
@@ -1374,8 +1999,10 @@ fn derive(root: &Path) -> Derivation {
                     coarse.insert(artifact.clone());
                 }
             } else if let Some(stem) = artifact.strip_prefix("cargo-test:")
-                && let Some(path) = by_stem.get(stem)
+                && let Some(paths) = by_stem.get(stem)
+                && paths.len() == 1
             {
+                let path = &paths[0];
                 cited.insert(path.clone());
                 coarse.insert(path.clone());
             }
@@ -1409,7 +2036,9 @@ fn derive(root: &Path) -> Derivation {
         cfg_gated_modules,
         targets,
         target_tests,
+        target_modules,
         lib_tests,
+        lib_prefixes,
         packages,
         granularity_preconditions: preconditions,
     }
@@ -1522,22 +2151,24 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
         .iter()
         .flat_map(|row| row.coarse.iter())
         .map(|surface| match surface.rsplit_once("/tests/") {
-            Some((_, file)) => file
-                .strip_suffix(".rs")
-                .and_then(|stem| d.target_tests.get(stem))
-                .map_or(0, BTreeSet::len),
+            Some((member, file)) => {
+                let package = d.packages.get(member).map(String::as_str).unwrap_or(member);
+                file.strip_suffix(".rs")
+                    .and_then(|stem| d.target_tests.get(&(package.to_string(), stem.to_string())))
+                    .map_or(0, BTreeSet::len)
+            }
             None => d
                 .packages
                 .iter()
                 .find(|(member, _)| surface.starts_with(&format!("{member}/src/")))
                 .and_then(|(member, package)| {
-                    let prefix = module_path_prefix(surface)?;
+                    let prefix = d.lib_prefixes.get(&(package.clone(), surface.clone()))?;
                     let _ = member;
                     Some(
                         d.lib_tests
                             .get(package)?
                             .iter()
-                            .filter(|(p, _)| *p == prefix)
+                            .filter(|(p, _)| p == prefix)
                             .count(),
                     )
                 })
@@ -1645,12 +2276,11 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
                 // members is exactly where the next instance lands.
                 let ignored_here = d.ignored.iter().any(|(surface, function)| {
                     path.ends_with(function.as_str())
-                        && d.packages.iter().any(|(member, name)| {
-                            name == package && surface.starts_with(&format!("{member}/src/"))
-                        })
-                        && module_path_prefix(surface).is_some_and(|prefix| {
-                            prefix.is_empty() || path.starts_with(prefix.as_str())
-                        })
+                        && d.lib_prefixes
+                            .get(&(package.to_string(), surface.clone()))
+                            .is_some_and(|prefix| {
+                                prefix.is_empty() || path.starts_with(&format!("{prefix}::"))
+                            })
                 });
                 if ignored_here {
                     findings.push(format!(
@@ -1704,36 +2334,33 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
                 }
                 continue;
             }
-            let Some(target_path) = d.targets.get(target) else {
+            let Some(target_path) = d.targets.get(&(package.to_string(), target.to_string()))
+            else {
                 findings.push(format!(
                     "granularity-unbound: terminal row {} cites {artifact:?}, but no \
-                     integration-test target named {target:?} exists in this workspace.",
+                     integration-test target named {target:?} in package {package:?} exists in this workspace.",
                     row.bead
                 ));
                 continue;
             };
-            let owner = target_path
-                .rsplit_once("/tests/")
-                .map(|(member, _)| member)
-                .unwrap_or_default();
-            if d.packages.get(owner).map(String::as_str) != Some(package) {
-                findings.push(format!(
-                    "granularity-unbound: terminal row {} cites {artifact:?}, but target \
-                     {target:?} lives in {target_path}, whose package is {:?}. The package \
-                     qualifier is what makes this kind survive two members sharing a stem — it \
-                     may not be wrong.",
-                    row.bead,
-                    d.packages.get(owner)
-                ));
-                continue;
-            }
-            if !d.target_tests[target].contains(path) {
+            // A `<module>::<fn>` citation into a file module carries its `#[ignore]` in THAT
+            // file, never in the target root, so the join must look there.
+            let (surface, function) = path
+                .split_once("::")
+                .and_then(|(module, function)| {
+                    let modules = d
+                        .target_modules
+                        .get(&(package.to_string(), target.to_string()))?;
+                    Some((modules.get(module)?.clone(), function.to_string()))
+                })
+                .unwrap_or_else(|| (target_path.clone(), path.to_string()));
+            if !d.target_tests[&(package.to_string(), target.to_string())].contains(path) {
                 findings.push(format!(
                     "granularity-unbound: terminal row {} cites {artifact:?}, but {target:?} \
                      declares no `#[test] fn {path}`.",
                     row.bead
                 ));
-            } else if d.ignored.contains(&(target_path.clone(), path.to_string())) {
+            } else if d.ignored.contains(&(surface, function)) {
                 findings.push(format!(
                     "granularity-ignored: terminal row {} cites {artifact:?}, and that function \
                      carries `#[ignore]`. Cargo compiles it; libtest never runs it. The row now \
@@ -1793,7 +2420,41 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
     // `the_ignored_producer_citation_census_matches_the_measured_population` fails in BOTH
     // directions when any field moves without the population, or the population without it:
     //
-    // ignored-producer-citation-census: surfaces=5 rows=7 citations=8 all-rows-declared=true
+    // ignored-producer-citation-census: surfaces=21 rows=13 citations=14 all-rows-declared=true
+    //
+    // `surfaces` rose 19 -> 21 with the declarations of `crates/fln-admission/tests/pg1_phase_profile.rs`
+    // and `crates/fln-wasm/tests/verify_capsule.rs` (2026-12-04; `pin_syntax_frontier.rs` was already
+    // a declared surface). `rows` and `citations` are unmoved because `fln-kfdr` was migrated off the
+    // ignored-only `pg1_phase_profile.rs` file citation onto per-commit `fln-checker` functions.
+    //
+    // `surfaces` rose 15 -> 16 with the declaration of the String extern probe differential in
+    // crates/fln-cli/tests/string_extern_probes.rs (2026-10-26). `rows` and `citations` are
+    // unmoved: no terminal row cites that surface.
+    //
+    // `surfaces` rose 13 -> 15 with the declarations of the pin syntax corpus's pinned lane in
+    // crates/fln-syntax/tests/pin_syntax_corpus.rs and its frontier A in
+    // crates/fln-parse/tests/pin_syntax_frontier.rs (2026-10-08). `rows` and `citations` are
+    // unmoved: no terminal row cites either surface.
+    //
+    // `surfaces` rose 12 -> 13 with the declaration of the corpus demand measurement in
+    // crates/fln-olean/tests/ir_demand.rs (2026-10-07). `rows` and `citations` are unmoved:
+    // no terminal row cites that surface.
+    //
+    // `surfaces` rose 11 -> 12 with the declaration of the whole-pin `.ir` differential in
+    // crates/fln-olean/tests/ir.rs (2026-10-07). `rows` and `citations` are unmoved: no
+    // terminal row cites that surface.
+    //
+    // `surfaces` rose 5 -> 6 with the declaration of `check_olean_continue_resolves_imports_across_roots`
+    // (crates/fln-cli/tests/cli_personalities_and_verbs.rs), declared 2026-09-27.
+    //
+    // `surfaces` rose 6 -> 7 with the declaration of the three `fln-fur.1` scans in
+    // crates/fln-olean/tests/pinned_header_scan.rs (2026-10-05). `rows` and `citations` are
+    // unmoved: no terminal row cites that surface.
+    //
+    // `surfaces` rose 7 -> 8 with the declaration of `franken_lean-z8j.1.14`'s decoder
+    // differential in crates/fln/src/lib.rs (2026-10-05). `rows` rose 7 -> 13 and `citations`
+    // 8 -> 14 with it: six terminal rows cite crates/fln/src/lib.rs at file granularity. All
+    // six were already in FILE_GRANULAR_EVIDENCE_ALLOWANCE, so `all-rows-declared` holds.
     //
     // `rows` and `citations` fell 10 -> 7 and 11 -> 8 when `fln-7odd`, `fln-corpus-thread-matrix-93te`
     // and `fln-kx3y` were migrated off file-granular citations; `surfaces` is unmoved because
@@ -3311,11 +3972,60 @@ fn baseline() -> Derivation {
     d
 }
 
+/// A deliberate pinless model, independent of whether the real CI debt is now empty.
+/// Its source paths and discovery preconditions still come from the actual workspace.
+fn pinless_model() -> Derivation {
+    let mut d = baseline();
+    let surface = d
+        .targets
+        .values()
+        .find(|path| !d.pin_reaching.contains(*path))
+        .expect("a real pin-free integration source")
+        .clone();
+    d.jobs = vec![CiJob {
+        workflow: "planted-pinless-control.yml".to_string(),
+        id: "workspace".to_string(),
+        body: "      - run: cargo test --workspace\n".to_string(),
+    }];
+    d.rows = vec![TerminalRow {
+        bead: "fln-planted-pinfree-control".to_string(),
+        surfaces: [surface].into(),
+        scenarios: vec!["quality_gate".to_string()],
+        coarse: BTreeSet::new(),
+        fine: Vec::new(),
+    }];
+    assert!(
+        judge(&d, &[], 0).is_empty(),
+        "pinless model must start clean"
+    );
+    d
+}
+
+fn plant_pinless_member(d: &mut Derivation) -> &'static str {
+    let surface = d
+        .pin_reaching
+        .iter()
+        .find(|path| path.contains("/tests/"))
+        .expect("a real pin-reaching integration source")
+        .clone();
+    const BEAD: &str = "fln-planted-pinless-member";
+    d.rows.push(TerminalRow {
+        bead: BEAD.to_string(),
+        surfaces: [surface].into(),
+        scenarios: vec!["quality_gate".to_string()],
+        coarse: BTreeSet::new(),
+        fine: Vec::new(),
+    });
+    assert!(judge(d, &[BEAD], 1).is_empty());
+    BEAD
+}
+
 /// A CI job that installs the pin repairs the defect — and the declaration must shrink
 /// with it, in the same commit, or the guard reddens.
 #[test]
 fn mutant_ci_installs_the_pin_forces_the_declaration_to_shrink() {
-    let mut d = baseline();
+    let mut d = pinless_model();
+    let member = plant_pinless_member(&mut d);
     let workspace = d.check_sh_workspace;
     for job in &mut d.jobs {
         if !test_reach(job, workspace).is_empty() {
@@ -3323,11 +4033,7 @@ fn mutant_ci_installs_the_pin_forces_the_declaration_to_shrink() {
                 .push_str("      - run: elan toolchain install leanprover/lean4:v4.32.0\n");
         }
     }
-    let findings = judge(
-        &d,
-        UNEXECUTED_EVIDENCE_ALLOWANCE,
-        UNEXECUTED_EVIDENCE_CEILING,
-    );
+    let findings = judge(&d, &[member], 1);
     assert!(
         has(&findings, "population-shrank:"),
         "installing the pin in the job that runs the suite must empty the population and \
@@ -3343,7 +4049,7 @@ fn mutant_ci_installs_the_pin_forces_the_declaration_to_shrink() {
 /// declaring it without also raising the ceiling.
 #[test]
 fn mutant_a_new_row_on_a_pin_reaching_surface_reddens_and_resists_silencing() {
-    let mut d = baseline();
+    let mut d = pinless_model();
     // The plant target is DERIVED, not positional. This used to take the first
     // pin-reaching test surface, which was sound only while CI ran none of them: once
     // `fe9198dd` wired the four pin-dependent suites into a job that installs the pin,
@@ -3351,9 +4057,8 @@ fn mutant_a_new_row_on_a_pin_reaching_surface_reddens_and_resists_silencing() {
     // mutant passed nothing and asserted `[]`. A guard whose population is repaired out
     // from under it goes decorative, and only re-deriving the target keeps it live.
     //
-    // The `expect` is the anti-vacuity floor: when the last unrun pin-reaching surface is
-    // wired, this refuses loudly instead of silently testing nothing, which forces the
-    // deliberate decision about what this mutant should plant on next.
+    // The real population is now repaired; the explicit pinless job above supplies the
+    // missing-Reference premise while this target remains derived from real source.
     let surface = d
         .pin_reaching
         .iter()
@@ -3397,26 +4102,178 @@ fn mutant_a_new_row_on_a_pin_reaching_surface_reddens_and_resists_silencing() {
     );
 }
 
+/// The z8j.1.5 differential rig's locator, verbatim in shape: the elan root and the
+/// `toolchains` segment are joined in separate calls, so no contiguous coordinate appears.
+const TWO_PIECE_LOCATOR: &str = r#"
+fn planted_reference_lean(tag: &str) -> Option<std::path::PathBuf> {
+    let elan = std::env::var_os("ELAN_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".elan")))?;
+    let lean = elan
+        .join("toolchains")
+        .join(format!("leanprover--lean4---{tag}"))
+        .join("bin")
+        .join("lean");
+    lean.is_file().then_some(lean)
+}
+"#;
+
+/// The escape, reproduced and closed (bead `franken_lean-z8j.1.22`): a locator that builds
+/// the elan path in two pieces matches no contiguous coordinate, and the scan must still
+/// call it pin-reaching. Negative controls keep the rule from becoming "mentions elan".
+#[test]
+fn a_two_piece_elan_path_is_pin_reaching() {
+    // The escape existed: no coordinate occurs in the planted code as a substring.
+    assert!(
+        !PIN_COORDINATES
+            .iter()
+            .any(|coordinate| code_only(TWO_PIECE_LOCATOR).contains(coordinate)),
+        "the plant must not contain a contiguous coordinate, or it does not reproduce the escape"
+    );
+    assert!(reaches_the_pinned_reference(TWO_PIECE_LOCATOR));
+
+    // The same in shell, as scripts/e2e/hygiene_no_mock_e2e.sh spells it.
+    let shell = "ELAN_ROOT=\"${ELAN_HOME:-$HOME/.elan}\"\n\
+                 LEAN=\"$ELAN_ROOT/toolchains/leanprover--lean4---$PIN_TAG/bin/lean\"\n";
+    assert!(reaches_the_pinned_reference(&shell_code_only(shell)));
+
+    // Each piece is needed, and each must be a whole path segment.
+    for root in ELAN_ROOTS {
+        let only_root = format!("let root = std::env::var_os(\"{root}\");\n");
+        assert!(
+            !reaches_the_pinned_reference(&only_root),
+            "{root} alone reached"
+        );
+        let both = format!("{only_root}let t = \"{ELAN_TOOLCHAINS_SEGMENT}\";\n");
+        assert!(
+            reaches_the_pinned_reference(&both),
+            "{root} + toolchains did not reach"
+        );
+    }
+    for unrelated in [
+        "let t = Path::new(\"toolchains\");\n",
+        "let f = \"backup.elan\"; let t = \"toolchains\";\n",
+        "let f = \".elan\"; let t = \"rust_toolchains\";\n",
+        "// $HOME/.elan\nlet t = \"toolchains\";\n",
+    ] {
+        assert!(
+            !reaches_the_pinned_reference(unrelated),
+            "matched a file that does not locate the elan layout: {unrelated}"
+        );
+    }
+}
+
+/// The real tree: the rig the escape was found in is now in the pin-reaching set, through
+/// the rule rather than a special case.
+#[test]
+fn the_differential_rig_is_pin_reaching_by_the_derived_rule() {
+    let d = derive(&root());
+    // The rig the escape was found in, and the doctor's product locator: both build the path
+    // in pieces and carry no contiguous coordinate.
+    for path in [
+        "crates/fln-cli/tests/source_reference_differential.rs",
+        "crates/fln-cli/src/lib.rs",
+    ] {
+        let text = d
+            .surfaces
+            .get(path)
+            .unwrap_or_else(|| fixture_panic!("{path} is not a scanned surface"));
+        assert!(
+            !PIN_COORDINATES
+                .iter()
+                .any(|coordinate| code_only(text).contains(coordinate)),
+            "{path} now names a contiguous coordinate, so it no longer tests the two-piece rule"
+        );
+        assert!(
+            d.pin_reaching.contains(path),
+            "{path} escapes the pin-reach scan"
+        );
+    }
+}
+
+/// A terminal row resting on a surface whose ONLY route to the pin is a two-piece path
+/// reddens the join, just as a contiguous coordinate does.
+///
+/// Judged as a DIFFERENCE against the unplanted tree rather than from `baseline()`: the plant
+/// must add a finding naming its own row whatever else the real tree reports, so an unrelated
+/// red elsewhere in the population can neither mask this kill nor be mistaken for it.
+#[test]
+fn mutant_a_two_piece_locator_on_a_pinless_ci_surface_reddens() {
+    const PLANTED: &str = "fln-planted-two-piece";
+    let mut d = pinless_model();
+    let surface = d
+        .surfaces
+        .keys()
+        .find(|path| {
+            path.contains("/tests/")
+                && !d.pin_reaching.contains(*path)
+                && run_by_ci(&d, path)
+                && !run_by_ci_with_the_pin(&d, path)
+        })
+        .expect("a test surface CI runs without the pin that does not reach it yet")
+        .clone();
+    let row = TerminalRow {
+        bead: PLANTED.to_string(),
+        surfaces: [surface.clone()].into(),
+        scenarios: vec!["quality_gate".to_string()],
+        coarse: BTreeSet::new(),
+        fine: Vec::new(),
+    };
+    let names_the_plant = |findings: &[String]| {
+        findings
+            .iter()
+            .any(|finding| finding.starts_with("population-grew:") && finding.contains(PLANTED))
+    };
+
+    // Control: the same row on the unplanted surface is not a finding.
+    let mut control = pinless_model();
+    control.rows.push(row.clone());
+    assert!(
+        !names_the_plant(&judge(
+            &control,
+            UNEXECUTED_EVIDENCE_ALLOWANCE,
+            UNEXECUTED_EVIDENCE_CEILING,
+        )),
+        "{surface} is already a finding before the plant, so the plant proves nothing"
+    );
+
+    let planted = format!("{}\n{TWO_PIECE_LOCATOR}", d.surfaces[&surface]);
+    d.surfaces.insert(surface.clone(), planted);
+    d.pin_reaching = pin_reaching_surfaces(&d.surfaces, &d.excluded);
+    assert!(
+        d.pin_reaching.contains(&surface),
+        "the planted two-piece locator did not make {surface} pin-reaching"
+    );
+    d.rows.push(row);
+    let findings = judge(
+        &d,
+        UNEXECUTED_EVIDENCE_ALLOWANCE,
+        UNEXECUTED_EVIDENCE_CEILING,
+    );
+    assert!(
+        names_the_plant(&findings),
+        "a row on a surface that reaches the pin only through a two-piece path must redden; \
+         got {findings:?}"
+    );
+}
+
 /// A repair that is not accompanied by a shrink reddens: this is the direction a one-way
 /// membership check would miss entirely.
 #[test]
 fn mutant_a_row_leaving_the_population_without_a_shrink_reddens() {
-    let mut d = baseline();
+    let mut d = pinless_model();
+    let member = plant_pinless_member(&mut d);
     // It must be a row that is IN the population. The first draft removed `rows[0]`, which
     // is not, so nothing changed and the mutant survived a guard that was working correctly
     // — a control that perturbs the wrong thing scores a kill it did not earn.
-    let declared: BTreeSet<&str> = UNEXECUTED_EVIDENCE_ALLOWANCE.iter().copied().collect();
+    let declared: BTreeSet<&str> = [member].into();
     let index = d
         .rows
         .iter()
         .position(|row| declared.contains(row.bead.as_str()))
         .expect("the population is non-empty, so some row carries a declared bead");
     let dropped = d.rows.remove(index).bead;
-    let findings = judge(
-        &d,
-        UNEXECUTED_EVIDENCE_ALLOWANCE,
-        UNEXECUTED_EVIDENCE_CEILING,
-    );
+    let findings = judge(&d, &[member], 1);
     assert!(
         has(&findings, "population-shrank:"),
         "removing {dropped} must demand the declaration shrink; got {findings:?}"
@@ -3441,7 +4298,8 @@ fn mutant_a_row_leaving_the_population_without_a_shrink_reddens() {
 /// it.
 #[test]
 fn mutant_no_ci_job_reaches_the_workspace_suite() {
-    let mut d = baseline();
+    let mut d = pinless_model();
+    let member = plant_pinless_member(&mut d);
     d.check_sh_workspace = false;
     for job in &mut d.jobs {
         // This leaves the job and its other command shapes intact while removing every direct
@@ -3449,11 +4307,7 @@ fn mutant_no_ci_job_reaches_the_workspace_suite() {
         // exactly the workspace-suite reachability premise that the mutant names.
         job.body = job.body.replace("cargo test", "cargo planted-test");
     }
-    let findings = judge(
-        &d,
-        UNEXECUTED_EVIDENCE_ALLOWANCE,
-        UNEXECUTED_EVIDENCE_CEILING,
-    );
+    let findings = judge(&d, &[member], 1);
     assert!(
         has(&findings, "unrun:"),
         "severing every workspace-suite route must report every cited surface as one no CI job runs, against an \
@@ -3473,13 +4327,10 @@ fn mutant_no_ci_job_reaches_the_workspace_suite() {
 /// because a libtest filter matched nothing and exited 0.
 #[test]
 fn mutant_an_empty_pin_reaching_scope_refuses_instead_of_reporting_clean() {
-    let mut d = baseline();
+    let mut d = pinless_model();
+    let member = plant_pinless_member(&mut d);
     d.pin_reaching.clear();
-    let findings = judge(
-        &d,
-        UNEXECUTED_EVIDENCE_ALLOWANCE,
-        UNEXECUTED_EVIDENCE_CEILING,
-    );
+    let findings = judge(&d, &[member], 1);
     assert!(
         has(&findings, "scan:"),
         "an empty pin-reaching set is a broken scan and must refuse; got {findings:?}"
@@ -3876,11 +4727,11 @@ fn the_cargo_test_stem_is_still_an_identity() {
     let collisions: Vec<&(String, String)> = d
         .granularity_preconditions
         .iter()
-        .filter(|(_, reason)| reason.contains("shares its file stem"))
+        .filter(|(_, reason)| reason.contains("shares its package and file stem"))
         .collect();
     assert!(
         collisions.is_empty(),
-        "`cargo-test:<stem>` is keyed by file stem and these targets now share one, so the key \
+        "`cargo-test:<package>::<stem>` is keyed by package and file stem and these targets share one, so the key \
          has stopped being an identity: {collisions:?}"
     );
     assert!(
@@ -3890,7 +4741,7 @@ fn the_cargo_test_stem_is_still_an_identity() {
         d.targets.len()
     );
     assert!(
-        !d.targets.contains_key("mod"),
+        !d.targets.keys().any(|(_, stem)| stem == "mod"),
         "`mod` is back in the target map, so the scan is ingesting `tests/common/mod.rs` \
          modules again — that key denotes no cargo target and collides three ways"
     );
@@ -3987,6 +4838,90 @@ fn granularity_mutant_a_citation_naming_no_such_function_cannot_leave_the_popula
         .push("test:fln-conformance::kernel_replay::no_such_function".to_string());
     let findings = granularity_findings(&d);
     assert!(fires(&findings, "granularity-unbound"), "{findings:?}");
+}
+
+/// A real test in `admit/k_like.rs`, spelled as libtest runs it: `k_like::<fn>`.
+fn a_file_module_test(d: &Derivation) -> String {
+    d.target_tests[&("fln-checker".to_string(), "admit".to_string())]
+        .iter()
+        .find(|name| name.starts_with("k_like::"))
+        .unwrap_or_else(|| fixture_panic!("admit/k_like.rs declares no indexed test"))
+        .clone()
+}
+
+fn unbound_for(findings: &[String], citation: &str) -> bool {
+    findings
+        .iter()
+        .any(|finding| finding.starts_with("granularity-unbound") && finding.contains(citation))
+}
+
+/// The control for the file-module admission. The real `admit` target's `#[path]` children
+/// are derived, and a citation at the path libtest runs a child's test under binds.
+#[test]
+fn granularity_control_a_citation_into_a_path_submodule_is_bound() {
+    let mut d = derive(&root());
+    let modules = &d.target_modules[&("fln-checker".to_string(), "admit".to_string())];
+    assert_eq!(
+        modules.get("k_like").map(String::as_str),
+        Some("crates/fln-checker/tests/admit/k_like.rs"),
+        "{modules:?}"
+    );
+    let citation = format!("test:fln-checker::admit::{}", a_file_module_test(&d));
+    a_coarse_row(&mut d).fine.push(citation.clone());
+    let findings = granularity_findings(&d);
+    assert!(
+        !unbound_for(&findings, &citation),
+        "{citation} must resolve: {findings:?}"
+    );
+}
+
+/// The admission names functions, never modules: a citation into a real file module naming a
+/// function that module does not declare stays unbound.
+#[test]
+fn granularity_mutant_a_submodule_citation_naming_no_such_function_is_caught() {
+    let mut d = derive(&root());
+    let citation = "test:fln-checker::admit::k_like::no_such_function".to_string();
+    a_coarse_row(&mut d).fine.push(citation.clone());
+    let findings = granularity_findings(&d);
+    assert!(unbound_for(&findings, &citation), "{findings:?}");
+}
+
+/// The `#[ignore]` on a file module's test sits in the module's own file. A join that still
+/// looked in the target root would let an ignored function bind as a running one.
+#[test]
+fn granularity_mutant_a_submodule_citation_naming_an_ignored_function_is_caught() {
+    let mut d = derive(&root());
+    let function = a_file_module_test(&d);
+    let bare = function
+        .strip_prefix("k_like::")
+        .unwrap_or_else(|| fixture_panic!("{function} is not a k_like test"))
+        .to_string();
+    d.ignored
+        .insert(("crates/fln-checker/tests/admit/k_like.rs".to_string(), bare));
+    let citation = format!("test:fln-checker::admit::{function}");
+    a_coarse_row(&mut d).fine.push(citation.clone());
+    let findings = granularity_findings(&d);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("granularity-ignored") && f.contains(&citation)),
+        "{findings:?}"
+    );
+}
+
+/// Without the admission the citation is unbound again, so the control above passes because of
+/// the admission and not because the citation was always resolvable.
+#[test]
+fn granularity_mutant_dropping_the_file_module_admission_unbinds_the_citation_again() {
+    let mut d = derive(&root());
+    let citation = format!("test:fln-checker::admit::{}", a_file_module_test(&d));
+    d.target_modules.clear();
+    for names in d.target_tests.values_mut() {
+        names.retain(|name| !name.contains("::"));
+    }
+    a_coarse_row(&mut d).fine.push(citation.clone());
+    let findings = granularity_findings(&d);
+    assert!(unbound_for(&findings, &citation), "{findings:?}");
 }
 
 /// The control for the nested-workspace admission: `fln-epoch-lab` really is derived, so the
@@ -4484,7 +5419,7 @@ fn granularity_control_real_citations_resolve_and_force_their_own_shrink() {
     ] {
         let mut d = derive(&root());
         let citation = if path_of {
-            let function = d.target_tests[target]
+            let function = d.target_tests[&(package.to_string(), target.to_string())]
                 .iter()
                 .next()
                 .expect("the target declares tests")

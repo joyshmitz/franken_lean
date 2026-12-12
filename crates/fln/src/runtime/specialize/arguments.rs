@@ -1,0 +1,402 @@
+//! Specialize static arguments at their actual positions in a lambda telescope.
+//!
+//! Retained values are parameters, not constants to substitute or cache. Static
+//! selection preserves strict let stages and never evaluates an initializer or
+//! a call that computes a function.
+//! The generated declarations are private compiler inputs, not logical facts.
+use super::*;
+
+mod factories;
+
+pub(super) type InstanceKey = (Name, Vec<Level>, Vec<(usize, Expr)>);
+
+struct RetainedBinder {
+    type_name: Name,
+    type_domain: Expr,
+    type_info: BinderInfo,
+    value_name: Name,
+    value_domain: Expr,
+    value_info: BinderInfo,
+}
+
+/// Type and value telescopes differ once a strict initializer occurs between
+/// application stages. Keep the value-only binders in source order; the type
+/// telescope must never gain a runtime let or have its de Bruijn indices lifted.
+enum Retained {
+    Parameter(RetainedBinder),
+    StrictLet {
+        name: Name,
+        type_: Expr,
+        value: Expr,
+        non_dep: bool,
+    },
+}
+
+struct PreparedArguments {
+    type_: Expr,
+    value: Expr,
+    static_arguments: Vec<(usize, Expr)>,
+    runtime_arguments: Vec<Expr>,
+}
+
+impl Preparation<'_> {
+    /// A runtime callback with a type parameter cannot use a single ground ABI.
+    /// Classify its admitted telescope without evaluating the supplied value.
+    pub(in crate::runtime) fn polymorphic_callback_type(
+        &mut self,
+        input: &Expr,
+    ) -> Result<bool, IngressError> {
+        let mut type_ = self.type_head(input)?;
+        let mut depth = 0usize;
+        loop {
+            self.tick()?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = type_.node()
+            else {
+                return Ok(false);
+            };
+            depth = depth.saturating_add(1);
+            self.producer_depth(depth)?;
+            if self.type_parameter(binder_type)? {
+                return Ok(true);
+            }
+            type_ = self.type_head(body)?;
+        }
+    }
+
+    fn specialize_arguments(
+        &mut self,
+        initial_type: Expr,
+        initial_value: Expr,
+        args: &[Expr],
+    ) -> Result<PreparedArguments, IngressError> {
+        if args.len() > self.limits.max_application_args {
+            return Err(IngressError::ResourceLimit {
+                resource: IngressResource::ApplicationArguments,
+                limit: self.limits.max_application_args,
+                observed: args.len(),
+            });
+        }
+        let mut type_ = initial_type.clone();
+        let mut value = initial_value.clone();
+        let mut retained = Vec::new();
+        let mut static_arguments = Vec::new();
+        let mut last_static = None;
+        for (index, argument) in args.iter().enumerate() {
+            self.tick()?;
+            let normal = self.type_head(&type_)?;
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = normal.node()
+            else {
+                break;
+            };
+            // Recover literal callback stages without executing, substituting,
+            // duplicating, or dropping their strict initializers. Closed static
+            // arguments can be substituted under these value-only binders;
+            // ordinary runtime arguments stay outside the specialization key.
+            loop {
+                value = self.static_head(&value)?;
+                let ExprNode::LetE {
+                    decl_name,
+                    type_,
+                    value: initializer,
+                    body,
+                    non_dep,
+                } = value.node()
+                else {
+                    break;
+                };
+                self.tick()?;
+                // `let callback := initializer; callback` is the initializer
+                // itself, including all of its strict work. Removing only the
+                // administrative return slot exposes a literal polymorphic
+                // callback without substituting or evaluating its initializer.
+                // Its expression already lives outside the removed let scope.
+                let mut returned = body;
+                while let ExprNode::MData { expr, .. } = returned.node() {
+                    self.tick()?;
+                    returned = expr;
+                }
+                if matches!(returned.node(), ExprNode::BVar { idx: 0 }) {
+                    value = initializer.clone();
+                    continue;
+                }
+                reserve(&mut retained, self.limits.max_context_depth)?;
+                retained.push(Retained::StrictLet {
+                    name: decl_name.clone(),
+                    type_: type_.clone(),
+                    value: initializer.clone(),
+                    non_dep: *non_dep,
+                });
+                value = body.clone();
+            }
+            // A computed function result still is not a syntactic telescope.
+            // Speculatively collected lets are discarded unless a later static
+            // argument is selected, leaving the original body unchanged.
+            let ExprNode::Lam {
+                binder_name: value_name,
+                binder_type: value_domain,
+                body: value_body,
+                binder_info: value_info,
+            } = value.node()
+            else {
+                break;
+            };
+            // A dictionary or callback indexed by an earlier retained value
+            // is not a global specialization, even for a literal argument.
+            // A type-valued motive can mention that value only in domains
+            // which disappear under the checked representation erasure (for
+            // example `fuel -> x < fuel -> Type`). Its represented domain must
+            // be completely closed before a concrete motive may cross those
+            // retained binders. Runtime arguments keep their original slots.
+            let proposition = self.erased_proposition_argument(binder_type)?;
+            let is_proposition = proposition.is_some();
+            let type_argument = !is_proposition && self.type_parameter(binder_type)?;
+            let runtime_type = if type_argument {
+                Some(if closed(argument) {
+                    argument.clone()
+                } else {
+                    self.erase_type_argument(argument, &[])?
+                })
+            } else {
+                None
+            };
+            let independent_domain = !binder_type.has_loose_bvars()
+                || (runtime_type.as_ref().is_some_and(closed)
+                    && closed(&self.erase_runtime_type(binder_type)?));
+            let selected = if is_proposition {
+                proposition
+            } else if !independent_domain {
+                None
+            } else if let Some(type_) = runtime_type {
+                closed(&type_).then_some(type_)
+            } else if closed(argument)
+                && (*binder_info == BinderInfo::InstImplicit
+                    || self.polymorphic_callback_type(binder_type)?)
+            {
+                // Explicit polymorphic callbacks need the same private static
+                // substitution as dictionaries. Only an independently closed,
+                // inert value may enter a global body; computed producers and
+                // captured runtime locals keep their original strict slots.
+                self.instance_factory_value(argument)?
+            } else {
+                None
+            };
+            if let Some(selected) = selected {
+                let next_type = self.substitution(body, &selected)?;
+                let next_value = self.substitution(value_body, &selected)?;
+                reserve(&mut static_arguments, self.limits.max_application_args)?;
+                // Hidden-type arguments use their verified closed form, never
+                // context-relative receiver indices in a global key. Ordinary
+                // dictionaries and callbacks retain their original cache identity.
+                static_arguments.push((
+                    index,
+                    if is_proposition || type_argument {
+                        selected
+                    } else {
+                        argument.clone()
+                    },
+                ));
+                type_ = next_type;
+                value = next_value;
+                // Trailing runtime arguments must not change the cached body.
+                // Remember the exact boundary after the last erased argument;
+                // a partial and a saturated use then share one specialization.
+                last_static = Some((type_.clone(), value.clone(), retained.len()));
+            } else {
+                reserve(&mut retained, self.limits.max_context_depth)?;
+                retained.push(Retained::Parameter(RetainedBinder {
+                    type_name: binder_name.clone(),
+                    type_domain: binder_type.clone(),
+                    type_info: *binder_info,
+                    value_name: value_name.clone(),
+                    value_domain: value_domain.clone(),
+                    value_info: *value_info,
+                }));
+                type_ = body.clone();
+                value = value_body.clone();
+            }
+        }
+        let (type_, value) = if let Some((mut type_, mut value, count)) = last_static {
+            retained.truncate(count);
+            for binder in retained.into_iter().rev() {
+                self.tick()?;
+                match binder {
+                    Retained::Parameter(binder) => {
+                        type_ = Expr::forall_e(
+                            binder.type_name,
+                            binder.type_domain,
+                            type_,
+                            binder.type_info,
+                        );
+                        value = Expr::lam(
+                            binder.value_name,
+                            binder.value_domain,
+                            value,
+                            binder.value_info,
+                        );
+                    }
+                    Retained::StrictLet {
+                        name,
+                        type_,
+                        value: initializer,
+                        non_dep,
+                    } => {
+                        value = Expr::let_e(name, type_, initializer, value, non_dep);
+                    }
+                }
+            }
+            (type_, value)
+        } else {
+            (initial_type, initial_value)
+        };
+        let mut runtime_arguments = Vec::new();
+        let mut selected = static_arguments.iter().peekable();
+        for (index, argument) in args.iter().enumerate() {
+            self.tick()?;
+            if selected
+                .peek()
+                .is_some_and(|(position, _)| *position == index)
+            {
+                selected.next();
+            } else {
+                reserve(&mut runtime_arguments, self.limits.max_application_args)?;
+                runtime_arguments.push(argument.clone());
+            }
+        }
+        Ok(PreparedArguments {
+            type_,
+            value,
+            static_arguments,
+            runtime_arguments,
+        })
+    }
+
+    /// Specialize closed types, dictionaries and polymorphic callbacks at
+    /// their actual positions. Static positions and original inert callback
+    /// syntax identify the cache; retained runtime values never enter its key.
+    pub(in crate::runtime) fn specialize_call(
+        &mut self,
+        head: &Expr,
+        args: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        if let Some(replacement) = self.implemented_by_call(head, args)? {
+            return Ok(Some(replacement));
+        }
+        if let Some(fold) = self.imported_nat_recursion(head, args)? {
+            return Ok(Some(fold));
+        }
+        if let Some(fold) = self.imported_list_recursion(head, args)? {
+            return Ok(Some(fold));
+        }
+        let ExprNode::Const {
+            name: original,
+            levels,
+        } = head.node()
+        else {
+            return Ok(None);
+        };
+        let Some(mut definition) = self.executable_definition(original)? else {
+            return Ok(None);
+        };
+        if definition.base.level_params.len() != levels.len()
+            || levels.iter().any(|l| l.has_mvar() || l.has_param())
+        {
+            return Ok(None);
+        }
+        let type_ = self.universe_instance(
+            &definition.base.type_,
+            &definition.base.level_params,
+            levels,
+        )?;
+        let value =
+            self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
+        let canonical = if args.first().is_some_and(closed)
+            && self.phantom_first_type_parameter(&definition, levels, &type_, &value)?
+        {
+            let mut canonical = Vec::new();
+            for (index, argument) in args.iter().enumerate() {
+                self.tick()?;
+                reserve(&mut canonical, self.limits.max_application_args)?;
+                canonical.push(if index == 0 {
+                    Expr::const_(name("Nat"), vec![])
+                } else {
+                    argument.clone()
+                });
+            }
+            Some(canonical)
+        } else {
+            None
+        };
+        // Use the same representative in the body, telescope and cache key.
+        // Runtime arguments retain their exact original values and positions.
+        let prepared =
+            self.specialize_arguments(type_, value, canonical.as_deref().unwrap_or(args))?;
+        // An earlier universe or dictionary specialization can still contain
+        // an open motive, exposed later by a checked local type binding. Allow
+        // another specialization only when a new static argument is removed.
+        // Canonical definitions have no universes left, so this gate also
+        // prevents a private entry from repeatedly specializing an unchanged
+        // telescope. Each such step strictly removes a supplied binder.
+        if prepared.static_arguments.is_empty() && levels.is_empty() {
+            return Ok(None);
+        }
+        let key = (
+            definition.base.name.clone(),
+            levels.clone(),
+            prepared.static_arguments,
+        );
+        let name = if let Some(name) = self.specializations.instances.get(&key) {
+            name.clone()
+        } else {
+            let count = self.specializations.definitions.len();
+            if count >= self.limits.fir.max_functions {
+                return Err(IngressError::ResourceLimit {
+                    resource: IngressResource::ProgramTables,
+                    limit: self.limits.fir.max_functions,
+                    observed: count.saturating_add(1),
+                });
+            }
+            let serial =
+                u64::try_from(count).map_err(|_| unsupported("specialization identity"))?;
+            let name = Name::num(
+                Name::from_components(["_fln_runtime_specialization"]),
+                serial,
+            );
+            if self.environment.contains(&name) {
+                return Err(unsupported("runtime specialization name collision"));
+            }
+            definition.base.name = name.clone();
+            definition.base.level_params.clear();
+            definition.base.type_ = prepared.type_;
+            definition.value = prepared.value;
+            definition.all.clear();
+            self.specializations.instances.try_reserve(1).map_err(|_| {
+                IngressError::AllocationFailure {
+                    resource: IngressResource::ProgramTables,
+                    requested: count.saturating_add(1),
+                }
+            })?;
+            self.specializations.instances.insert(key, name.clone());
+            self.specializations
+                .definitions
+                .insert(name.clone(), definition);
+            name
+        };
+        Ok(Some(application(
+            Expr::const_(name, vec![]),
+            prepared.runtime_arguments,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod aliases;

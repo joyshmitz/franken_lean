@@ -196,6 +196,7 @@ crate fln-olean      rank=5  kind=ordinary
 crate fln-kernel     rank=6  kind=ordinary
 crate fln-checker    rank=6  kind=ordinary
 crate fln-syntax     rank=7  kind=ordinary
+crate fln-admission  rank=7  kind=ordinary
 crate fln-parse      rank=8  kind=ordinary
 crate fln-mid        rank=8  kind=ordinary
 crate fln-elab       rank=9  kind=ordinary
@@ -231,13 +232,13 @@ suite-dep asupersync
 
 pub const EMPTY_LEDGER: &str = "schema fln-unsafe-ledger/1\n";
 
-pub const TOOLCHAIN_PIN: &str = "[toolchain]\nchannel = \"nightly-2026-07-13\"\n";
+pub const TOOLCHAIN_PIN: &str = "[toolchain]\nchannel = \"nightly-2026-12-11\"\n";
 
 pub const SUITE_LOCK_FIXTURE: &str = "\
 schema fln-suite-lock/1
-rust-nightly nightly-2026-07-13
-rust-release 1.99.0-nightly
-rust-commit 77cf889bc178ddb44d6a1c78e5a820b5abb31d8d
+rust-nightly nightly-2026-12-11
+rust-release 1.102.0-nightly
+rust-commit e25a27c333ec51e8c440bb867f8f2995dcca69c3
 target x86_64-unknown-linux-gnu
 suite asupersync commit=e464a484cb65c1a55be0d9c925e6e9c20318edcb path=/dp/asupersync
 crate asupersync repo=asupersync
@@ -265,6 +266,19 @@ pub const OLEAN_ILEAN_FORMAT_FIXTURE: &str =
     include_str!("../../../../contracts/OLEAN_ILEAN_FORMAT.txt");
 pub const EXTERN_BUILTIN_ENVIRONMENT_FIXTURE: &str =
     include_str!("../../../../contracts/EXTERN_BUILTIN_ENVIRONMENT.txt");
+
+/// The independent checker's reading-path guard and its probe, as the repository
+/// has them. FLN-STRUCT-042 requires both wherever `fln-checker` exists, so the
+/// baseline carries the real text, and a seeded test plants its violation by
+/// editing or dropping that text.
+pub const CHECKER_READING_GUARD_FILE: &str =
+    "crates/fln-conformance/tests/checker_reader_closure.rs";
+pub const CHECKER_READING_GUARD_FIXTURE: &str =
+    include_str!("../../../../crates/fln-conformance/tests/checker_reader_closure.rs");
+pub const CHECKER_READING_PROBE_FILE: &str =
+    "crates/fln-conformance/src/bin/checker-reader-probe.rs";
+pub const CHECKER_READING_PROBE_FIXTURE: &str =
+    include_str!("../../../../crates/fln-conformance/src/bin/checker-reader-probe.rs");
 
 fn fixture_hash_fields(domain: &str, fields: &[&[u8]]) -> u64 {
     let mut state = 0xcbf2_9ce4_8422_2325_u64;
@@ -364,7 +378,7 @@ pub fn olean_ilean_format_fixture(target_count: usize) -> String {
 
 /// The crates every base fixture materializes (name, is-boundary) — must stay in
 /// lockstep with BASE_GRAPH and base().
-pub const FIXTURE_CRATES: [(&str, bool); 33] = [
+pub const FIXTURE_CRATES: [(&str, bool); 34] = [
     ("fln-core", false),
     ("fln-hash", false),
     ("fln-bignum", false),
@@ -378,6 +392,7 @@ pub const FIXTURE_CRATES: [(&str, bool); 33] = [
     ("fln-kernel", false),
     ("fln-checker", false),
     ("fln-syntax", false),
+    ("fln-admission", false),
     ("fln-parse", false),
     ("fln-mid", false),
     ("fln-elab", false),
@@ -505,6 +520,8 @@ pub fn base(ws: &TempWs) {
         ws.write(&format!("crates/{name}/Cargo.toml"), &manifest(name, &[]));
         ws.write(&format!("crates/{name}/src/lib.rs"), lib_rs(boundary));
     }
+    ws.write(CHECKER_READING_GUARD_FILE, CHECKER_READING_GUARD_FIXTURE);
+    ws.write(CHECKER_READING_PROBE_FILE, CHECKER_READING_PROBE_FIXTURE);
 }
 
 pub fn codes(outcome: &RunOutcome) -> Vec<&'static str> {

@@ -3,13 +3,18 @@
 //! Models defeq constraints, typing obligations, typeclass synthesis goals,
 //! and delayed assignments with deterministic, targeted wake-up on assignment.
 
+mod dependencies;
 pub mod unify;
 
-use self::unify::{UnificationBudget, UnificationError, UnificationReport};
+use self::unify::{
+    DelayedConstraint, TypingConstraint, UnificationBudget, UnificationError, UnificationReport,
+};
+use crate::lctx::LocalContext;
 use crate::mvar::{AssignmentJustification, MetavarError, MetavarStore};
 use crate::txn::ElabTxn;
 use fln_core::expr::{Expr, FVarId, MVarId};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Unique identifier for a postponed constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,40 +47,17 @@ impl ConstraintKind {
     /// delayed-assignment targets are outputs, not blockers on themselves;
     /// their declared types and local contexts are inputs.
     pub fn dependencies(&self, store: &MetavarStore) -> HashSet<MVarId> {
-        let mut reads = HashSet::new();
-        let target = match self {
-            Self::DefEq { lhs, rhs } => {
-                reads.extend(store.collect_mvars(lhs));
-                reads.extend(store.collect_mvars(rhs));
-                None
-            }
-            Self::HasType {
-                expr,
-                expected_type,
-            } => {
-                reads.extend(store.collect_mvars(expr));
-                reads.extend(store.collect_mvars(expected_type));
-                None
-            }
-            Self::SynthInstance { class, mvar } => {
-                reads.extend(store.collect_mvars(class));
-                Some(mvar)
-            }
-            Self::DelayedAssign { mvar, val, .. } => {
-                reads.extend(store.collect_mvars(val));
-                Some(mvar)
-            }
-        };
-        if let Some(decl) = target.and_then(|id| store.get_decl(id)) {
-            reads.extend(store.collect_mvars(&decl.type_));
-            for local in decl.lctx.decls() {
-                reads.extend(store.collect_mvars(&local.type_));
-                if let Some(value) = &local.value {
-                    reads.extend(store.collect_mvars(value));
-                }
-            }
-        }
-        reads
+        dependencies::reads(self, store, None, &HashSet::new())
+    }
+
+    /// Include the retained telescope and transitive metavariable type/context
+    /// edges. Synthesis and delayed targets remain outputs, not self-blockers.
+    pub fn dependencies_in_context(
+        &self,
+        store: &MetavarStore,
+        locals: &LocalContext,
+    ) -> HashSet<MVarId> {
+        dependencies::reads(self, store, Some(locals), &HashSet::new())
     }
 }
 
@@ -85,6 +67,28 @@ pub struct Constraint {
     pub kind: ConstraintKind,
     pub reads_mvars: HashSet<MVarId>,
     pub depth: u32,
+    /// The lexical scope at suspension, including an explicitly empty scope.
+    /// Raw queue producers may leave this absent to request the resumer's
+    /// context; `ElabTxn::postpone` always captures it. Sharing the immutable
+    /// snapshot keeps queue/transaction forks from copying its declarations.
+    pub local_context: Option<Arc<LocalContext>>,
+    /// Conservative dynamic-read marker: when `true`, the obligation's dynamic
+    /// read set could not be bounded statically, so any metavariable assignment
+    /// wakes it and `take_ready` holds it until its reads are narrowed.
+    pub reads_unknown: bool,
+}
+
+impl Constraint {
+    /// Inputs include the saved context: K1 checks its dependent local types
+    /// and let values even when the obligation's terms themselves are ground.
+    pub fn dependencies(&self, store: &MetavarStore) -> HashSet<MVarId> {
+        dependencies::reads(
+            &self.kind,
+            store,
+            self.local_context.as_deref(),
+            &HashSet::new(),
+        )
+    }
 }
 
 /// Hash maps are lookup indexes only: every returned batch is ordered by the
@@ -94,6 +98,7 @@ pub struct ConstraintQueue {
     next_id: u64,
     constraints: HashMap<ConstraintId, Constraint>,
     mvar_to_constraints: HashMap<MVarId, HashSet<ConstraintId>>,
+    unknown_reader_constraints: BTreeSet<ConstraintId>,
 }
 
 impl ConstraintQueue {
@@ -109,6 +114,9 @@ impl ConstraintQueue {
     pub fn constraints(&self) -> &HashMap<ConstraintId, Constraint> {
         &self.constraints
     }
+    pub fn unknown_reader_count(&self) -> usize {
+        self.unknown_reader_constraints.len()
+    }
 
     /// Enqueue with an explicit observed-read signature. Use `enqueue_inferred`
     /// when the obligation's terms are the complete signature.
@@ -118,6 +126,28 @@ impl ConstraintQueue {
         reads_mvars: HashSet<MVarId>,
         depth: u32,
     ) -> ConstraintId {
+        self.enqueue_with_context(kind, reads_mvars, depth, None, false)
+    }
+
+    /// Enqueue an obligation whose dynamic read set is conservatively unknown:
+    /// any subsequent metavariable assignment will wake it.
+    pub fn enqueue_conservative(
+        &mut self,
+        kind: ConstraintKind,
+        reads_mvars: HashSet<MVarId>,
+        depth: u32,
+    ) -> ConstraintId {
+        self.enqueue_with_context(kind, reads_mvars, depth, None, true)
+    }
+
+    fn enqueue_with_context(
+        &mut self,
+        kind: ConstraintKind,
+        reads_mvars: HashSet<MVarId>,
+        depth: u32,
+        local_context: Option<Arc<LocalContext>>,
+        reads_unknown: bool,
+    ) -> ConstraintId {
         let id = ConstraintId(self.next_id);
         self.next_id += 1;
         for mvar in &reads_mvars {
@@ -126,6 +156,9 @@ impl ConstraintQueue {
                 .or_default()
                 .insert(id);
         }
+        if reads_unknown {
+            self.unknown_reader_constraints.insert(id);
+        }
         self.constraints.insert(
             id,
             Constraint {
@@ -133,6 +166,8 @@ impl ConstraintQueue {
                 kind,
                 reads_mvars,
                 depth,
+                local_context,
+                reads_unknown,
             },
         );
         id
@@ -148,8 +183,62 @@ impl ConstraintQueue {
         self.enqueue(kind, reads, depth)
     }
 
-    /// Update observed reads without changing identity or scheduling priority.
-    /// Missing IDs leave the queue unchanged.
+    /// Suspend under an immutable lexical snapshot. Wake-ups carry this same
+    /// scope, independently of later entry into or exit from sibling binders.
+    pub fn enqueue_scoped(
+        &mut self,
+        kind: ConstraintKind,
+        store: &MetavarStore,
+        locals: &LocalContext,
+        depth: u32,
+    ) -> ConstraintId {
+        let local_context = Some(Arc::new(locals.clone()));
+        let row = Constraint {
+            id: ConstraintId(self.next_id),
+            kind,
+            reads_mvars: HashSet::new(),
+            depth,
+            local_context,
+            reads_unknown: false,
+        };
+        let reads = row.dependencies(store);
+        self.enqueue_with_context(row.kind, reads, depth, row.local_context, false)
+    }
+
+    /// Suspend under an immutable lexical snapshot while marking dynamic reads
+    /// conservatively unknown so any metavariable assignment wakes the row.
+    pub fn enqueue_conservative_scoped(
+        &mut self,
+        kind: ConstraintKind,
+        store: &MetavarStore,
+        locals: &LocalContext,
+        depth: u32,
+    ) -> ConstraintId {
+        let local_context = Some(Arc::new(locals.clone()));
+        let row = Constraint {
+            id: ConstraintId(self.next_id),
+            kind,
+            reads_mvars: HashSet::new(),
+            depth,
+            local_context,
+            reads_unknown: true,
+        };
+        let reads = row.dependencies(store);
+        self.enqueue_with_context(row.kind, reads, depth, row.local_context, true)
+    }
+
+    /// Mark an existing queued obligation as conservatively reading unknown metavariables.
+    pub fn mark_reads_unknown(&mut self, id: ConstraintId) -> bool {
+        let Some(row) = self.constraints.get_mut(&id) else {
+            return false;
+        };
+        row.reads_unknown = true;
+        self.unknown_reader_constraints.insert(id);
+        true
+    }
+
+    /// Update observed reads without changing identity or scheduling priority,
+    /// clearing any conservative `reads_unknown` marker. Missing IDs leave the queue unchanged.
     pub fn update_reads(&mut self, id: ConstraintId, reads: HashSet<MVarId>) -> bool {
         let Some(mut constraint) = self.remove(&id) else {
             return false;
@@ -161,6 +250,7 @@ impl ConstraintQueue {
                 .insert(id);
         }
         constraint.reads_mvars = reads;
+        constraint.reads_unknown = false;
         self.constraints.insert(id, constraint);
         true
     }
@@ -189,20 +279,25 @@ impl ConstraintQueue {
         mvars: impl IntoIterator<Item = &'a MVarId>,
     ) -> Vec<Constraint> {
         let mut ids = BTreeSet::new();
+        let mut any_mvar = false;
         for mvar in mvars {
+            any_mvar = true;
             if let Some(readers) = self.mvar_to_constraints.get(mvar) {
                 ids.extend(readers.iter().copied());
             }
         }
+        if any_mvar {
+            ids.extend(self.unknown_reader_constraints.iter().copied());
+        }
         ids.into_iter().filter_map(|id| self.remove(&id)).collect()
     }
 
-    /// Extract obligations with no unresolved inputs; this does not decide them.
+    /// Extract obligations with no unresolved inputs and known read sets; this does not decide them.
     pub fn take_ready(&mut self) -> Vec<Constraint> {
         let ids: BTreeSet<_> = self
             .constraints
             .values()
-            .filter(|row| row.reads_mvars.is_empty())
+            .filter(|row| row.reads_mvars.is_empty() && !row.reads_unknown)
             .map(|row| row.id)
             .collect();
         ids.into_iter().filter_map(|id| self.remove(&id)).collect()
@@ -210,6 +305,7 @@ impl ConstraintQueue {
 
     pub fn remove(&mut self, id: &ConstraintId) -> Option<Constraint> {
         let constraint = self.constraints.remove(id)?;
+        self.unknown_reader_constraints.remove(id);
         for mvar in &constraint.reads_mvars {
             let empty = self.mvar_to_constraints.get_mut(mvar).is_some_and(|set| {
                 set.remove(id);
@@ -227,7 +323,12 @@ impl ConstraintQueue {
 #[derive(Debug)]
 pub enum ConstraintSolveError {
     Missing(ConstraintId),
+    /// Detached input must not replace a row still owned by the queue.
+    AlreadyQueued(ConstraintId),
+    /// A detached batch contains two competing versions of the same identity.
+    DuplicateResumption(ConstraintId),
     NotDefEq(ConstraintId),
+    UnsupportedKind(ConstraintId),
     Depth {
         id: ConstraintId,
         observed: u32,
@@ -240,11 +341,22 @@ impl std::fmt::Display for ConstraintSolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Missing(id) => write!(f, "constraint {} is not queued", id.0),
+            Self::AlreadyQueued(id) => write!(f, "constraint {} is already queued", id.0),
+            Self::DuplicateResumption(id) => {
+                write!(f, "constraint {} occurs twice in a resumed batch", id.0)
+            }
             Self::NotDefEq(id) => write!(
                 f,
                 "constraint {} is not a definitional-equality obligation",
                 id.0
             ),
+            Self::UnsupportedKind(id) => {
+                write!(
+                    f,
+                    "constraint {} is not owned by the native equation solver",
+                    id.0
+                )
+            }
             Self::Depth {
                 id,
                 observed,
@@ -258,13 +370,90 @@ impl std::error::Error for ConstraintSolveError {}
 
 #[derive(Debug)]
 pub struct ConstraintSolveReport {
-    /// Only the selected, solved DefEq rows, in stable order.
+    /// Only selected, discharged rows, in stable order. A checked HasType row
+    /// does not solve its value's residual holes; those remain in the report.
     pub solved: Vec<ConstraintId>,
     /// Awakened rows here still require processing; they are not counted solved.
     pub unification: UnificationReport,
 }
 
 impl ElabTxn {
+    /// Execute rows detached by `assign_mvar`, `take_ready`, or an earlier
+    /// solver report, keeping their original identities and lexical scopes.
+    /// This is the same native solver, not a second scheduler or a proof path.
+    ///
+    /// The caller retains the borrowed rows on failure; no restored rows,
+    /// assignments or wake-ups are published. On success only the selected
+    /// rows are discharged, and further wake-ups are returned for the next
+    /// explicit batch. No fresh constraint IDs are allocated. IDs must have
+    /// been issued by this queue, must be unique, and must not still be queued.
+    pub fn resume_constraints_with(
+        &mut self,
+        rows: &[Constraint],
+        budget: UnificationBudget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ConstraintSolveReport, ConstraintSolveError> {
+        let cancelled_error = || ConstraintSolveError::Unification(UnificationError::Cancelled);
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        let mut copied = rows.len();
+        let mut selected = BTreeSet::new();
+        for row in rows {
+            if cancelled() {
+                return Err(cancelled_error());
+            }
+            copied = copied
+                .saturating_add(row.reads_mvars.len())
+                .saturating_add(row.local_context.as_deref().map_or(0, LocalContext::len));
+            if copied > budget.max_visited_nodes {
+                return Err(ConstraintSolveError::Unification(
+                    UnificationError::NodeLimit {
+                        limit: budget.max_visited_nodes,
+                    },
+                ));
+            }
+            if row.id.0 >= self.constraints.next_id {
+                return Err(ConstraintSolveError::Missing(row.id));
+            }
+            if !selected.insert(row.id) {
+                return Err(ConstraintSolveError::DuplicateResumption(row.id));
+            }
+            if self.constraints.constraints.contains_key(&row.id) {
+                return Err(ConstraintSolveError::AlreadyQueued(row.id));
+            }
+        }
+        let mut trial = self.clone();
+        for row in rows {
+            for mvar in &row.reads_mvars {
+                if cancelled() {
+                    return Err(cancelled_error());
+                }
+                trial
+                    .constraints
+                    .mvar_to_constraints
+                    .entry(mvar.clone())
+                    .or_default()
+                    .insert(row.id);
+            }
+            if row.reads_unknown {
+                trial.constraints.unknown_reader_constraints.insert(row.id);
+            }
+            trial.constraints.constraints.insert(row.id, row.clone());
+        }
+        let ids: Vec<_> = selected.into_iter().collect();
+        let result = trial.solve_constraints_with(&ids, budget, cancelled);
+        self.budget.heartbeats_consumed = trial.budget.heartbeats_consumed;
+        let report = result?;
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        self.mvars = trial.mvars;
+        self.universes = trial.universes;
+        self.constraints = trial.constraints;
+        Ok(report)
+    }
+
     /// Solve selected queued DefEq obligations as one atomic batch. Callers may
     /// pass IDs in any order or repeat them. Missing, non-DefEq or deeper rows
     /// refuse the selection before mutation. A later solver nonanswer preserves
@@ -274,6 +463,33 @@ impl ElabTxn {
         ids: &[ConstraintId],
         budget: UnificationBudget,
         cancelled: &dyn Fn() -> bool,
+    ) -> Result<ConstraintSolveReport, ConstraintSolveError> {
+        self.solve_selected_constraints_with(ids, budget, cancelled, true)
+    }
+
+    /// Solve a mixed DefEq/HasType/DelayedAssign batch with one shared budget
+    /// and one atomic publication. Typing rows generate necessary equations, then K1 checks
+    /// each original term under its local context and typed residual holes.
+    /// SynthInstance remains Synod's responsibility, not a unifier verdict.
+    /// Delayed rows assign only their designated target; their explicit
+    /// arguments must be distinct, in-scope parameter locals, not local lets.
+    /// Each scoped row uses its suspension context, not the caller's current
+    /// binders. Explicitly unscoped raw queue rows use the caller's context.
+    pub fn solve_constraints_with(
+        &mut self,
+        ids: &[ConstraintId],
+        budget: UnificationBudget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ConstraintSolveReport, ConstraintSolveError> {
+        self.solve_selected_constraints_with(ids, budget, cancelled, false)
+    }
+
+    fn solve_selected_constraints_with(
+        &mut self,
+        ids: &[ConstraintId],
+        budget: UnificationBudget,
+        cancelled: &dyn Fn() -> bool,
+        defeq_only: bool,
     ) -> Result<ConstraintSolveReport, ConstraintSolveError> {
         if cancelled() {
             return Err(ConstraintSolveError::Unification(
@@ -289,6 +505,10 @@ impl ElabTxn {
         }
         let selected: BTreeSet<_> = ids.iter().copied().collect();
         let mut equations = Vec::new();
+        let mut typings = Vec::new();
+        let mut delayed = Vec::new();
+        let mut delayed_arguments = 0usize;
+        let mut context_nodes = 0usize;
         for id in &selected {
             if cancelled() {
                 return Err(ConstraintSolveError::Unification(
@@ -307,16 +527,59 @@ impl ElabTxn {
                     allowed: budget.max_metavar_depth,
                 });
             }
-            let ConstraintKind::DefEq { lhs, rhs } = &row.kind else {
+            if defeq_only && !matches!(row.kind, ConstraintKind::DefEq { .. }) {
                 return Err(ConstraintSolveError::NotDefEq(*id));
-            };
-            equations.push((lhs.clone(), rhs.clone()));
+            }
+            let locals = row.local_context.as_deref().unwrap_or(&self.lctx);
+            context_nodes = context_nodes.saturating_add(locals.len());
+            if context_nodes > budget.max_visited_nodes {
+                return Err(ConstraintSolveError::Unification(
+                    UnificationError::NodeLimit {
+                        limit: budget.max_visited_nodes,
+                    },
+                ));
+            }
+            match &row.kind {
+                ConstraintKind::DefEq { lhs, rhs } => {
+                    equations.push((lhs.clone(), rhs.clone(), locals.clone()));
+                }
+                ConstraintKind::HasType {
+                    expr,
+                    expected_type,
+                } => typings.push(TypingConstraint {
+                    id: *id,
+                    expr: expr.clone(),
+                    expected_type: expected_type.clone(),
+                    depth: row.depth,
+                    locals: locals.clone(),
+                }),
+                ConstraintKind::DelayedAssign { mvar, fvars, val } => {
+                    delayed_arguments = delayed_arguments.saturating_add(fvars.len());
+                    if delayed_arguments > budget.max_visited_nodes {
+                        return Err(ConstraintSolveError::Unification(
+                            UnificationError::NodeLimit {
+                                limit: budget.max_visited_nodes,
+                            },
+                        ));
+                    }
+                    delayed.push(DelayedConstraint {
+                        id: *id,
+                        mvar: mvar.clone(),
+                        fvars: fvars.clone(),
+                        val: val.clone(),
+                        depth: row.depth,
+                        locals: locals.clone(),
+                    });
+                }
+                _ => return Err(ConstraintSolveError::UnsupportedKind(*id)),
+            }
         }
         let mut trial = self.clone();
         for id in &selected {
             trial.constraints.remove(id);
         }
-        let result = trial.unify_many_with(&equations, budget, cancelled);
+        let result =
+            trial.unify_obligations_with(&equations, &typings, &delayed, budget, cancelled);
         self.budget.heartbeats_consumed = trial.budget.heartbeats_consumed;
         let unification = result.map_err(ConstraintSolveError::Unification)?;
         if cancelled() {
@@ -336,12 +599,16 @@ impl ElabTxn {
 
 #[cfg(test)]
 mod tests {
+    use super::unify::UnificationDeferred;
     use super::*;
     use crate::lctx::LocalContext;
     use crate::mvar::MetavarKind;
+    use fln_core::expr::{BinderInfo, ExprNode, Literal, NatLit};
     use fln_core::level::Level;
     use fln_core::name::Name;
     use fln_core::options::KVMap;
+    use fln_core::outcome::Outcome;
+    use fln_kernel::verdict::Verdict;
 
     fn mvar(name: &str) -> MVarId {
         MVarId(Name::from_components([name]))
@@ -520,6 +787,311 @@ mod tests {
         let id = mvar("type_hole");
         declare(&mut txn.mvars, &id);
         (txn, budget, id)
+    }
+
+    fn nat() -> Expr {
+        Expr::const_(Name::from_components(["Nat"]), vec![])
+    }
+
+    fn numeral(value: u64) -> Expr {
+        Expr::lit(Literal::Nat(NatLit::from_u64(value)))
+    }
+
+    fn pi(domain: Expr, body: Expr) -> Expr {
+        Expr::forall_e(
+            Name::from_components(["argument"]),
+            domain,
+            body,
+            BinderInfo::Default,
+        )
+    }
+
+    fn scope_function(txn: &mut ElabTxn, type_: Expr, arguments: Option<usize>) -> MVarId {
+        let id = mvar("scope_function");
+        txn.mvars.declare(
+            id.clone(),
+            id.0.clone(),
+            type_,
+            txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        if let Some(arguments) = arguments {
+            txn.mvars.set_scope_args(&id, arguments).unwrap();
+        }
+        id
+    }
+
+    fn lambda_parts(value: &Expr) -> (&Expr, &Expr) {
+        let ExprNode::Lam {
+            binder_type, body, ..
+        } = value.node()
+        else {
+            panic!("expected a synthesized lambda: {value:?}");
+        };
+        (binder_type, body)
+    }
+
+    fn assert_solver_rollback(actual: &ElabTxn, before: &ElabTxn) {
+        let mut semantic_state = actual.clone();
+        semantic_state.budget = before.budget.clone();
+        assert_eq!(&semantic_state, before);
+        assert!(actual.budget.heartbeats_consumed > before.budget.heartbeats_consumed);
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_construct_checked_general_functions() {
+        let (mut txn, budget, _) = solver_transaction();
+        let function = scope_function(
+            &mut txn,
+            pi(Expr::sort(Level::one()), pi(Expr::bvar(0).unwrap(), nat())),
+            Some(2),
+        );
+        let lhs = Expr::app(Expr::app(Expr::mvar(function.clone()), nat()), numeral(3));
+        let report = txn.unify(&lhs, &numeral(7), budget).unwrap();
+        assert_eq!(report.kernel_checks, 2);
+        let value = txn.mvars.get_assigned_expr(&function).unwrap();
+        let (domain, body) = lambda_parts(value);
+        assert_eq!(domain, &Expr::sort(Level::one()));
+        let (domain, body) = lambda_parts(body);
+        assert_eq!(domain, &Expr::bvar(0).unwrap());
+        assert_eq!(body, &numeral(7));
+        assert!(!value.has_fvar());
+        assert!(!value.has_loose_bvars());
+        assert!(txn.lctx.is_empty());
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_keep_prefix_variables_and_repeated_arguments_separate() {
+        let (mut txn, budget, _) = solver_transaction();
+        let function = scope_function(
+            &mut txn,
+            pi(
+                nat(),
+                pi(
+                    Expr::sort(Level::one()),
+                    pi(Expr::sort(Level::one()), pi(Expr::bvar(0).unwrap(), nat())),
+                ),
+            ),
+            Some(4),
+        );
+        let seed = FVarId(Name::from_components(["seed"]));
+        let carrier = FVarId(Name::from_components(["A"]));
+        let element = FVarId(Name::from_components(["element"]));
+        txn.lctx
+            .add_param(seed.clone(), seed.0.clone(), nat(), BinderInfo::Default);
+        txn.lctx.add_param(
+            carrier.clone(),
+            carrier.0.clone(),
+            Expr::sort(Level::one()),
+            BinderInfo::Default,
+        );
+        txn.lctx.add_param(
+            element.clone(),
+            element.0.clone(),
+            Expr::fvar(carrier.clone()),
+            BinderInfo::Default,
+        );
+        let lhs = [
+            Expr::fvar(seed.clone()),
+            Expr::fvar(carrier.clone()),
+            Expr::fvar(carrier),
+            Expr::fvar(element),
+        ]
+        .into_iter()
+        .fold(Expr::mvar(function.clone()), Expr::app);
+        txn.unify(&lhs, &Expr::fvar(seed), budget).unwrap();
+        let value = txn.mvars.get_assigned_expr(&function).unwrap();
+        let (_, body) = lambda_parts(value);
+        let (_, body) = lambda_parts(body);
+        let (_, body) = lambda_parts(body);
+        let (domain, body) = lambda_parts(body);
+        assert_eq!(domain, &Expr::bvar(0).unwrap());
+        assert_eq!(body, &Expr::bvar(3).unwrap());
+        assert!(!value.has_fvar());
+        assert!(!value.has_loose_bvars());
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_preserve_universe_parameters_and_binder_styles() {
+        let (mut txn, budget, _) = solver_transaction();
+        let universe = Level::param(Name::from_components(["u"]));
+        let carrier = FVarId(Name::from_components(["carrier"]));
+        let element = FVarId(Name::from_components(["element"]));
+        txn.lctx.add_param(
+            carrier.clone(),
+            carrier.0.clone(),
+            Expr::sort(universe.clone()),
+            BinderInfo::Default,
+        );
+        txn.lctx.add_param(
+            element.clone(),
+            element.0.clone(),
+            Expr::fvar(carrier.clone()),
+            BinderInfo::Default,
+        );
+        let type_ = Expr::forall_e(
+            Name::from_components(["A"]),
+            Expr::sort(universe.clone()),
+            Expr::forall_e(
+                Name::from_components(["value"]),
+                Expr::bvar(0).unwrap(),
+                nat(),
+                BinderInfo::Implicit,
+            ),
+            BinderInfo::StrictImplicit,
+        );
+        let function = scope_function(&mut txn, type_, Some(2));
+        let locals = txn.lctx.clone();
+        let lhs = Expr::app(
+            Expr::app(Expr::mvar(function.clone()), Expr::fvar(carrier)),
+            Expr::fvar(element),
+        );
+        txn.unify(&lhs, &numeral(7), budget).unwrap();
+        assert_eq!(txn.lctx, locals);
+        assert_eq!(
+            txn.mvars.get_assigned_expr(&function),
+            Some(&Expr::lam(
+                Name::from_components(["A"]),
+                Expr::sort(universe),
+                Expr::lam(
+                    Name::from_components(["value"]),
+                    Expr::bvar(0).unwrap(),
+                    numeral(7),
+                    BinderInfo::Implicit,
+                ),
+                BinderInfo::StrictImplicit,
+            )),
+        );
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_constrain_the_applied_result_type() {
+        let (mut txn, budget, _) = solver_transaction();
+        let family = mvar("result_family");
+        txn.mvars.declare(
+            family.clone(),
+            family.0.clone(),
+            pi(Expr::sort(Level::one()), Expr::sort(Level::one())),
+            txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        let carrier = FVarId(Name::from_components(["carrier"]));
+        let element = FVarId(Name::from_components(["element"]));
+        txn.lctx.add_param(
+            carrier.clone(),
+            carrier.0.clone(),
+            Expr::sort(Level::one()),
+            BinderInfo::Default,
+        );
+        txn.lctx.add_param(
+            element.clone(),
+            element.0.clone(),
+            Expr::fvar(carrier.clone()),
+            BinderInfo::Default,
+        );
+        // The actual carrier is in the function hole's context, but not the family's.
+        // The result constraint must infer `family := fun _ => Nat` in that original scope.
+        let function = scope_function(
+            &mut txn,
+            pi(
+                Expr::sort(Level::one()),
+                pi(
+                    Expr::bvar(0).unwrap(),
+                    Expr::app(Expr::mvar(family.clone()), Expr::bvar(1).unwrap()),
+                ),
+            ),
+            Some(2),
+        );
+        let lhs = Expr::app(
+            Expr::app(Expr::mvar(function.clone()), Expr::fvar(carrier)),
+            Expr::fvar(element),
+        );
+        let report = txn.unify(&lhs, &numeral(7), budget).unwrap();
+        let family_value = txn.mvars.get_assigned_expr(&family).unwrap();
+        let (domain, body) = lambda_parts(family_value);
+        assert_eq!(domain, &Expr::sort(Level::one()));
+        assert_eq!(body, &nat());
+        assert!(!family_value.has_fvar());
+        assert!(report.expression_assignments.contains(&function));
+        assert!(report.expression_assignments.contains(&family));
+        assert!(report.kernel_checks >= 4);
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_require_an_exact_scope_argument_count() {
+        for scope_args in [None, Some(1), Some(3)] {
+            let (mut txn, budget, _) = solver_transaction();
+            let function = scope_function(
+                &mut txn,
+                pi(Expr::sort(Level::one()), pi(Expr::bvar(0).unwrap(), nat())),
+                scope_args,
+            );
+            let lhs = Expr::app(Expr::app(Expr::mvar(function), nat()), numeral(3));
+            let before = txn.clone();
+            assert!(matches!(
+                txn.unify(&lhs, &numeral(7), budget),
+                Err(UnificationError::Deferred(UnificationDeferred::NotAPattern)),
+            ));
+            assert_solver_rollback(&txn, &before);
+        }
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_cannot_specialize_a_universal_result() {
+        for (type_, arguments) in [
+            (
+                pi(Expr::sort(Level::one()), Expr::bvar(0).unwrap()),
+                vec![nat()],
+            ),
+            (
+                pi(
+                    Expr::sort(Level::one()),
+                    pi(Expr::bvar(0).unwrap(), Expr::bvar(1).unwrap()),
+                ),
+                vec![nat(), numeral(3)],
+            ),
+        ] {
+            let (mut txn, budget, _) = solver_transaction();
+            let function = scope_function(&mut txn, type_, Some(arguments.len()));
+            let lhs = arguments
+                .into_iter()
+                .fold(Expr::mvar(function.clone()), Expr::app);
+            let before = txn.clone();
+            let error = txn.unify(&lhs, &numeral(7), budget).unwrap_err();
+            let UnificationError::AssignmentCheck { id, outcome } = error else {
+                panic!("the real kernel must veto the generalized assignment: {error:?}");
+            };
+            assert_eq!(id, function);
+            assert!(matches!(
+                *outcome,
+                Outcome::Complete(Verdict::Rejected { .. })
+            ));
+            assert_solver_rollback(&txn, &before);
+        }
+    }
+
+    #[test]
+    fn dependent_scope_suffixes_roll_back_when_the_budget_ends() {
+        let (mut txn, mut budget, _) = solver_transaction();
+        let function = scope_function(
+            &mut txn,
+            pi(Expr::sort(Level::one()), pi(Expr::bvar(0).unwrap(), nat())),
+            Some(2),
+        );
+        let lhs = Expr::app(Expr::app(Expr::mvar(function), nat()), numeral(3));
+        let mut complete = txn.clone();
+        let report = complete.unify(&lhs, &numeral(7), budget).unwrap();
+        budget.max_steps = report.unifier_steps.checked_sub(1).unwrap();
+        let before = txn.clone();
+        assert!(matches!(
+            txn.unify(&lhs, &numeral(7), budget),
+            Err(UnificationError::StepLimit { .. }),
+        ));
+        assert_solver_rollback(&txn, &before);
     }
 
     #[test]

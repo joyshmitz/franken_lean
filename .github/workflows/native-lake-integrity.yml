@@ -1,0 +1,225 @@
+name: Native Lake integrity
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-lake-integrity.yml'
+      - 'scripts/ci/checkout_asupersync.sh'
+      - 'SUITE.lock'
+      - 'Cargo.lock'
+      - 'crates/fln-vm/**'
+      - 'crates/fln-rt/**'
+      - 'crates/fln-unsafe-abi/**'
+      - 'crates/fln/src/runtime/**'
+      - 'crates/fln/src/source_check/modules/**'
+      - 'crates/fln/src/source_check/inspect/**'
+      - 'crates/fln-lake/**'
+      - 'crates/fln-cli/**'
+      - 'crates/fln-parse/**'
+      - 'crates/fln-elab/**'
+      - 'crates/fln/src/imported_macros/**'
+      - 'crates/fln/src/ir.rs'
+      - 'crates/fln/src/ir/**'
+      - 'crates/fln/src/source_check/modules/artifacts/ir.rs'
+      - 'crates/fln/src/pretty/notations.rs'
+      - 'crates/fln/src/source_intrinsics/float.rs'
+      - 'crates/fln/tests/source_notation.rs'
+      - 'crates/fln/tests/source_import_aliases.rs'
+      - 'crates/fln/tests/source_ilean.rs'
+      - 'crates/fln/tests/source_generated_parser_aliases.rs'
+      - 'crates/fln/tests/source_preflight.rs'
+      - 'crates/fln/tests/runtime_ir.rs'
+      - 'crates/fln/tests/runtime_ir/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integrity:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: Install repository toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+      - name: Check Git cancellation and transactional dependency resolution
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-unsafe-abi --lib --no-fail-fast -- --test-threads=1
+          cargo test --locked -p fln-vm --all-targets --no-fail-fast
+          cargo test --locked -p fln-lake --all-targets --no-fail-fast
+      - name: Check real command outcomes and nonpublication
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-cli --lib --test lake_integrity --test lake_local_dependencies --test lake_module_build --test lake_module_records --test build_explain --test cli_personalities_and_verbs --no-fail-fast
+          cargo clippy --locked -p fln-lake -p fln-cli --all-targets -- -D warnings
+          cargo check --locked --workspace --all-targets
+
+  imported-query-regressions:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      RUST_MIN_STACK: '268435456'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: Install repository toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+          rustc -Vv
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check recursive source export and arithmetic ABI rules
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln --lib ir::recursion_tests:: --no-fail-fast -- --nocapture --test-threads=1
+          cargo test --locked -p fln --lib ir::tests::compiler_refuses_forged_native_intrinsic_contracts --no-fail-fast -- --exact --nocapture
+      - name: Exercise parser queries and real imported-macro execution
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-parse --no-fail-fast
+          cargo test --locked -p fln --lib imported_macro_queries_ --no-fail-fast -- --nocapture
+          cargo test --locked -p fln --lib imported_macros::registrations::tests::source::modules --no-fail-fast
+      - name: Check touched packages and every test target
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p fln-parse -p fln --all-targets -- -D warnings
+
+  native-execution-and-artifacts:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # Optimize cold Reference admission and retain invariant/overflow checks.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
+      CARGO_BUILD_JOBS: '2'
+      RUST_MIN_STACK: '268435456'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: Install repository toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
+          rustc -Vv
+      - name: Install and verify the pinned Reference
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/integration-elan-bin"
+          archive="$RUNNER_TEMP/integration-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          test -n "$pin_tag"
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check captured identifiers in notation output
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --lib fixed_identifier_patterns_match_the_delaborated_operand_in_priority_order -- --nocapture
+          cargo test --locked -p fln-cli --test source_check_notations captured_notation_prints_before_its_escaping_use_fails -- --exact --nocapture
+      - name: Materialize the pinned builtin partition for native IR replay
+        if: ${{ !cancelled() }}
+        run: scripts/extract/census_materialize.sh
+      - name: Execute scalar math and classification for both floating-point widths
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --test runtime_ir floats::the_pin_and_native_importer_agree_on_scalar_math_and_classification -- --exact --nocapture
+      - name: Check floating-point source exports against the pinned Reference
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --lib compiler_checks_float_native_contracts_and_owned_callable_results -- --nocapture
+          cargo test --locked -p fln --test runtime_ir floats:: -- --skip floats::the_pin_and_native_importer_agree_on_scalar_math_and_classification --nocapture --test-threads=1
+      - name: Execute unsigned word and hash exports in the pinned Reference
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --test runtime_ir words:: --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check overloaded notation against the pinned Reference
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --test source_notation --test source_import_aliases --no-fail-fast -- --nocapture --test-threads=1
+      - name: Compare checked source editor metadata with the pinned Reference
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --test source_ilean --no-fail-fast -- --nocapture --test-threads=1
+      - name: Execute generated parser aliases and preserve parser resource outcomes
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --test source_generated_parser_aliases --test source_preflight --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check fieldless enum ABI and live IR interchange
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --test runtime_ir fieldless_enum --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check filesystem metadata and terminal effects through source execution
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --lib runtime::fs::tests::metadata_observations:: --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check conversion goal controls against the pinned Reference
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln-cli --test conv_mode --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check typed executable and library configurations
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln-cli --lib lake_build::lean_config --no-fail-fast -- --nocapture --test-threads=1
+      - name: Execute configured programs, dependency changes, argv and exit status
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln-cli --test lake_executable --test lake_local_dependencies --no-fail-fast -- --nocapture --test-threads=1
+      - name: Verify artifact interchange, opacity, rollback and command compatibility
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln-cli --test lake_module_build --test lake_module_records --test build_explain --test lake_build_session --test lake_lean_config --test cli_personalities_and_verbs --no-fail-fast -- --nocapture --test-threads=1
+      - name: Preserve existing installed Lean main execution
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln-cli --test source_imported_execution main_run:: --no-fail-fast -- --nocapture --test-threads=1
+      - name: Check compiler, CLI and every test target
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p fln -p fln-cli --all-targets -- -D warnings

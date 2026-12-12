@@ -69,10 +69,11 @@ use fln_env::provenance::{
 };
 use fln_hash::canon::{
     CanonWriter, Canonical, SCHEMA_CARTRIDGE_ARCHIVE, SCHEMA_CARTRIDGE_MANIFEST,
-    SCHEMA_DECLARATION_CERTIFICATE, SCHEMA_FLBC_PRODUCT_SIDECAR, SCHEMA_KVMAP_SET, SCHEMA_NAME,
-    SCHEMA_REGISTRY, SCHEMA_SHADOW_CELL, SCHEMA_SHADOW_SEMANTIC_NDJSON,
-    SCHEMA_SHADOW_TELEMETRY_NDJSON, SCHEMA_WARM_DEFEQ_CACHE, SchemaId, SchemaRow,
-    kvmap_canonical_set_bytes,
+    SCHEMA_CONSENSUS_RECEIPT, SCHEMA_DECLARATION_CERTIFICATE, SCHEMA_FLBC_PRODUCT_SIDECAR,
+    SCHEMA_IR_CALL_GRAPH, SCHEMA_KVMAP_SET, SCHEMA_NAME, SCHEMA_REGISTRY, SCHEMA_SHADOW_CELL,
+    SCHEMA_SHADOW_SEMANTIC_NDJSON, SCHEMA_SHADOW_TELEMETRY_NDJSON,
+    SCHEMA_TRANSPARENCY_AUDIT_BUNDLE, SCHEMA_TRANSPARENCY_CHECKPOINT, SCHEMA_WARM_DEFEQ_CACHE,
+    SchemaId, SchemaRow, kvmap_canonical_set_bytes,
 };
 use fln_hash::cartridge::{
     AttachmentRoleV1, CartridgeArchiveV1, CartridgeBuilderV1, CartridgeDecodeBudgetsV1,
@@ -86,14 +87,25 @@ use fln_hash::certificate::{
     NatOperationV1, ReductionHintV1, TermDagV1, TermNodeId, TermNodeV1,
 };
 use fln_hash::domain::{Digest, Domain, DomainHasher};
+use fln_hash::ir_graph::{
+    GraphArchiveError, GraphArchiveLimits, GraphClass, GraphKind, GraphNode, GraphSnapshot,
+};
 use fln_hash::product::{
     ClosureMaterialV1, FlbcProductSidecarV1, ProductSidecarRefusal, StandardProductCoordinatesV1,
+};
+use fln_hash::receipt::{
+    ConsensusReceiptV1, ConsensusStatusV1, OperationalEnvelopeV1, ReceiptProvenanceV1,
+    ReceiptSeatKindV1, SeatEvidenceV1, SeatOutcomeV1,
 };
 use fln_hash::shadow::{
     CandidateResultV1, ClaimTypeV1, ComparisonClassV1, EngineVersionV1, FixtureManifestV1,
     ParityRowV1, PolicyVersionV1, ProductV1, SamplingObligationV1, SemanticResultV1,
     ShadowCellSpecV1, ShadowCellV1, ShadowPublicationV1, ShadowScopeV1, ShadowTelemetryV1,
     recover_journal,
+};
+use fln_hash::transparency::{
+    KeyedBlake3WitnessRing, SignedCheckpointV1, SplitViewDetectorV1, TransparencyAuditBundleV1,
+    TransparencyLogV1, TransparencyStorageLimits, WitnessRegistryV1,
 };
 use fln_olean::artifact::{ArtifactLimits, ArtifactSetManifest, SCHEMA_ARTIFACT_SET_MANIFEST};
 use fln_verdict::{
@@ -330,7 +342,7 @@ pub fn projection_root(descriptors: &[CorpusDescriptor<'_>]) -> Digest {
 ///
 /// One row per `SCHEMA_REGISTRY` row, joined in both directions by [`project`]. The
 /// order matches the registry's for readability only — the join does not depend on it.
-pub const CORPUS_COVERAGE: [CorpusCoverage; 20] = [
+pub const CORPUS_COVERAGE: [CorpusCoverage; 25] = [
     CorpusCoverage {
         schema: "fln.canon.name",
         version: 1,
@@ -423,6 +435,15 @@ pub const CORPUS_COVERAGE: [CorpusCoverage; 20] = [
         run: exercise_flbc_product_sidecar,
     },
     CorpusCoverage {
+        schema: "fln.canon.ir-call-graph",
+        version: 1,
+        exercise: "round trip and byte-identically re-encode empty and cyclic static \
+                   graphs with every node kind and class, numeric census names and \
+                   dynamic-call metadata; query decoded bytes and refuse checksum \
+                   corruption, every truncation and insufficient node/edge budgets",
+        run: exercise_ir_call_graph,
+    },
+    CorpusCoverage {
         schema: "fln.canon.warm-defeq-cache",
         version: 1,
         exercise: "construct, encode, decode and byte-identically re-encode an optional \
@@ -446,6 +467,30 @@ pub const CORPUS_COVERAGE: [CorpusCoverage; 20] = [
                    transports of one manifest, preserve their shared logical root, \
                    and derive exact random access from complete archive bytes",
         run: exercise_cartridge_archive,
+    },
+    CorpusCoverage {
+        schema: "fln.canon.consensus-receipt",
+        version: 1,
+        exercise: "construct, encode, decode and re-encode byte-identically a multi-seat \
+                   K1 + independent-checker receipt, prove operational metadata cannot move \
+                   semantic_root, and prove a dissenting seat halts consensus without outvote",
+        run: exercise_consensus_receipt,
+    },
+    CorpusCoverage {
+        schema: "fln.canon.transparency-checkpoint",
+        version: 1,
+        exercise: "append receipt roots to a transparency log, sign a checkpoint with a \
+                   registered witness, round-trip byte-identically, and verify witness \
+                   attestation strictly as history attestation without declaration authority",
+        run: exercise_transparency_checkpoint,
+    },
+    CorpusCoverage {
+        schema: "fln.canon.transparency-audit-bundle",
+        version: 1,
+        exercise: "export, round-trip byte-identically, and offline-verify a self-contained \
+                   audit bundle carrying entry, inclusion proof, signed checkpoint, and \
+                   prior-checkpoint consistency proof under split-view observation",
+        run: exercise_transparency_audit_bundle,
     },
     CorpusCoverage {
         schema: "fln.env.module-provenance",
@@ -492,6 +537,14 @@ pub const CORPUS_COVERAGE: [CorpusCoverage; 20] = [
         exercise: "round trip and re-encode byte identity of a resolution proof \
                    concluding the empty clause, decoded against its own CNF",
         run: exercise_unsat_proof,
+    },
+    CorpusCoverage {
+        schema: "fln.capsule.olean-replay",
+        version: 1,
+        exercise: "seal a checked universe-polymorphic definition with deterministic bytes, \
+                   decode its receipt and recheck through both engines with matching roots, \
+                   and refuse transport corruption or an insufficient byte budget",
+        run: exercise_olean_capsule,
     },
 ];
 
@@ -1110,6 +1163,112 @@ fn exercise_flbc_product_sidecar(row: &SchemaRow) -> Result<(), String> {
     Ok(())
 }
 
+fn exercise_ir_call_graph(row: &SchemaRow) -> Result<(), String> {
+    bind(row, SCHEMA_IR_CALL_GRAPH)?;
+    let limits = GraphArchiveLimits::default();
+    let nodes = [
+        (GraphKind::Function, GraphClass::ToolchainApi),
+        (GraphKind::Extern, GraphClass::LibraryCode),
+        (GraphKind::SignatureOnly, GraphClass::Data),
+        (GraphKind::Function, GraphClass::User),
+        (GraphKind::Function, GraphClass::Unclassified),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (kind, class))| GraphNode {
+        name: Name::str(Name::from_components(["Corpus"]), format!("node{index}")),
+        kind,
+        class,
+        census_name: matches!(
+            class,
+            GraphClass::ToolchainApi | GraphClass::LibraryCode | GraphClass::Data
+        )
+        .then(|| Name::num(Name::from_components(["Origin"]), index as u64)),
+        callees: match index {
+            0 => vec![1, 3],
+            3 => vec![0, 4],
+            _ => vec![],
+        },
+    })
+    .collect();
+    let populated = ok(
+        GraphSnapshot::new(nodes, 7, Some(Digest([0x39; 32])), limits),
+        "construct static IR call graph",
+    )?;
+    let empty = ok(
+        GraphSnapshot::new(vec![], 0, None, limits),
+        "construct empty static IR call graph",
+    )?;
+    for graph in [&empty, &populated] {
+        let encoded = ok(graph.encode(limits), "encode IR call graph")?;
+        if !encoded
+            .bytes
+            .starts_with(&schema_prefix(SCHEMA_IR_CALL_GRAPH))
+        {
+            return Err("IR call graph lacks its registered schema header".to_string());
+        }
+        let decoded = ok(
+            GraphSnapshot::decode(&encoded.bytes, limits),
+            "decode IR call graph",
+        )?;
+        let reencoded = ok(decoded.encode(limits), "re-encode IR call graph")?;
+        if decoded != *graph
+            || reencoded.bytes != encoded.bytes
+            || reencoded.digest != encoded.digest
+        {
+            return Err("IR call graph round trip changed its value, bytes or digest".to_string());
+        }
+        for end in 0..encoded.bytes.len() {
+            if GraphSnapshot::decode(&encoded.bytes[..end], limits).is_ok() {
+                return Err(format!("IR call graph accepted truncation at byte {end}"));
+            }
+        }
+        let mut corrupt = encoded.bytes.clone();
+        let Some(trailer) = corrupt.last_mut() else {
+            return Err("IR call graph encoding is empty".to_string());
+        };
+        *trailer ^= 1;
+        if GraphSnapshot::decode(&corrupt, limits) != Err(GraphArchiveError::DigestMismatch) {
+            return Err("IR call graph did not refuse its corrupted digest".to_string());
+        }
+        if !graph.nodes().is_empty() {
+            let reached = ok(
+                decoded.reach(&[graph.nodes()[0].name.clone()], |_| true, 1_000),
+                "query decoded IR call graph",
+            )?;
+            if reached != [0, 1, 3, 4] {
+                return Err(format!(
+                    "decoded IR call graph reachability changed: {reached:?}"
+                ));
+            }
+            for (narrowed, reason) in [
+                (
+                    GraphArchiveLimits {
+                        max_nodes: graph.nodes().len() - 1,
+                        ..limits
+                    },
+                    "nodes",
+                ),
+                (
+                    GraphArchiveLimits {
+                        max_edges: graph.edge_count() - 1,
+                        ..limits
+                    },
+                    "edges",
+                ),
+            ] {
+                if graph.encode(narrowed) != Err(GraphArchiveError::Limit(reason))
+                    || GraphSnapshot::decode(&encoded.bytes, narrowed)
+                        != Err(GraphArchiveError::Limit(reason))
+                {
+                    return Err(format!("IR call graph did not enforce its {reason} budget"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Certificate cartridges and OQ-13 replay hints (fln-hash)
 // ---------------------------------------------------------------------------
@@ -1629,6 +1788,121 @@ fn unsat_formula() -> Result<Cnf, String> {
     )
 }
 
+fn exercise_olean_capsule(row: &SchemaRow) -> Result<(), String> {
+    use fln::capsule::{
+        CapsuleLimits, CapsuleVerification, PINNED_EPOCH, SCHEMA_OLEAN_CAPSULE, seal_olean_capsule,
+        verify_olean_capsule,
+    };
+    use fln_env::constants::{
+        ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+    };
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
+
+    bind(row, SCHEMA_OLEAN_CAPSULE)?;
+    let name = n("capsuleIdentity");
+    let universe = n("u");
+    let sort = Expr::sort(Level::param(universe.clone()));
+    let zero = ok(Expr::bvar(0), "capsule binder zero")?;
+    let one = ok(Expr::bvar(1), "capsule binder one")?;
+    let declaration = ConstantInfo::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: name.clone(),
+            level_params: vec![universe],
+            type_: Expr::forall_e(
+                n("A"),
+                sort.clone(),
+                Expr::forall_e(n("x"), zero.clone(), one, BinderInfo::Default),
+                BinderInfo::Default,
+            ),
+        },
+        value: Expr::lam(
+            n("A"),
+            sort,
+            Expr::lam(n("x"), zero.clone(), zero, BinderInfo::Default),
+            BinderInfo::Default,
+        ),
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: vec![name],
+    });
+    let module = ok(
+        encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[],
+                constants: &[declaration],
+                extra_const_names: &[],
+            },
+            OleanWriteHeader {
+                version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+                flags: 1,
+                lean_version: fln::OLEAN_PIN_TAG.trim_start_matches('v'),
+                githash: fln::OLEAN_PIN_COMMIT,
+                base_addr: (fln::OLEAN_REGION_ALIGN as u64) * 2,
+            },
+            WriteBudget::default(),
+        ),
+        "write capsule module",
+    )?;
+    let module_name = n("CapsuleCorpus");
+    let inputs = [fln::OleanModuleInput {
+        name: &module_name,
+        artifact: &module.bytes,
+        server_artifact: None,
+        private_artifact: None,
+    }];
+    let limits = || CapsuleLimits::new(1 << 20, fln::Budget::for_stack_bytes(1 << 20));
+    let sealed = ok(
+        seal_olean_capsule(&inputs, &KVMap::new(), PINNED_EPOCH, limits()),
+        "seal checked capsule",
+    )?
+    .into_complete()
+    .map_err(|stop| format!("capsule sealing did not complete: {stop:?}"))?;
+    let repeated = ok(
+        seal_olean_capsule(&inputs, &KVMap::new(), PINNED_EPOCH, limits()),
+        "repeat capsule sealing",
+    )?
+    .into_complete()
+    .map_err(|stop| format!("repeated capsule sealing did not complete: {stop:?}"))?;
+    if repeated.bytes != sealed.bytes {
+        return Err("sealing identical checked inputs changed the capsule bytes".into());
+    }
+    let verified = ok(
+        verify_olean_capsule(&sealed.bytes, limits()),
+        "independently recheck capsule",
+    )?
+    .into_complete()
+    .map_err(|stop| format!("capsule verification did not complete: {stop:?}"))?;
+    let CapsuleVerification::Semantic(report) = verified else {
+        return Err("a semantic capsule was downgraded to transport-only verification".into());
+    };
+    if report.modules != 1
+        || report.declarations != 1
+        || report.base_logical_root != sealed.report.base_logical_root
+        || report.result_logical_root != sealed.report.result_logical_root
+        || report.manifest_root != sealed.report.manifest_root
+        || report.archive_digest != sealed.report.archive_digest
+    {
+        return Err("capsule recomputation changed the declared counts or roots".into());
+    }
+    let mut corrupted = sealed.bytes.clone();
+    let last = corrupted.last_mut().ok_or("capsule encoding was empty")?;
+    *last ^= 1;
+    if verify_olean_capsule(&corrupted, limits()).is_ok() {
+        return Err("a corrupted capsule was not refused".into());
+    }
+    if matches!(
+        verify_olean_capsule(
+            &sealed.bytes,
+            CapsuleLimits::new(0, fln::Budget::for_stack_bytes(1 << 20)),
+        ),
+        Ok(fln::Outcome::Complete(_))
+    ) {
+        return Err("capsule verification exceeded an explicit zero byte budget".into());
+    }
+    Ok(())
+}
+
 fn exercise_cnf(row: &SchemaRow) -> Result<(), String> {
     bind_foreign(row, CNF_SCHEMA.name, CNF_SCHEMA.version)?;
     let cnf = sat_formula()?;
@@ -1713,6 +1987,260 @@ fn exercise_unsat_proof(row: &SchemaRow) -> Result<(), String> {
     }
     if decoded.to_canonical_bytes() != bytes {
         return Err("re-encoding the decoded proof is not byte-identical".to_string());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Consensus receipts and transparency log (fln-hash: d2h5, nix9)
+// ---------------------------------------------------------------------------
+
+fn sample_consensus_receipt(op_worker: &str) -> Result<ConsensusReceiptV1, String> {
+    let fuel = FuelProfileV1 {
+        profile_id: 1,
+        heartbeats: 200_000,
+        recursion_depth: 512,
+        reduction_steps: 500_000,
+        expanded_weight: 2_000_000,
+        allocation_bytes: 32 * 1024 * 1024,
+    };
+    let prov = ReceiptProvenanceV1 {
+        epoch: EpochId::new(1),
+        mode: Mode::Sound,
+        reproducibility: ReproducibilityProfile::Certified,
+        build_profile: BuildProfileId::new(7),
+        environment_root: ContentRoot::new([0x11; 32]),
+        dependency_roots: vec![ContentRoot::new([0x22; 32]), ContentRoot::new([0x33; 32])],
+        input_root: ContentRoot::new([0x44; 32]),
+        declaration_root: ContentRoot::new([0x55; 32]),
+        policy_root: ContentRoot::new([0x66; 32]),
+        certificate_digest: Some(Digest([0x77; 32])),
+        cartridge_manifest_root: Some(Digest([0x88; 32])),
+    };
+    let seats = vec![
+        SeatEvidenceV1 {
+            seat: ReceiptSeatKindV1::IndependentChecker,
+            engine_id: "fln-checker".to_owned(),
+            engine_version: 1,
+            engine_build_root: ContentRoot::new([0x99; 32]),
+            fuel,
+            outcome: SeatOutcomeV1::Accepted {
+                proof_digest: Some(Digest([0xaa; 32])),
+                certificate_digest: Some(Digest([0x77; 32])),
+            },
+            replay_trace_root: None,
+            witness_attestation: None,
+        },
+        SeatEvidenceV1 {
+            seat: ReceiptSeatKindV1::KernelK1,
+            engine_id: "fln-kernel-k1".to_owned(),
+            engine_version: 1,
+            engine_build_root: ContentRoot::new([0xbb; 32]),
+            fuel,
+            outcome: SeatOutcomeV1::Accepted {
+                proof_digest: Some(Digest([0xaa; 32])),
+                certificate_digest: Some(Digest([0x77; 32])),
+            },
+            replay_trace_root: Some(ContentRoot::new([0xcc; 32])),
+            witness_attestation: None,
+        },
+    ];
+    let op = OperationalEnvelopeV1 {
+        worker_id: op_worker.to_owned(),
+        duration_micros: 1_250,
+        peak_memory_bytes: 8 * 1024 * 1024,
+        thread_count: 8,
+    };
+    ok(
+        ConsensusReceiptV1::build(prov, ConsensusPolicyV1::Standard, seats, Some(op)),
+        "build consensus receipt",
+    )
+}
+
+fn exercise_consensus_receipt(row: &SchemaRow) -> Result<(), String> {
+    bind(row, SCHEMA_CONSENSUS_RECEIPT)?;
+    let receipt_a = sample_consensus_receipt("worker-a")?;
+    let receipt_b = sample_consensus_receipt("worker-b")?;
+    if receipt_a.consensus_status != ConsensusStatusV1::AgreedAccepted {
+        return Err("expected agreed-accepted receipt".to_string());
+    }
+    if receipt_a.authority.grants_declaration_authority() {
+        return Err("receipt must never grant declaration authority".to_string());
+    }
+    let sem_a = ok(receipt_a.semantic_root(), "semantic_root a")?;
+    let sem_b = ok(receipt_b.semantic_root(), "semantic_root b")?;
+    if sem_a != sem_b {
+        return Err("operational worker change moved receipt semantic_root".to_string());
+    }
+    let pub_a = ok(receipt_a.publication_root(), "publication_root a")?;
+    let pub_b = ok(receipt_b.publication_root(), "publication_root b")?;
+    if pub_a == pub_b {
+        return Err("operational worker change did not move publication_root".to_string());
+    }
+    let bytes = ok(receipt_a.to_canonical_bytes(), "encode consensus receipt")?;
+    if !bytes.starts_with(&schema_prefix(SCHEMA_CONSENSUS_RECEIPT)) {
+        return Err("consensus receipt lacks its registered schema header".to_string());
+    }
+    let decoded = ConsensusReceiptV1::from_canonical_bytes(&bytes)
+        .into_complete()
+        .map_err(|o| format!("consensus receipt decode did not complete: {o:?}"))?
+        .map_err(|e| format!("consensus receipt decode refused: {e:?}"))?;
+    if decoded != receipt_a {
+        return Err("decoded consensus receipt differs from source".to_string());
+    }
+    if ok(decoded.to_canonical_bytes(), "re-encode consensus receipt")? != bytes {
+        return Err("re-encoded consensus receipt is not byte-identical".to_string());
+    }
+    Ok(())
+}
+
+fn exercise_transparency_checkpoint(row: &SchemaRow) -> Result<(), String> {
+    bind(row, SCHEMA_TRANSPARENCY_CHECKPOINT)?;
+    let receipt = sample_consensus_receipt("worker-cp")?;
+    let receipt_root = ok(receipt.semantic_root(), "receipt root")?;
+    let mut log = ok(
+        TransparencyLogV1::new("fln.corpus.tlog", TransparencyStorageLimits::default()),
+        "create tlog",
+    )?;
+    log.append(
+        receipt_root,
+        EpochId::new(1),
+        Mode::Sound,
+        ContentRoot::new([0x55; 32]),
+        &mut || false,
+    )
+    .into_complete()
+    .map_err(|o| format!("append did not complete: {o:?}"))?
+    .map_err(|e| format!("append failed: {e:?}"))?;
+
+    let mut ring = KeyedBlake3WitnessRing::new();
+    let rec = ring.register_secret("witness-corpus-1", [0x42; 32], 0);
+    let mut registry = WitnessRegistryV1::new();
+    ok(registry.register_key(rec.clone()), "register witness")?;
+
+    let unsigned = ok(log.unsigned_checkpoint(), "unsigned checkpoint")?;
+    let sig = ring
+        .sign_checkpoint("witness-corpus-1", rec.key_id, &unsigned)
+        .ok_or_else(|| "witness failed to sign checkpoint".to_string())?;
+    let signed = ok(
+        SignedCheckpointV1::build(
+            unsigned.log_id,
+            unsigned.tree_size,
+            unsigned.root_hash,
+            vec![sig],
+        ),
+        "signed checkpoint",
+    )?;
+    if signed.authority.grants_declaration_authority() {
+        return Err("checkpoint must never grant declaration authority".to_string());
+    }
+    let bytes = ok(signed.to_canonical_bytes(), "encode checkpoint")?;
+    if !bytes.starts_with(&schema_prefix(SCHEMA_TRANSPARENCY_CHECKPOINT)) {
+        return Err("checkpoint lacks registered schema header".to_string());
+    }
+    let decoded = SignedCheckpointV1::from_canonical_bytes(&bytes)
+        .into_complete()
+        .map_err(|o| format!("checkpoint decode did not complete: {o:?}"))?
+        .map_err(|e| format!("checkpoint decode refused: {e:?}"))?;
+    if decoded != signed {
+        return Err("decoded checkpoint differs from source".to_string());
+    }
+    if ok(decoded.to_canonical_bytes(), "re-encode checkpoint")? != bytes {
+        return Err("re-encoded checkpoint is not byte-identical".to_string());
+    }
+    ok(
+        registry.verify_checkpoint(&decoded, &ring, 1),
+        "verify checkpoint",
+    )?;
+    Ok(())
+}
+
+fn exercise_transparency_audit_bundle(row: &SchemaRow) -> Result<(), String> {
+    bind(row, SCHEMA_TRANSPARENCY_AUDIT_BUNDLE)?;
+    let mut log = ok(
+        TransparencyLogV1::new("fln.corpus.audit", TransparencyStorageLimits::default()),
+        "create audit log",
+    )?;
+    let mut ring = KeyedBlake3WitnessRing::new();
+    let rec = ring.register_secret("witness-audit-1", [0x73; 32], 0);
+    let mut registry = WitnessRegistryV1::new();
+    ok(registry.register_key(rec.clone()), "register audit witness")?;
+
+    for i in 0u8..2 {
+        log.append(
+            Digest([i + 1; 32]),
+            EpochId::new(1),
+            Mode::Sound,
+            ContentRoot::new([i + 0x10; 32]),
+            &mut || false,
+        )
+        .into_complete()
+        .map_err(|o| format!("append {i} did not complete: {o:?}"))?
+        .map_err(|e| format!("append {i} failed: {e:?}"))?;
+    }
+    let cp1_u = ok(log.unsigned_checkpoint(), "cp1 unsigned")?;
+    let cp1_sig = ring
+        .sign_checkpoint("witness-audit-1", rec.key_id, &cp1_u)
+        .ok_or_else(|| "sign cp1".to_string())?;
+    let cp1 = ok(
+        SignedCheckpointV1::build(
+            cp1_u.log_id,
+            cp1_u.tree_size,
+            cp1_u.root_hash,
+            vec![cp1_sig],
+        ),
+        "cp1",
+    )?;
+
+    log.append(
+        Digest([3; 32]),
+        EpochId::new(1),
+        Mode::Sound,
+        ContentRoot::new([0x13; 32]),
+        &mut || false,
+    )
+    .into_complete()
+    .map_err(|o| format!("append 2 did not complete: {o:?}"))?
+    .map_err(|e| format!("append 2 failed: {e:?}"))?;
+    let cp2_u = ok(log.unsigned_checkpoint(), "cp2 unsigned")?;
+    let cp2_sig = ring
+        .sign_checkpoint("witness-audit-1", rec.key_id, &cp2_u)
+        .ok_or_else(|| "sign cp2".to_string())?;
+    let cp2 = ok(
+        SignedCheckpointV1::build(
+            cp2_u.log_id,
+            cp2_u.tree_size,
+            cp2_u.root_hash,
+            vec![cp2_sig],
+        ),
+        "cp2",
+    )?;
+
+    let bundle = ok(
+        log.export_audit_bundle(1, cp2, Some(cp1)),
+        "export audit bundle",
+    )?;
+    let bytes = ok(bundle.to_canonical_bytes(), "encode audit bundle")?;
+    if !bytes.starts_with(&schema_prefix(SCHEMA_TRANSPARENCY_AUDIT_BUNDLE)) {
+        return Err("audit bundle lacks registered schema header".to_string());
+    }
+    let decoded = TransparencyAuditBundleV1::from_canonical_bytes(&bytes)
+        .into_complete()
+        .map_err(|o| format!("audit bundle decode did not complete: {o:?}"))?
+        .map_err(|e| format!("audit bundle decode refused: {e:?}"))?;
+    if decoded != bundle {
+        return Err("decoded audit bundle differs from source".to_string());
+    }
+    if ok(decoded.to_canonical_bytes(), "re-encode audit bundle")? != bytes {
+        return Err("re-encoded audit bundle is not byte-identical".to_string());
+    }
+    let mut detector = SplitViewDetectorV1::new();
+    let verdict = ok(
+        decoded.verify_offline(&registry, &ring, 1, Some(&mut detector)),
+        "offline verify audit bundle",
+    )?;
+    if verdict.authority.grants_declaration_authority() {
+        return Err("audit verdict must never grant declaration authority".to_string());
     }
     Ok(())
 }

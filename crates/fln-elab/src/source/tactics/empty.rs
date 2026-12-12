@@ -1,0 +1,599 @@
+//! Empty pattern matrices and `nofun` build ordinary checked eliminations.
+//!
+//! Columns are consumed on a heap worklist. A constructor branch survives only
+//! as another obligation. Nonrecursive constructor fields become new columns.
+//! All written discriminants are elaborated before this module is entered and
+//! retained as checked lets, including those an earlier contradiction makes
+//! computationally irrelevant. Leaves use only selected evidence, never an
+//! unrelated ambient hypothesis, to construct a checked contradiction proof.
+use super::*;
+use fln_env::constants::{ConstantInfo, InductiveVal};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+enum EmptyTask {
+    Split(ProofGoal, VecDeque<Name>, Vec<Name>),
+    Close(ProofGoal, Expr),
+}
+
+impl Context {
+    pub(in crate::source) fn start_empty_match<'a>(
+        &mut self,
+        terms: Vec<Typed>,
+        expected: Option<Expr>,
+    ) -> Result<ProofState<'a>, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = self.empty_match_inner(terms, expected);
+        self.txn.lctx = saved;
+        result
+    }
+
+    fn empty_match_inner<'a>(
+        &mut self,
+        terms: Vec<Typed>,
+        expected: Option<Expr>,
+    ) -> Result<ProofState<'a>, NatDefinitionElabError> {
+        if terms.is_empty() {
+            return Err(error(TacticError::EliminationCoverage));
+        }
+        let target = match expected {
+            Some(target) => self.instantiate(&target)?,
+            None => {
+                let sort = self.type_expected()?;
+                self.hole(sort)?
+            }
+        };
+        let (root, mut goal) = self.proof_goal(target.clone())?;
+        let mut proof = self.empty_proof_state(target, root);
+        let mut columns = Vec::new();
+        for term in terms {
+            self.tick()?;
+            let name = self.fresh_name()?;
+            let local = LocalDecl {
+                id: FVarId(name.clone()),
+                user_name: name.clone(),
+                type_: term.type_,
+                value: Some(term.value),
+                binder_info: BinderInfo::Default,
+                index: self.txn.lctx.len(),
+            };
+            eliminate::add_local(&mut self.txn.lctx, &local);
+            goal.introduced.push(local);
+            columns.push(name);
+        }
+        goal.lctx = self.txn.lctx.clone();
+        self.solve_empty_matrix(&mut proof, goal, &columns)?;
+        Ok(proof)
+    }
+
+    pub(in crate::source) fn start_empty_function<'a>(
+        &mut self,
+        syntax: &Syntax,
+        expected: Option<Expr>,
+    ) -> Result<ProofState<'a>, NatDefinitionElabError> {
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "nofun"]),
+            1,
+            "empty function",
+        )?;
+        expect_atom(&parts[0], "nofun", "empty function keyword")?;
+        let saved = self.txn.lctx.clone();
+        let result = self.empty_function_inner(expected);
+        self.txn.lctx = saved;
+        result
+    }
+
+    fn empty_function_inner<'a>(
+        &mut self,
+        expected: Option<Expr>,
+    ) -> Result<ProofState<'a>, NatDefinitionElabError> {
+        let expected = expected.ok_or_else(|| error(TacticError::ExpectedGoal))?;
+        let target = self.instantiate(&expected)?;
+        let (root, mut goal) = self.proof_goal(target.clone())?;
+        let mut proof = self.empty_proof_state(target, root);
+        let mut columns = Vec::new();
+        // The pin's forallTelescopeReducing opens the entire expected function
+        // type. Fresh private locals preserve dependent and implicit binders.
+        loop {
+            self.tick()?;
+            let reduced = self.whnf(&goal.target)?;
+            let ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } = reduced.node()
+            else {
+                break;
+            };
+            let name = self.fresh_name()?;
+            let local = LocalDecl {
+                id: FVarId(name.clone()),
+                user_name: name.clone(),
+                type_: binder_type.clone(),
+                value: None,
+                binder_info: *binder_info,
+                index: self.txn.lctx.len(),
+            };
+            goal.target = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+            eliminate::add_local(&mut self.txn.lctx, &local);
+            goal.introduced.push(local);
+            columns.push(name);
+        }
+        if columns.is_empty() {
+            return Err(failure(SourceInferenceError::ExpectedFunction));
+        }
+        goal.lctx = self.txn.lctx.clone();
+        self.solve_empty_matrix(&mut proof, goal, &columns)?;
+        Ok(proof)
+    }
+
+    fn empty_proof_state<'a>(&self, target: Expr, root: Expr) -> ProofState<'a> {
+        ProofState {
+            extent: None,
+            saved: self.txn.lctx.clone(),
+            target,
+            root,
+            instructions: Vec::new(),
+            cursor: 0,
+            work: Vec::new(),
+            controls: Vec::new(),
+            owned_frame: None,
+        }
+    }
+
+    /// Name actual constructor fields so dependent specialization preserves the
+    /// remaining matrix columns. Names are private binders, never evidence.
+    fn empty_field_names(
+        &mut self,
+        family: &InductiveVal,
+    ) -> Result<HashMap<Name, Vec<Name>>, NatDefinitionElabError> {
+        let mut fields = HashMap::new();
+        for name in &family.ctors {
+            self.tick()?;
+            let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(name) else {
+                return Err(error(TacticError::UnsupportedEliminator));
+            };
+            let count = constructor.num_fields;
+            let mut names = Vec::new();
+            for _ in 0..count {
+                self.tick()?;
+                names.push(self.fresh_name()?);
+            }
+            fields.insert(name.clone(), names);
+        }
+        Ok(fields)
+    }
+
+    /// The pin's contradiction leaf searches empty indexed families with a
+    /// shared fuel of sixteen case splits. Only constructor fields descended
+    /// from the selected evidence participate; ambient hypotheses do not.
+    fn search_empty_indexed_goal(
+        &mut self,
+        goal: ProofGoal,
+        selected: FVarId,
+        fuel: &mut u8,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if *fuel == 0 {
+            return Ok(false);
+        }
+        self.txn.lctx = goal.lctx.clone();
+        let local = goal
+            .lctx
+            .find(&selected)
+            .ok_or_else(|| error(TacticError::EliminationLocal))?;
+        let type_ = self.whnf(&local.type_)?;
+        let (head, _) = operators::spine(&type_);
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name) else {
+            return Ok(false);
+        };
+        if !family.ctors.is_empty() && family.num_indices == 0 {
+            return Ok(false);
+        }
+        let family = family.clone();
+        *fuel -= 1;
+        let saved = self.clone();
+        let attempt = (|| {
+            let fields = self.empty_field_names(&family)?;
+            let mut proof =
+                self.empty_proof_state(goal.target.clone(), Expr::mvar(goal.id.clone()));
+            let mut branches = self.eliminate_proof_goal_with_substitutions(
+                &mut proof,
+                goal,
+                &eliminate::EliminationSyntax::RCases(fields),
+                false,
+                Some(&selected),
+                None,
+            )?;
+            while let Some(work) = proof.work.pop() {
+                self.tick()?;
+                match work {
+                    Work::Close(goal, value) => self.close_proof_goal(goal, value)?,
+                    Work::Goal(child) => {
+                        let branch = branches
+                            .remove(&child.id)
+                            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                        let mut closed = false;
+                        for mut field in branch.fields {
+                            self.tick()?;
+                            for step in &branch.substitutions {
+                                field = self.specialize_locals(&field, &step.replacements)?;
+                            }
+                            let ExprNode::FVar { id } = field.node() else {
+                                continue;
+                            };
+                            if self.search_empty_indexed_goal(child.clone(), id.clone(), fuel)? {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if !closed {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Err(failure(SourceInferenceError::Scope)),
+                }
+            }
+            Ok(true)
+        })();
+        match attempt {
+            Ok(true) => Ok(true),
+            result => {
+                let consumed = self.txn.budget.heartbeats_consumed;
+                let aux_names = self.aux_names.take();
+                *self = saved;
+                self.txn.budget.heartbeats_consumed = consumed;
+                self.aux_names = aux_names;
+                match result {
+                    Ok(false) => Ok(false),
+                    Err(problem) if backtrack::recoverable(&problem) => Ok(false),
+                    Err(problem) => Err(problem),
+                    Ok(true) => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn close_indexed_empty_leaf(
+        &mut self,
+        goal: ProofGoal,
+        evidence: &[Typed],
+    ) -> Result<bool, NatDefinitionElabError> {
+        for evidence in evidence {
+            self.tick()?;
+            self.txn.lctx = goal.lctx.clone();
+            let type_ = self.whnf(&evidence.type_)?;
+            let (head, _) = operators::spine(&type_);
+            if matches!(head.node(), ExprNode::Const { name, .. }
+                if name == &Name::from_components(["Eq"])
+                    || name == &Name::from_components(["HEq"]))
+            {
+                continue;
+            }
+            let ExprNode::FVar { id } = evidence.value.node() else {
+                continue;
+            };
+            if self.search_empty_indexed_goal(goal.clone(), id.clone(), &mut 16)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn solve_empty_matrix<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        columns: &[Name],
+    ) -> Result<(), NatDefinitionElabError> {
+        // The pin's ex-falso transition eliminates proof-valued families into
+        // False first. Eliminating Or or Exists directly into data is illegal,
+        // even if all of their branches are subsequently proved impossible.
+        self.txn.lctx = goal.lctx.clone();
+        let false_type = Expr::const_(Name::from_components(["False"]), Vec::new());
+        let (absurd, child) = self.proof_goal(false_type.clone())?;
+        let value = self
+            .empty_evidence(
+                &Typed {
+                    value: absurd,
+                    type_: false_type,
+                },
+                &goal.target,
+            )?
+            .ok_or_else(|| error(TacticError::UnsupportedEliminator))?;
+        self.solve_empty_false_goal(proof, child, columns, None)?;
+        self.close_proof_goal(goal, value)
+    }
+
+    fn solve_empty_false_goal<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        child: ProofGoal,
+        columns: &[Name],
+        mut remaining_splits: Option<u8>,
+    ) -> Result<(), NatDefinitionElabError> {
+        let mut pending = vec![EmptyTask::Split(
+            child,
+            columns.iter().cloned().collect(),
+            columns.to_vec(),
+        )];
+        while let Some(task) = pending.pop() {
+            self.tick()?;
+            let (goal, mut remaining, evidence) = match task {
+                EmptyTask::Close(goal, value) => {
+                    self.close_proof_goal(goal, value)?;
+                    continue;
+                }
+                EmptyTask::Split(goal, remaining, evidence) => (goal, remaining, evidence),
+            };
+            self.txn.lctx = goal.lctx.clone();
+            let Some(column) = remaining.pop_front() else {
+                let mut selected = Vec::new();
+                for name in evidence {
+                    self.tick()?;
+                    if let Some(local) = goal.lctx.find_by_user_name(&name) {
+                        selected.push(Typed {
+                            value: Expr::fvar(local.id.clone()),
+                            type_: local.type_.clone(),
+                        });
+                    }
+                }
+                match self.contradict_evidence_goal(goal.clone(), selected.clone()) {
+                    Ok(()) => continue,
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::NoContradiction,
+                    ))) => {
+                        if self.close_indexed_empty_leaf(goal, &selected)? {
+                            continue;
+                        }
+                        return Err(error(TacticError::EliminationCoverage));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let mut local = goal
+                .lctx
+                .find_by_user_name(&column)
+                .cloned()
+                .ok_or_else(|| error(TacticError::EliminationLocal))?;
+            // Follow exact aliases only. Every written value stays in the
+            // outer checked let telescope, including unused trailing inputs.
+            let mut seen = HashSet::new();
+            while let Some(value) = &local.value {
+                self.tick()?;
+                let ExprNode::FVar { id } = value.node() else {
+                    break;
+                };
+                if !seen.insert(local.id.clone()) {
+                    return Err(error(TacticError::EliminationLocal));
+                }
+                let Some(original) = goal.lctx.find(id) else {
+                    break;
+                };
+                local = original.clone();
+            }
+            let type_ = self.whnf(&local.type_)?;
+            let mut head = &type_;
+            while let ExprNode::App { f, .. } = head.node() {
+                self.tick()?;
+                head = f;
+            }
+            let family = match head.node() {
+                ExprNode::Const { name, .. } => match self.txn.env.find(name) {
+                    Some(ConstantInfo::Induct(family)) => Some(family.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(family) = family else {
+                pending.push(EmptyTask::Split(goal, remaining, evidence));
+                continue;
+            };
+            if let Some(splits) = &mut remaining_splits {
+                if *splits == 0 {
+                    return Err(error(TacticError::EliminationCoverage));
+                }
+                *splits -= 1;
+            }
+            let fields = self.empty_field_names(&family)?;
+            let mut ordered_fields = Vec::new();
+            for constructor in &family.ctors {
+                for field in &fields[constructor] {
+                    self.tick()?;
+                    ordered_fields.push(field.clone());
+                }
+            }
+            // Match.processConstructor first tries cases, so impossible
+            // indices can close even a recursive family. If live cases remain,
+            // the pin rolls it back rather than descending forever into Nat,
+            // lists, or an inductive with only recursive constructors.
+            let saved = family.is_rec.then(|| self.clone());
+            let original = family.is_rec.then(|| goal.clone());
+            let work_start = proof.work.len();
+            self.eliminate_proof_goal_with_indices(
+                proof,
+                goal,
+                &eliminate::EliminationSyntax::EmptyMatrix(fields),
+                false,
+                Some(&local.id),
+                None,
+            )?;
+            if let Some(saved) = saved
+                && proof.work[work_start..]
+                    .iter()
+                    .any(|work| matches!(work, Work::Goal(_)))
+            {
+                let consumed = self.txn.budget.heartbeats_consumed;
+                *self = saved;
+                self.txn.budget.heartbeats_consumed = consumed;
+                proof.work.truncate(work_start);
+                pending.push(EmptyTask::Split(
+                    original.expect("recursive case snapshot"),
+                    remaining,
+                    evidence,
+                ));
+                continue;
+            }
+            for work in proof.work.split_off(work_start) {
+                self.tick()?;
+                pending.push(match work {
+                    Work::Goal(child) => {
+                        let mut columns = remaining.clone();
+                        let mut evidence = evidence.clone();
+                        // Other constructors' names do not occur in this
+                        // branch. Solved fields have become let aliases; the
+                        // pin substitutes and drops those non-variable columns.
+                        for name in ordered_fields.iter().rev() {
+                            self.tick()?;
+                            if child
+                                .lctx
+                                .find_by_user_name(name)
+                                .is_some_and(|local| local.value.is_none())
+                            {
+                                columns.push_front(name.clone());
+                                evidence.push(name.clone());
+                            }
+                        }
+                        EmptyTask::Split(child, columns, evidence)
+                    }
+                    Work::Close(parent, value) => EmptyTask::Close(parent, value),
+                    _ => return Err(failure(SourceInferenceError::Scope)),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Discharge an omitted constructor branch of a source `match` using only
+    /// hypotheses introduced or specialized for this branch (never un-reverted
+    /// outer ambient hypotheses and never recursor induction hypotheses),
+    /// matching pinned `Match.processLeaf` (`Lean/Meta/Match/Match.lean:475-485`).
+    pub(super) fn try_close_impossible_match_branch(
+        &mut self,
+        goal: ProofGoal,
+        retained: &LocalContext,
+        excluded_ids: &HashSet<FVarId>,
+        excluded_names: &HashSet<Name>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let evidence: Vec<Typed> = goal
+            .lctx
+            .decls()
+            .iter()
+            .filter(|local| {
+                local.value.is_none()
+                    && !self.is_matrix_hypothesis(local)
+                    && !excluded_ids.contains(&local.id)
+                    && (local.user_name.is_anonymous()
+                        || !excluded_names.contains(&local.user_name))
+                    && retained
+                        .find(&local.id)
+                        .is_none_or(|outer| outer.type_ != local.type_)
+            })
+            .map(|local| Typed {
+                value: Expr::fvar(local.id.clone()),
+                type_: local.type_.clone(),
+            })
+            .collect();
+        if evidence.is_empty() {
+            return Ok(false);
+        }
+        let saved = self.clone();
+        let attempt = (|| -> Result<bool, NatDefinitionElabError> {
+            self.txn.lctx = goal.lctx.clone();
+            match self.contradict_evidence_goal(goal.clone(), evidence.clone()) {
+                Ok(()) => return Ok(true),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::NoContradiction,
+                ))) => {}
+                Err(problem) => return Err(problem),
+            }
+            self.txn.lctx = goal.lctx.clone();
+            let false_name = Name::from_components(["False"]);
+            if self.txn.env.contains(&false_name) {
+                let false_type = Expr::const_(false_name, Vec::new());
+                let (absurd, child) = self.proof_goal(false_type.clone())?;
+                if let Some(value) = self.empty_evidence(
+                    &Typed {
+                        value: absurd,
+                        type_: false_type,
+                    },
+                    &goal.target,
+                )? {
+                    if self.close_indexed_empty_leaf(child.clone(), &evidence)? {
+                        self.close_proof_goal(goal, value)?;
+                        return Ok(true);
+                    }
+                    // Destructure branch-specialized non-recursive inductives (e.g.
+                    // `Fin List.nil.length` -> `val` + `isLt : val < 0` in `List.get`),
+                    // mirroring `Match.lean`'s constructor transitions when `alts` is empty.
+                    self.txn.lctx = child.lctx.clone();
+                    let mut has_nonrec_inductive = false;
+                    for item in &evidence {
+                        self.tick()?;
+                        let type_ = self.whnf(&item.type_)?;
+                        let (head, _) = operators::spine(&type_);
+                        if let ExprNode::Const { name, .. } = head.node()
+                            && let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name)
+                            && !family.is_rec
+                            && !family.ctors.is_empty()
+                        {
+                            has_nonrec_inductive = true;
+                            break;
+                        }
+                    }
+                    if has_nonrec_inductive {
+                        let mut matrix_child = child;
+                        let mut columns = Vec::with_capacity(evidence.len());
+                        self.txn.lctx = matrix_child.lctx.clone();
+                        for item in &evidence {
+                            self.tick()?;
+                            let name = self.fresh_name()?;
+                            let local = LocalDecl {
+                                id: FVarId(name.clone()),
+                                user_name: name.clone(),
+                                type_: item.type_.clone(),
+                                value: Some(item.value.clone()),
+                                binder_info: BinderInfo::Default,
+                                index: self.txn.lctx.len(),
+                            };
+                            eliminate::add_local(&mut self.txn.lctx, &local);
+                            matrix_child.introduced.push(local);
+                            columns.push(name);
+                        }
+                        matrix_child.lctx = self.txn.lctx.clone();
+                        let mut proof = self.empty_proof_state(
+                            matrix_child.target.clone(),
+                            Expr::mvar(matrix_child.id.clone()),
+                        );
+                        self.solve_empty_false_goal(&mut proof, matrix_child, &columns, Some(16))?;
+                        self.close_proof_goal(goal, value)?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+            self.txn.lctx = goal.lctx.clone();
+            self.close_indexed_empty_leaf(goal, &evidence)
+        })();
+        match attempt {
+            Ok(true) => Ok(true),
+            result => {
+                let consumed = self.txn.budget.heartbeats_consumed;
+                let aux_names = self.aux_names.take();
+                *self = saved;
+                self.txn.budget.heartbeats_consumed = consumed;
+                self.aux_names = aux_names;
+                match result {
+                    Ok(false) => Ok(false),
+                    Err(problem) if backtrack::recoverable(&problem) => Ok(false),
+                    Err(problem) => Err(problem),
+                    Ok(true) => unreachable!(),
+                }
+            }
+        }
+    }
+}

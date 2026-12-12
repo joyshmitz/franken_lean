@@ -31,6 +31,14 @@
 //!   the one running it (bead `fln-cross-tree-baked-root-k60n`): the target directory is
 //!   shared across worktrees, so a rig can resolve, measure and report a whole verdict
 //!   about a repository that is not the one under test;
+//! * [`tcb_inventory`] — the functions of the workspace's own crates that the linker keeps
+//!   reachable from `fln_kernel::check` (bead `franken_lean-z8j.1.17`), read from the
+//!   `tcb-probe` binary's symbol table, so the trust base outside `fln-kernel/src` is counted
+//!   from the real call graph rather than a hand-kept list;
+//! * [`stdlib_frontier`] — the stdlib frontier coverage ratchet (bead
+//!   `franken_lean-z8j.1.16`): a fresh `check-olean --continue --json` frontier against the
+//!   retained receipt, failing on a lost module, a lost acceptance or a changed declaration
+//!   count, and reporting additions as improvements;
 //! * [`campaign`] — the Tribunal campaign frameworks (bead `fln-td9`): the mutation kill
 //!   ledger model, where a kill is only ever a stated-reason failure, inconclusive is
 //!   never promoted either way, and the denominator cannot shrink without evidence;
@@ -62,10 +70,14 @@ pub mod poison;
 pub mod precedence;
 pub mod public_surface;
 mod public_surface_generated;
+pub mod stdlib_frontier;
 pub mod suite_upgrade;
 pub mod syntax_hygiene;
+pub mod t2_differential;
+pub mod tcb_inventory;
 pub mod trace_replay;
 pub mod tree_identity;
+pub mod unfold_differential;
 pub mod witness;
 
 pub use fln_core::{checked_manifest_dir, checked_workspace_root};

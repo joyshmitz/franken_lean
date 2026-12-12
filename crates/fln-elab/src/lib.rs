@@ -21,20 +21,44 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aliases;
+pub mod arithmetic;
+pub mod aux_recursors;
+pub mod coe_decl;
+pub mod computed_fields;
 pub mod constraint;
 pub mod dataflow;
 pub mod decision;
+pub mod delaborator_tags;
+pub mod deprecations;
 pub mod effects;
+pub mod eliminator_tags;
+pub mod externs;
+pub mod grind_patterns;
+pub mod implemented_by;
+pub mod inductive;
 pub mod info;
+pub mod instances;
 pub mod lctx;
+pub mod macro_inline;
+pub mod match_pattern;
 pub mod messages;
 pub mod mvar;
+pub mod namespaces;
+pub mod native;
+pub mod never_extract;
+pub mod noncomputable;
 pub mod perturbation;
+pub mod protected_names;
+pub mod records;
+pub mod reducibility;
 pub mod scheduler;
 pub mod seed;
 pub mod source;
-mod source_diagnostic;
+pub mod symm;
+pub mod tactic_macros;
 pub mod txn;
+pub mod unbox;
 pub mod universe;
 
 pub use constraint::{Constraint, ConstraintId, ConstraintKind, ConstraintQueue};
@@ -50,7 +74,10 @@ pub use mvar::{
 };
 pub use perturbation::{PerturbationKind, PerturbationResult, PerturbationValidator};
 pub use scheduler::{DeterministicScheduler, ExecutionConfig, SchedulerOutput};
-pub use txn::{ElabBudget, ElabTxn, TxnCheckpoint, TxnOutcome};
+pub use txn::{
+    ChildTaskDrain, ElabBudget, ElabTxn, TXN_DISPOSITION_SCHEMA, TXN_DISPOSITION_VERSION,
+    TxnCheckpoint, TxnDispositionV1, TxnOutcome, TxnResolution,
+};
 pub use universe::UniverseStore;
 
 use fln_bignum::interop::literal_from_bignat;
@@ -75,9 +102,9 @@ pub enum NatDefinitionElabError {
     AnonymousDeclarationName,
     InvalidGeneratedEvaluationName,
     InvalidGeneratedCheckName,
-    CannotInferCheckType,
     AnonymousReferenceName,
     InvalidNaturalLiteral,
+    InvalidScientificLiteral,
     InvalidStringLiteral,
     TooManyParameters,
     Inference(source::SourceInferenceError),
@@ -98,11 +125,9 @@ impl std::fmt::Display for NatDefinitionElabError {
                 formatter,
                 "check name must be one numeric component below the anonymous root"
             ),
-            Self::CannotInferCheckType => {
-                write!(formatter, "bounded check term has no inferable type")
-            }
             Self::AnonymousReferenceName => write!(formatter, "reference name is anonymous"),
             Self::InvalidNaturalLiteral => write!(formatter, "natural literal is invalid"),
+            Self::InvalidScientificLiteral => write!(formatter, "scientific literal is invalid"),
             Self::InvalidStringLiteral => write!(formatter, "string literal is invalid"),
             Self::TooManyParameters => write!(formatter, "definition has too many parameters"),
             Self::Inference(error) => write!(formatter, "{error}"),
@@ -125,13 +150,24 @@ impl NatDefinitionFrontendError {
     /// user-facing position is available.
     ///
     /// Parse refusals delegate to [`NatDefinitionParseError::primary_offset`].
-    /// Elaboration refusals return `None`: [`NatDefinitionElabError`] does not
-    /// yet capture the offending token's position (the `Syntax` node carries it,
-    /// but the error type discards it), so a type error cannot be located in the
-    /// source until that variant is extended.
+    /// Tactic refusals with a recorded instruction position use that position.
     pub fn primary_offset(&self) -> Option<BytePos> {
         match self {
             Self::Parse(error) => error.primary_offset(),
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::Tactic(
+                    source::TacticError::NoGoals { offset }
+                    | source::TacticError::NativeDecideFalse { offset, .. }
+                    | source::TacticError::NativeDecideNoncomputable { offset, .. }
+                    | source::TacticError::KernelDecideFalse { offset, .. },
+                ),
+            )) => *offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
+            )) => failure.offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::InvalidMainType { offset },
+            )) => *offset,
             Self::Elaborate(_) => None,
         }
     }
@@ -223,6 +259,20 @@ fn expect_empty_null(
     expect_node(syntax, &Name::str(Name::anonymous(), "null"), 0, expected).map(|_| ())
 }
 
+/// A tactic's configuration slot holding the default: the pin's empty `optConfig`
+/// (`Init/Tactics.lean`), or the empty null node of syntax the elaborator builds itself.
+fn expect_default_config(
+    syntax: &Syntax,
+    expected: &'static str,
+) -> Result<(), NatDefinitionElabError> {
+    if matches!(syntax, Syntax::Node { kind, .. } if kind == &parser_kind(&["Tactic", "optConfig"]))
+    {
+        let parts = expect_node(syntax, &parser_kind(&["Tactic", "optConfig"]), 1, expected)?;
+        return expect_empty_null(&parts[0], expected);
+    }
+    expect_empty_null(syntax, expected)
+}
+
 fn expect_null_args<'a>(
     syntax: &'a Syntax,
     expected: &'static str,
@@ -250,156 +300,21 @@ fn expect_atom<'a>(
     Ok(val)
 }
 
-fn natural_digit(byte: u8) -> Option<u64> {
-    match byte {
-        b'0'..=b'9' => Some(u64::from(byte - b'0')),
-        b'a'..=b'f' => Some(u64::from(byte - b'a') + 10),
-        b'A'..=b'F' => Some(u64::from(byte - b'A') + 10),
-        _ => None,
-    }
-}
-
+// Elaboration reads numeric Syntax, including atoms constructed by macros.
+// The pin's public decoder accepts more spellings than its source lexer, and
+// retains a leading-zero restriction (`0_1` is invalid; `00_1` is one).
 fn decode_natural(spelling: &str) -> Result<Literal, NatDefinitionElabError> {
-    let (radix, digits) = match spelling.as_bytes() {
-        [b'0', b'b' | b'B', digits @ ..] => (2, digits),
-        [b'0', b'o' | b'O', digits @ ..] => (8, digits),
-        [b'0', b'x' | b'X', digits @ ..] => (16, digits),
-        digits => (10, digits),
-    };
-    if digits.is_empty()
-        || digits.last() == Some(&b'_')
-        || (radix == 10 && !digits.first().is_some_and(u8::is_ascii_digit))
-    {
-        return Err(NatDefinitionElabError::InvalidNaturalLiteral);
-    }
-    let compact = digits
-        .iter()
-        .copied()
-        .filter(|byte| *byte != b'_')
-        .collect::<Vec<_>>();
-    if compact.is_empty() {
-        return Err(NatDefinitionElabError::InvalidNaturalLiteral);
-    }
-
-    let value = if radix == 10 {
-        let decimal = std::str::from_utf8(&compact)
-            .map_err(|_| NatDefinitionElabError::InvalidNaturalLiteral)?;
-        BigNat::from_decimal(decimal).ok_or(NatDefinitionElabError::InvalidNaturalLiteral)?
-    } else {
-        let scale = BigNat::from_u64(radix);
-        let mut value = BigNat::zero();
-        for byte in compact {
-            let digit = natural_digit(byte).ok_or(NatDefinitionElabError::InvalidNaturalLiteral)?;
-            if digit >= radix {
-                return Err(NatDefinitionElabError::InvalidNaturalLiteral);
-            }
-            value = value.mul(&scale).add(&BigNat::from_u64(digit));
-        }
-        value
-    };
+    let value = fln_bignum::nat::literal::decode_nat_literal(spelling)
+        .ok_or(NatDefinitionElabError::InvalidNaturalLiteral)?;
     Ok(Literal::Nat(literal_from_bignat(&value)))
 }
 
-fn decode_hex_scalar(bytes: &[u8]) -> Result<char, NatDefinitionElabError> {
-    let mut value = 0_u32;
-    for byte in bytes {
-        let digit = natural_digit(*byte).ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-        value = value
-            .checked_mul(16)
-            .and_then(|value| value.checked_add(u32::try_from(digit).ok()?))
-            .ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-    }
-    // Pin `decodeQuotedChar` (`Init/Meta/Defs.lean:1096-1105`) feeds the
-    // digits to `Char.ofNat`. Invalid scalars (the UTF-16 surrogates a
-    // four-digit `\u` can name) become `'\0'`, not a decode failure
-    // (`Prelude.lean:2867-2870`). `char::from_u32` is the Rust refusal;
-    // using it here rejected `"\uD800"` while the pin accepted a NUL.
-    Ok(char::from_u32(value).unwrap_or('\0'))
-}
-
+/// `Syntax.isStrLit?`'s value ([`fln_syntax::literal::decode_string`], shared with the parser,
+/// which reads `syntax` declarations' atoms with it).
 fn decode_string(spelling: &str) -> Result<Literal, NatDefinitionElabError> {
-    if spelling.starts_with('r') {
-        let bytes = spelling.as_bytes();
-        let mut opener = 1;
-        while bytes.get(opener) == Some(&b'#') {
-            opener += 1;
-        }
-        if bytes.get(opener) != Some(&b'"') {
-            return Err(NatDefinitionElabError::InvalidStringLiteral);
-        }
-        let hashes = opener - 1;
-        let suffix = 1_usize
-            .checked_add(hashes)
-            .ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-        let content_start = opener + 1;
-        let content_stop = spelling
-            .len()
-            .checked_sub(suffix)
-            .filter(|stop| *stop >= content_start)
-            .ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-        if bytes.get(content_stop) != Some(&b'"')
-            || bytes[content_stop + 1..].iter().any(|byte| *byte != b'#')
-        {
-            return Err(NatDefinitionElabError::InvalidStringLiteral);
-        }
-        return Ok(Literal::Str(
-            spelling[content_start..content_stop].to_owned(),
-        ));
-    }
-
-    let content = spelling
-        .strip_prefix('"')
-        .and_then(|spelling| spelling.strip_suffix('"'))
-        .ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-    let mut decoded = String::new();
-    let mut chars = content.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            decoded.push(character);
-            continue;
-        }
-        let escaped = chars
-            .next()
-            .ok_or(NatDefinitionElabError::InvalidStringLiteral)?;
-        match escaped {
-            '\\' => decoded.push('\\'),
-            '"' => decoded.push('"'),
-            '\'' => decoded.push('\''),
-            'r' => decoded.push('\r'),
-            'n' => decoded.push('\n'),
-            't' => decoded.push('\t'),
-            'x' => {
-                let digits = chars.by_ref().take(2).collect::<String>();
-                if digits.len() != 2 {
-                    return Err(NatDefinitionElabError::InvalidStringLiteral);
-                }
-                decoded.push(decode_hex_scalar(digits.as_bytes())?);
-            }
-            'u' => {
-                let digits = chars.by_ref().take(4).collect::<String>();
-                if digits.len() != 4 {
-                    return Err(NatDefinitionElabError::InvalidStringLiteral);
-                }
-                decoded.push(decode_hex_scalar(digits.as_bytes())?);
-            }
-            // Pin `quotedCharCoreFn` (`Basic.lean:668`): a string gap starts
-            // only on a newline after `\`. `stringGapFn` then eats pin
-            // whitespace (`Char.isWhitespace`: space, tab, CR, LF) and
-            // refuses a second newline. Unicode White_Space (NBSP, form
-            // feed, …) is content, not gap.
-            '\n' => loop {
-                match chars.clone().next() {
-                    Some('\n') => return Err(NatDefinitionElabError::InvalidStringLiteral),
-                    Some(whitespace) if fln_syntax::literal::is_whitespace(whitespace) => {
-                        chars.next();
-                    }
-                    _ => break,
-                }
-            },
-            _ => return Err(NatDefinitionElabError::InvalidStringLiteral),
-        }
-    }
-    Ok(Literal::Str(decoded))
+    fln_syntax::literal::decode_string(spelling)
+        .map(Literal::Str)
+        .ok_or(NatDefinitionElabError::InvalidStringLiteral)
 }
 
 fn scalar_type(name: &Name, allow_string: bool) -> Option<Expr> {
@@ -490,18 +405,73 @@ pub fn elaborate_definition_in(
 /// Elaborate with native expected-type propagation and implicit inference.
 /// Every speculative assignment uses the caller's calibrated kernel budget.
 /// The returned declaration is still an untrusted candidate, not admission.
+/// This raw candidate API omits source effects; source publication should use
+/// [`elaborate_definition_with_effects_in_with_budget`] instead.
 pub fn elaborate_definition_in_with_budget(
     syntax: &Syntax,
     environment: &Environment,
     budget: Budget,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    match source::definition(syntax, environment, budget) {
-        Err(
-            error @ NatDefinitionElabError::Inference(
-                source::SourceInferenceError::UnknownConstant(_),
-            ),
-        ) => source_diagnostic::definition(syntax, environment, budget).ok_or(error),
-        result => result,
+    // An unknown name is an elaboration error, reported as the pin reports it. There is no
+    // K1 detour: a candidate rebuilt only to be kernel-rejected would relabel the pin's
+    // elaboration error as a kernel rejection.
+    source::definition(syntax, environment, budget)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// Elaborate an untrusted declaration together with effects selected by the
+/// successful elaboration. Both checkers must admit the candidate before the
+/// caller installs its effects in the checked successor.
+pub fn elaborate_definition_with_effects_in_with_budget(
+    syntax: &Syntax,
+    environment: &Environment,
+    budget: Budget,
+) -> Result<source::ElaboratedDeclaration, NatDefinitionElabError> {
+    elaborate_definition_with_effects_in_scope_with_budget(
+        syntax,
+        environment,
+        budget,
+        &source::scope::SourceScope::default(),
+    )
+}
+
+/// The pin words an unknown name `Unknown constant` when a proper prefix of it is a
+/// constant (`Nat.nope`, `f.nope`, `Nat.succ.nope`) and `Unknown identifier` otherwise
+/// (`missing`, `Foo.b` when only the namespace `Foo` exists), both under
+/// `lean.unknownIdentifier`. Measured on the pinned `lean` (v4.32.0), 2026-10-05.
+///
+/// Only the error is passed: the elaborator's entry points run on small host stacks, so the
+/// success value is never moved through an extra frame.
+#[inline(never)]
+fn with_pin_unknown_name_wording(
+    error: NatDefinitionElabError,
+    environment: &Environment,
+) -> NatDefinitionElabError {
+    match error {
+        // A reserved equation name (`f.eq_4` beyond `f`'s equations) resolves as a name at the
+        // pin, so it is an unknown identifier even though `f` is a constant.
+        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name))
+            if source::equation_theorems::target(environment, &name).is_some() =>
+        {
+            NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name))
+        }
+        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name)) => {
+            let mut prefix = name.parent();
+            let mut under_constant = false;
+            while !prefix.is_anonymous() {
+                if environment.contains(&prefix) {
+                    under_constant = true;
+                    break;
+                }
+                prefix = prefix.parent();
+            }
+            NatDefinitionElabError::Inference(if under_constant {
+                source::SourceInferenceError::UnknownMemberConstant(name)
+            } else {
+                source::SourceInferenceError::UnknownConstant(name)
+            })
+        }
+        error => error,
     }
 }
 
@@ -529,16 +499,74 @@ pub fn elaborate_evaluation_in_with_budget(
     environment: &Environment,
     budget: Budget,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    match source::query(syntax, generated_name.clone(), environment, budget, true) {
-        Err(
-            error @ NatDefinitionElabError::Inference(
-                source::SourceInferenceError::UnknownConstant(_),
-            ),
-        ) => {
-            source_diagnostic::evaluation(syntax, generated_name, environment, budget).ok_or(error)
-        }
-        result => result,
-    }
+    // As for definitions: an unknown name is the pin's elaboration error, not a K1 rejection.
+    source::query(syntax, generated_name, environment, budget, true)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// [`elaborate_evaluation_in_with_budget`] with names resolved in a source scope
+/// (enclosing namespaces and `open` declarations).
+pub fn elaborate_evaluation_in_scope_with_budget(
+    syntax: &Syntax,
+    generated_name: Name,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<Declaration, NatDefinitionElabError> {
+    source::scope::elaborate_evaluation(syntax, generated_name, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// [`elaborate_definition_in_with_budget`] with names declared and resolved in a
+/// source scope.
+/// This raw candidate API omits source effects; source publication should use
+/// [`elaborate_definition_with_effects_in_scope_with_budget`] instead.
+pub fn elaborate_definition_in_scope_with_budget(
+    syntax: &Syntax,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<Declaration, NatDefinitionElabError> {
+    source::scope::elaborate_definition(syntax, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// The metadata-bearing source declaration seam with names resolved in `scope`.
+pub fn elaborate_definition_with_effects_in_scope_with_budget(
+    syntax: &Syntax,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<source::ElaboratedDeclaration, NatDefinitionElabError> {
+    source::scope::elaborate_definition_with_effects(syntax, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// A `#check` candidate with names resolved in a source scope, and the positions of the section
+/// variables it is closed over (see [`source::scope::elaborate_check`]).
+pub fn elaborate_check_in_scope_with_budget(
+    syntax: &Syntax,
+    generated_name: Name,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
+    // An unknown name is the pin's "Unknown identifier `x`" here too, as for a definition.
+    source::scope::elaborate_check(syntax, generated_name, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// Elaborate a `#check` with its scratch prerequisites. Admit those in order
+/// before admitting the query candidate, and discard the resulting successor.
+pub fn elaborate_check_with_auxiliaries_in_scope_with_budget(
+    syntax: &Syntax,
+    generated_name: Name,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<source::ElaboratedCheck, NatDefinitionElabError> {
+    source::check_with_auxiliaries(syntax, generated_name, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
 }
 
 /// Elaborate one canonical bounded `Lean.Parser.Command.check` tree into a
@@ -563,12 +591,8 @@ pub fn elaborate_check_in_with_budget(
     environment: &Environment,
     budget: Budget,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    match source::query(syntax, generated_name, environment, budget, false) {
-        Err(NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(
-            _,
-        ))) => Err(NatDefinitionElabError::CannotInferCheckType),
-        result => result,
-    }
+    source::query(syntax, generated_name, environment, budget, false)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
 }
 
 fn elaborate_definition_with_types(
@@ -813,12 +837,63 @@ fn elaborate_atom(
         Syntax::Ident { val: name, .. } => {
             elaborate_nat_reference(name, locals, allow_string, environment)?
         }
+        // `nat_lit n` (`rawNatLit`): the pin's `elabRawNatLit` is `mkRawNatLit n`, a raw literal of
+        // type `Nat`, with no `OfNat` instance.
+        Syntax::Node { kind, args, .. }
+            if kind == &Name::from_components(["rawNatLit"]) && args.len() == 2 =>
+        {
+            let Syntax::Node { kind, args, .. } = &args[1] else {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "raw natural literal numeral",
+                });
+            };
+            let [Syntax::Atom { val: spelling, .. }] = args.as_slice() else {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "raw natural literal numeral",
+                });
+            };
+            if kind != &Name::str(Name::anonymous(), "num") {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "raw natural literal numeral",
+                });
+            }
+            Expr::lit(decode_natural(spelling)?)
+        }
         _ => {
             return Err(NatDefinitionElabError::UnexpectedSyntax {
                 expected: "supported scalar literal or constant identifier",
             });
         }
     })
+}
+
+fn hygiene_info_name(syntax: &Syntax) -> Result<&Name, NatDefinitionElabError> {
+    let [Syntax::Ident { val, .. }] = expect_node(
+        syntax,
+        &Name::from_components(["hygieneInfo"]),
+        1,
+        "hygiene information",
+    )?
+    else {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "hygiene information identifier",
+        });
+    };
+    // The parser starts with an anonymous name; quotations add macro scopes
+    // (Lean/Parser/Extra.lean, hygieneInfo). This is a scope identity, not a
+    // term reference, so a quoted name must remain intact for cdot matching.
+    Ok(val)
+}
+
+fn parenthesis_hygiene_name(syntax: &Syntax) -> Result<&Name, NatDefinitionElabError> {
+    let opener = expect_node(
+        syntax,
+        &parser_kind(&["Term", "hygienicLParen"]),
+        2,
+        "Lean.Parser.Term.hygienicLParen",
+    )?;
+    expect_atom(&opener[0], "(", "parenthesized term opener")?;
+    hygiene_info_name(&opener[1])
 }
 
 fn parenthesized_inner(syntax: &Syntax) -> Result<Option<&Syntax>, NatDefinitionElabError> {
@@ -834,29 +909,7 @@ fn parenthesized_inner(syntax: &Syntax) -> Result<Option<&Syntax>, NatDefinition
         3,
         "Lean.Parser.Term.paren",
     )?;
-    let opener = expect_node(
-        &parts[0],
-        &parser_kind(&["Term", "hygienicLParen"]),
-        2,
-        "Lean.Parser.Term.hygienicLParen",
-    )?;
-    expect_atom(&opener[0], "(", "parenthesized term opener")?;
-    let hygiene = expect_node(
-        &opener[1],
-        &Name::str(Name::anonymous(), "hygieneInfo"),
-        1,
-        "parenthesized term hygiene information",
-    )?;
-    let [Syntax::Ident { val, .. }] = hygiene else {
-        return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "anonymous parenthesis hygiene identifier",
-        });
-    };
-    if !val.is_anonymous() {
-        return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "anonymous parenthesis hygiene identifier",
-        });
-    }
+    parenthesis_hygiene_name(&parts[0])?;
     expect_atom(&parts[2], ")", "parenthesized term closer")?;
     Ok(Some(&parts[1]))
 }
@@ -867,6 +920,11 @@ enum BoundedInfixIntrinsic {
         intrinsic: Name,
     },
     ScalarBeq,
+    /// `notation:50 a:50 " ∈ " b:50 => Membership.mem b a` and `a ∉ b => ¬ (a ∈ b)`
+    /// (vendored `src/Init/Notation.lean:420-422`): the operands swap, and `∉` negates.
+    Membership {
+        negated: bool,
+    },
 }
 
 impl BoundedInfixIntrinsic {
@@ -874,13 +932,141 @@ impl BoundedInfixIntrinsic {
         match self {
             Self::Fixed { spelling, .. } => spelling,
             Self::ScalarBeq => "==",
+            Self::Membership { negated: false } => "∈",
+            Self::Membership { negated: true } => "∉",
         }
+    }
+
+    /// Whether `atom` spells this operator: its own spelling, or the ASCII alternative of a
+    /// `unicode(…)` notation, which is the same syntax at the pin (vendored
+    /// `Init/Notation.lean:375,404,405`: `unicode(" ≤ ", " <= ")`, `unicode(" ∧ ", " /\\ ")`,
+    /// `unicode(" ∨ ", " \\/ ")`). The pin's `unicodeSymbol` keeps the kind (`term_∧_`) and
+    /// records the spelling read as the atom.
+    fn spelled_by(&self, atom: &Syntax) -> bool {
+        let Syntax::Atom { val, .. } = atom else {
+            return false;
+        };
+        let ascii = match self.spelling() {
+            "≤" => Some("<="),
+            "∧" => Some("/\\"),
+            "∨" => Some("\\/"),
+            _ => None,
+        };
+        val == self.spelling() || ascii == Some(val.as_str())
     }
 }
 
 fn bounded_infix_intrinsic(kind: &Name, allow_string: bool) -> Option<BoundedInfixIntrinsic> {
+    if allow_string {
+        for (spelling, constant) in [
+            ("∧", "And"),
+            ("/\\", "And"),
+            ("∨", "Or"),
+            ("\\/", "Or"),
+            ("↔", "Iff"),
+            ("<->", "Iff"),
+            // `infixl " && " => and`: the notation's `and` is the `export Bool (and)`
+            // alias, resolved when the notation was declared.
+            ("&&", "Bool.and"),
+            ("||", "Bool.or"),
+        ] {
+            if kind == &Name::str(Name::anonymous(), format!("term_{spelling}_")) {
+                return Some(BoundedInfixIntrinsic::Fixed {
+                    spelling,
+                    intrinsic: Name::from_components(constant.split('.')),
+                });
+            }
+        }
+    }
+    if allow_string && kind == &Name::str(Name::anonymous(), "term_=_") {
+        return Some(BoundedInfixIntrinsic::Fixed {
+            spelling: "=",
+            intrinsic: Name::from_components(["Eq"]),
+        });
+    }
     if allow_string && kind == &Name::str(Name::anonymous(), "term_==_") {
         return Some(BoundedInfixIntrinsic::ScalarBeq);
+    }
+    if allow_string {
+        // Init's plain `infix`/`infixl`/`infixr` notations: ordinary applications of the
+        // function each names (`Init/Notation.lean`, `Init/Core.lean`,
+        // `Init/Control/Basic.lean`). Unlike `>>`, the monadic Boolean and bind
+        // notations do not thunk either operand or use expression-tree elaboration.
+        for (spelling, constant) in [
+            ("×", "Prod"),
+            ("×'", "PProd"),
+            ("∘", "Function.comp"),
+            ("∣", "Dvd.dvd"),
+            ("⊆", "HasSubset.Subset"),
+            ("⊂", "HasSSubset.SSubset"),
+            ("⊇", "Superset"),
+            ("⊃", "SSuperset"),
+            ("∪", "Union.union"),
+            ("∩", "Inter.inter"),
+            ("\\", "SDiff.sdiff"),
+            ("<$>", "Functor.map"),
+            ("<&>", "Functor.mapRev"),
+            ("<||>", "orM"),
+            ("<&&>", "andM"),
+            (">>=", "Bind.bind"),
+            (">=>", "Bind.kleisliRight"),
+            ("<=<", "Bind.kleisliLeft"),
+            ("=<<", "Bind.bindLeft"),
+            ("⊕", "Sum"),
+            ("⊕'", "PSum"),
+            ("•", "HSMul.hSMul"),
+            ("≍", "HEq"),
+            ("≈", "HasEquiv.Equiv"),
+        ] {
+            if kind == &Name::str(Name::anonymous(), format!("term_{spelling}_")) {
+                return Some(BoundedInfixIntrinsic::Fixed {
+                    spelling,
+                    intrinsic: Name::from_components(constant.split('.')),
+                });
+            }
+        }
+        // The bounded ranges, declared in namespace `Std` (`Init/Data/Range/Polymorphic`):
+        // `macro_rules | `($a...<$b) => ``(Rco.mk $a $b)` and the rest.
+        for (spelling, constant) in [
+            ("...<", "Rco"),
+            ("...", "Rco"),
+            ("...=", "Rcc"),
+            ("<...<", "Roo"),
+            ("<...", "Roo"),
+            ("<...=", "Roc"),
+        ] {
+            if kind == &Name::from_components(["Std", format!("term_{spelling}_").as_str()]) {
+                return Some(BoundedInfixIntrinsic::Fixed {
+                    spelling,
+                    intrinsic: Name::from_components(["Std", constant, "mk"]),
+                });
+            }
+        }
+        // Declared in namespace `List` (`Init/Data/List/Basic.lean`), so their kinds are too.
+        for (spelling, constant) in [
+            ("<+:", "IsPrefix"),
+            ("<:+", "IsSuffix"),
+            ("<:+:", "IsInfix"),
+        ] {
+            if kind == &Name::str(Name::from_components(["List"]), format!("term_{spelling}_")) {
+                return Some(BoundedInfixIntrinsic::Fixed {
+                    spelling,
+                    intrinsic: Name::from_components(["List", constant]),
+                });
+            }
+        }
+        // `infixl:33 " ^^ " => xor` in namespace `Bool` (`Init/Data/Bool.lean`).
+        if kind == &Name::str(Name::from_components(["Bool"]), "term_^^_") {
+            return Some(BoundedInfixIntrinsic::Fixed {
+                spelling: "^^",
+                intrinsic: Name::from_components(["Bool", "xor"]),
+            });
+        }
+        for (spelling, negated) in [("∈", false), ("∉", true)] {
+            if kind == &Name::str(Name::anonymous(), format!("term_{spelling}_")) {
+                return Some(BoundedInfixIntrinsic::Membership { negated });
+            }
+        }
     }
     let rows = [
         ("term_|||_", "|||", ["Nat", "lor"]),
@@ -894,7 +1080,7 @@ fn bounded_infix_intrinsic(kind: &Name, allow_string: bool) -> Option<BoundedInf
         ("term_<<<_", "<<<", ["Nat", "shiftLeft"]),
         ("term_>>>_", ">>>", ["Nat", "shiftRight"]),
         ("term_^_", "^", ["Nat", "pow"]),
-        ("term_<=_", "<=", ["Nat", "decLe"]),
+        ("term_≤_", "≤", ["Nat", "decLe"]),
         ("term_<_", "<", ["Nat", "decLt"]),
     ];
     for (syntax_kind, spelling, constant) in rows {
@@ -944,11 +1130,11 @@ fn elaborate_nonlet_term(
                 };
                 if let Some(intrinsic) = bounded_infix_intrinsic(kind, allow_string) {
                     let parts = expect_node(term, kind, 3, "bounded scalar infix expression")?;
-                    expect_atom(
-                        &parts[1],
-                        intrinsic.spelling(),
-                        "bounded scalar infix operator",
-                    )?;
+                    if !intrinsic.spelled_by(&parts[1]) {
+                        return Err(NatDefinitionElabError::UnexpectedSyntax {
+                            expected: "bounded scalar infix operator",
+                        });
+                    }
                     tasks.push(Task::ApplyInfix {
                         values_before: values.len(),
                         intrinsic,
@@ -1027,6 +1213,11 @@ fn elaborate_nonlet_term(
                     })?;
                 let intrinsic = match intrinsic {
                     BoundedInfixIntrinsic::Fixed { intrinsic, .. } => intrinsic,
+                    BoundedInfixIntrinsic::Membership { .. } => {
+                        return Err(NatDefinitionElabError::UnexpectedSyntax {
+                            expected: "an operator of the bounded definition grammar",
+                        });
+                    }
                     BoundedInfixIntrinsic::ScalarBeq => {
                         let left_type = infer_expr_type(&left, locals, environment);
                         let right_type = infer_expr_type(&right, locals, environment);
@@ -1384,31 +1575,64 @@ mod tests {
     }
 
     fn publish_test_axiom(environment: &Environment, name: &str, type_: Expr) -> Environment {
-        let declaration = Declaration::Axiom(AxiomVal {
-            base: ConstantVal {
-                name: Name::from_components(name.split('.')),
-                level_params: Vec::new(),
-                type_,
-            },
-            is_unsafe: false,
-        });
+        publish_test_declaration(
+            environment,
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: Name::from_components(name.split('.')),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                is_unsafe: false,
+            }),
+        )
+    }
+
+    fn publish_test_value(
+        environment: &Environment,
+        name: &str,
+        type_: Expr,
+        value: Expr,
+    ) -> Environment {
+        let name = Name::from_components(name.split('.'));
+        publish_test_declaration(
+            environment,
+            Declaration::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: name.clone(),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                value,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: vec![name],
+            }),
+        )
+    }
+
+    fn publish_test_declaration(
+        environment: &Environment,
+        declaration: Declaration,
+    ) -> Environment {
         let Outcome::Complete(admitted) = admit(environment, declaration, Budget::DEFAULT) else {
-            panic!("the bounded test axiom must reach a kernel verdict");
+            panic!("the bounded test declaration must reach a kernel verdict");
         };
         let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted)
         else {
-            panic!("the kernel-accepted test axiom must pass the empty council");
+            panic!("the kernel-accepted test declaration must pass the empty council");
         };
-        let Outcome::Complete(Published::Committed(DeclarationCommitted::Published(publication))) =
-            checked.publish(
-                DeclarationBudget::default(),
-                CollisionBudget::default(),
-                None,
-            )
-        else {
-            panic!("the checked test axiom must publish exactly once");
-        };
-        publication.environment
+        match checked.publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        ) {
+            Outcome::Complete(Published::Committed(DeclarationCommitted::Published(
+                publication,
+            ))) => publication.environment,
+            Outcome::Complete(Published::BlockCommitted(publication)) => publication.environment,
+            other => panic!("the checked test declaration must publish exactly once: {other:?}"),
+        }
     }
 
     fn binary_intrinsic(expression: &Expr) -> (&Name, &Expr, &Expr) {
@@ -1820,7 +2044,7 @@ mod tests {
                 expected: "Lean.Parser.Term.paren"
             })
         ));
-        for malformed in ["", "_1", "1_", "0x", "0x1_", "0b2"] {
+        for malformed in ["", "_1", "0_1", "0__1", "0b2", "0o8", "0xg", "٠1"] {
             assert_eq!(
                 decode_natural(malformed),
                 Err(NatDefinitionElabError::InvalidNaturalLiteral)
@@ -2112,9 +2336,7 @@ mod tests {
     #[test]
     fn scalar_bool_literals_resolve_to_exact_constructor_names() {
         let bool_ty = Expr::const_(Name::from_components(["Bool"]), Vec::new());
-        let env = publish_test_axiom(&nat_environment(), "Bool", Expr::sort(Level::one()));
-        let env = publish_test_axiom(&env, "Bool.false", bool_ty.clone());
-        let env = publish_test_axiom(&env, "Bool.true", bool_ty.clone());
+        let env = publish_test_declaration(&nat_environment(), seed::bool_seed_declaration());
 
         for (spelling, expected) in [
             ("true", "Bool.true"),
@@ -2164,7 +2386,12 @@ mod tests {
         assert!(matches!(body.node(), ExprNode::BVar { idx } if *idx == 0));
 
         let nat_ty = Expr::const_(Name::from_components(["Nat"]), Vec::new());
-        let env = publish_test_axiom(&nat_environment(), "true", nat_ty.clone());
+        let env = publish_test_value(
+            &nat_environment(),
+            "true",
+            nat_ty.clone(),
+            Expr::lit(Literal::Nat(NatLit::from_u64(7))),
+        );
         let parsed = parse_definition(b"def answer := true")
             .expect("an exact checked global named true remains source-spellable");
         let Declaration::Defn(global) = elaborate_definition_in(parsed.syntax(), &env)
@@ -2204,8 +2431,23 @@ mod tests {
             BinderInfo::Default,
         );
         let env = publish_test_axiom(&nat_environment(), "String", Expr::sort(Level::one()));
-        let env = publish_test_axiom(&env, "greet", string_ty.clone());
-        let env = publish_test_axiom(&env, "copy", copy_ty.clone());
+        let env = publish_test_value(
+            &env,
+            "greet",
+            string_ty.clone(),
+            Expr::lit(Literal::Str("hello".into())),
+        );
+        let env = publish_test_value(
+            &env,
+            "copy",
+            copy_ty.clone(),
+            Expr::lam(
+                Name::from_components(["value"]),
+                string_ty.clone(),
+                Expr::bvar(0).unwrap(),
+                BinderInfo::Default,
+            ),
+        );
 
         let parsed = parse_definition(b"def message := greet")
             .expect("an un-ascribed constant reference is in the scalar grammar");
@@ -2233,14 +2475,11 @@ mod tests {
             panic!("the alias command must elaborate to a definition");
         };
         assert_eq!(alias.base.type_, copy_ty);
-        let ExprNode::Lam {
-            binder_type, body, ..
-        } = alias.value.node()
-        else {
-            panic!("a function alias must eta-expand to a lambda");
-        };
-        assert_eq!(binder_type, &string_ty);
-        assert!(matches!(body.node(), ExprNode::App { .. }));
+        assert_eq!(
+            alias.value,
+            Expr::const_(Name::from_components(["copy"]), Vec::new()),
+            "source aliases retain their original expression and evaluation stage"
+        );
 
         let parsed = parse_definition(b"def message := let x := copy \"hi\"; x")
             .expect("an un-ascribed let of an application is in the scalar grammar");
@@ -2271,18 +2510,12 @@ mod tests {
     #[test]
     fn evaluation_command_elaborates_its_expression_without_a_fake_definition() {
         let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
-        let nat_add = Expr::forall_e(
-            Name::from_components(["left"]),
-            nat.clone(),
-            Expr::forall_e(
-                Name::from_components(["right"]),
-                nat.clone(),
-                nat.clone(),
-                BinderInfo::Default,
-            ),
-            BinderInfo::Default,
-        );
-        let environment = publish_test_axiom(&nat_environment(), "Nat.add", nat_add);
+        // A compiler check needs actual executable fixtures, not an axiom
+        // named Nat.add. Admit the same checked seed as the source front door.
+        let environment = seed::source_seed_declarations_iter()
+            .fold(Environment::new(), |environment, declaration| {
+                publish_test_declaration(&environment, declaration)
+            });
         let parsed = fln_parse::parse_source_command(b"#eval let x : Nat := 40; Nat.add x 2")
             .expect("the bounded evaluation command parses directly");
         let generated = Name::num(Name::anonymous(), 7);
@@ -2297,6 +2530,23 @@ mod tests {
         assert_eq!(evaluation.base.type_, nat);
         assert_eq!(evaluation.all, vec![evaluation.base.name.clone()]);
         assert!(matches!(evaluation.value.node(), ExprNode::LetE { .. }));
+
+        let computed = fln_parse::parse_source_command(
+            b"#eval let paid : Nat := Nat.add 40 2; fun (x : Nat) => x",
+        )
+        .expect("a function-valued evaluation retains its strict initializer");
+        let Declaration::Defn(computed) = elaborate_evaluation_in(
+            computed.syntax(),
+            Name::num(Name::anonymous(), 9),
+            &environment,
+        )
+        .expect("a function-valued evaluation elaborates without eta expansion") else {
+            panic!("evaluation must produce a checked definition candidate");
+        };
+        let ExprNode::LetE { body, .. } = computed.value.node() else {
+            panic!("evaluation must execute the initializer before returning a function");
+        };
+        assert!(matches!(body.node(), ExprNode::Lam { .. }));
 
         let source_name = Name::from_components(["pretendEval"]);
         assert_eq!(
@@ -2384,6 +2634,32 @@ mod tests {
                 expected: "Lean.Parser.Command.check"
             })
         ));
+
+        // An unknown name is the pin's `error(lean.unknownIdentifier)` through either entry
+        // point, naming it, as for a definition.
+        let unknown = fln_parse::parse_source_command(b"#check Missing")
+            .expect("the unknown-name check parses");
+        let scope = source::scope::SourceScope::default();
+        for refused in [
+            elaborate_check_in(
+                unknown.syntax(),
+                Name::num(Name::anonymous(), 12),
+                &environment,
+            ),
+            elaborate_check_in_scope_with_budget(
+                unknown.syntax(),
+                Name::num(Name::anonymous(), 13),
+                &environment,
+                Budget::DEFAULT,
+                &scope,
+            )
+            .map(|(declaration, _)| declaration),
+        ] {
+            assert_eq!(
+                refused.map(|_| ()).map_err(|error| error.to_string()),
+                Err("Unknown identifier `Missing`".to_owned())
+            );
+        }
     }
 
     #[test]

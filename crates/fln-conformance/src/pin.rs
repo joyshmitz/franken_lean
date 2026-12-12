@@ -61,6 +61,8 @@ pub enum PinRig {
     PublicSurfaceNoMockE2e,
     G04NoMockE2e,
     DiagnosticProjectionNoMockE2e,
+    OleanMixedProducerNoMockE2e,
+    FileScaleT2Differential,
 }
 
 impl PinRig {
@@ -78,6 +80,8 @@ impl PinRig {
         Self::PublicSurfaceNoMockE2e,
         Self::G04NoMockE2e,
         Self::DiagnosticProjectionNoMockE2e,
+        Self::OleanMixedProducerNoMockE2e,
+        Self::FileScaleT2Differential,
     ];
 
     /// The exact executable unit this record describes.
@@ -120,6 +124,12 @@ impl PinRig {
             Self::DiagnosticProjectionNoMockE2e => {
                 "test:fln-conformance::diag_render::diagnostic_projection_no_mock_e2e"
             }
+            Self::OleanMixedProducerNoMockE2e => {
+                "test:fln-conformance::olean_mixed_producer_no_mock_e2e::olean_mixed_producer_no_mock_e2e"
+            }
+            Self::FileScaleT2Differential => {
+                "test:fln-conformance::file_scale_t2_differential::file_scale_t2_differential_matches_ratchet_and_controls"
+            }
         }
     }
 
@@ -139,6 +149,8 @@ impl PinRig {
             Self::PublicSurfaceNoMockE2e => "PublicSurfaceNoMockE2e",
             Self::G04NoMockE2e => "G04NoMockE2e",
             Self::DiagnosticProjectionNoMockE2e => "DiagnosticProjectionNoMockE2e",
+            Self::OleanMixedProducerNoMockE2e => "OleanMixedProducerNoMockE2e",
+            Self::FileScaleT2Differential => "FileScaleT2Differential",
         }
     }
 
@@ -157,6 +169,8 @@ impl PinRig {
             Self::PublicSurfaceNoMockE2e => "public_surface_no_mock_e2e",
             Self::G04NoMockE2e => "g0_4_no_mock_e2e",
             Self::DiagnosticProjectionNoMockE2e => "diagnostic_projection_no_mock_e2e",
+            Self::OleanMixedProducerNoMockE2e => "olean_mixed_producer_no_mock_e2e",
+            Self::FileScaleT2Differential => "file_scale_t2_differential",
         }
     }
 
@@ -442,15 +456,29 @@ fn field_from_lock(lock: &str, prefix: &str) -> Option<String> {
         .find_map(|field| field.strip_prefix(prefix).map(str::to_string))
 }
 
-/// The pinned `lean` binary. `FLN_REFERENCE_BIN` overrides for hosts that install the
-/// toolchain elsewhere; otherwise the elan layout for the tag the lock pins.
+/// The pinned `lean` binary. `FLN_REFERENCE_BIN` and `FLN_REFERENCE_LEAN`
+/// override for hosts that install the toolchain elsewhere; otherwise the elan
+/// layout (`ELAN_HOME` or `HOME/.elan`) for the tag the lock pins.
 pub fn pinned_lean() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FLN_REFERENCE_BIN") {
-        let p = PathBuf::from(path);
-        return p.is_file().then_some(p);
+    for var in ["FLN_REFERENCE_BIN", "FLN_REFERENCE_LEAN"] {
+        if let Some(path) = std::env::var_os(var) {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
     }
-    let home = std::env::var("HOME").ok()?;
     let tag = pinned_tag()?;
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let p = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("bin/lean");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
     let p = PathBuf::from(home)
         .join(".elan/toolchains")
         .join(format!("leanprover--lean4---{tag}"))

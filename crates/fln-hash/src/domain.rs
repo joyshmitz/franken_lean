@@ -37,6 +37,9 @@ impl std::fmt::Display for Digest {
 pub enum Domain {
     /// Content digest of a single declaration (Ledger decl records, §13).
     DeclContent,
+    /// One expression node inside a declaration's content: its own fields and its
+    /// children's digests (bead fln-merkle-decl-digest-80ni).
+    ExprNode,
     /// The logical root of an environment commit (§7.1) — the cache key the Ledger,
     /// receipts, and Envoy all speak.
     LogicalRoot,
@@ -80,6 +83,10 @@ pub enum Domain {
     ArtifactClosure,
     /// Exact bytes of one emitted executable artifact.
     ArtifactProduct,
+    /// Canonical static IR graph analysis data, never kernel authority.
+    IrCallGraph,
+    /// Exact bytes of an input census partition used to classify an IR graph.
+    IrPartition,
     /// Tribunal fixture and corpus identity (test apparatus only).
     Fixture,
 }
@@ -88,7 +95,12 @@ impl Domain {
     /// The frozen `derive_key` context string.
     pub const fn tag(self) -> &'static str {
         match self {
-            Domain::DeclContent => "fln 2026 domain decl-content/1",
+            // A new tag, not a new version of the old one: expressions are hashed as
+            // DAGs under `ExprNode`, so a shared subterm is hashed once (bead
+            // fln-merkle-decl-digest-80ni). The retired "decl-content/1" hashed their
+            // tree encodings, and no digest under it is a digest under this one.
+            Domain::DeclContent => "fln 2026 domain decl-content-dag/1",
+            Domain::ExprNode => "fln 2026 domain expr-node/1",
             Domain::LogicalRoot => "fln 2026 domain logical-root/1",
             Domain::ExtensionDelta => "fln 2026 domain extension-delta/1",
             Domain::OptionsSet => "fln 2026 domain options-set/1",
@@ -106,14 +118,17 @@ impl Domain {
             Domain::ArtifactClosureComponent => "fln 2026 domain artifact-closure-component/1",
             Domain::ArtifactClosure => "fln 2026 domain artifact-closure/1",
             Domain::ArtifactProduct => "fln 2026 domain artifact-product/1",
+            Domain::IrCallGraph => "fln 2026 domain ir-call-graph/1",
+            Domain::IrPartition => "fln 2026 domain ir-partition/1",
             Domain::Fixture => "fln 2026 domain fixture/1",
         }
     }
 
     /// Every registered domain, for registry-wide tests (pairwise distinctness,
     /// frozen-vector stability).
-    pub const ALL: [Domain; 19] = [
+    pub const ALL: [Domain; 22] = [
         Domain::DeclContent,
+        Domain::ExprNode,
         Domain::LogicalRoot,
         Domain::ExtensionDelta,
         Domain::OptionsSet,
@@ -131,22 +146,132 @@ impl Domain {
         Domain::ArtifactClosureComponent,
         Domain::ArtifactClosure,
         Domain::ArtifactProduct,
+        Domain::IrCallGraph,
+        Domain::IrPartition,
         Domain::Fixture,
     ];
 }
 
 /// An incremental hasher bound to its domain at construction — there is no way to
 /// obtain one without naming a registered domain.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DomainHasher {
     inner: blake3::Hasher,
 }
 
+impl Domain {
+    #[inline]
+    const fn key_words(self) -> [u32; 8] {
+        const DECL_CONTENT: [u32; 8] = blake3::derive_key_words_short(Domain::DeclContent.tag());
+        const EXPR_NODE: [u32; 8] = blake3::derive_key_words_short(Domain::ExprNode.tag());
+        const LOGICAL_ROOT: [u32; 8] = blake3::derive_key_words_short(Domain::LogicalRoot.tag());
+        const EXTENSION_DELTA: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ExtensionDelta.tag());
+        const OPTIONS_SET: [u32; 8] = blake3::derive_key_words_short(Domain::OptionsSet.tag());
+        const RECEIPT: [u32; 8] = blake3::derive_key_words_short(Domain::Receipt.tag());
+        const TRANSPARENCY_LEAF: [u32; 8] =
+            blake3::derive_key_words_short(Domain::TransparencyLeaf.tag());
+        const TRANSPARENCY_NODE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::TransparencyNode.tag());
+        const CACHE_KEY: [u32; 8] = blake3::derive_key_words_short(Domain::CacheKey.tag());
+        const OPERATIONAL_META: [u32; 8] =
+            blake3::derive_key_words_short(Domain::OperationalMeta.tag());
+        const CANONICAL_SCHEMA: [u32; 8] =
+            blake3::derive_key_words_short(Domain::CanonicalSchema.tag());
+        const MODULE_PROVENANCE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ModuleProvenance.tag());
+        const SHADOW_SEMANTIC: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowSemantic.tag());
+        const SHADOW_TELEMETRY: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowTelemetry.tag());
+        const SHADOW_PUBLICATION: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowPublication.tag());
+        const SHADOW_SAMPLING: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowSampling.tag());
+        const ARTIFACT_CLOSURE_COMPONENT: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactClosureComponent.tag());
+        const ARTIFACT_CLOSURE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactClosure.tag());
+        const ARTIFACT_PRODUCT: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactProduct.tag());
+        const IR_CALL_GRAPH: [u32; 8] = blake3::derive_key_words_short(Domain::IrCallGraph.tag());
+        const IR_PARTITION: [u32; 8] = blake3::derive_key_words_short(Domain::IrPartition.tag());
+        const FIXTURE: [u32; 8] = blake3::derive_key_words_short(Domain::Fixture.tag());
+        match self {
+            Domain::DeclContent => DECL_CONTENT,
+            Domain::ExprNode => EXPR_NODE,
+            Domain::LogicalRoot => LOGICAL_ROOT,
+            Domain::ExtensionDelta => EXTENSION_DELTA,
+            Domain::OptionsSet => OPTIONS_SET,
+            Domain::Receipt => RECEIPT,
+            Domain::TransparencyLeaf => TRANSPARENCY_LEAF,
+            Domain::TransparencyNode => TRANSPARENCY_NODE,
+            Domain::CacheKey => CACHE_KEY,
+            Domain::OperationalMeta => OPERATIONAL_META,
+            Domain::CanonicalSchema => CANONICAL_SCHEMA,
+            Domain::ModuleProvenance => MODULE_PROVENANCE,
+            Domain::ShadowSemantic => SHADOW_SEMANTIC,
+            Domain::ShadowTelemetry => SHADOW_TELEMETRY,
+            Domain::ShadowPublication => SHADOW_PUBLICATION,
+            Domain::ShadowSampling => SHADOW_SAMPLING,
+            Domain::ArtifactClosureComponent => ARTIFACT_CLOSURE_COMPONENT,
+            Domain::ArtifactClosure => ARTIFACT_CLOSURE,
+            Domain::ArtifactProduct => ARTIFACT_PRODUCT,
+            Domain::IrCallGraph => IR_CALL_GRAPH,
+            Domain::IrPartition => IR_PARTITION,
+            Domain::Fixture => FIXTURE,
+        }
+    }
+}
+
 impl DomainHasher {
+    #[inline]
     pub fn new(domain: Domain) -> DomainHasher {
         DomainHasher {
-            inner: blake3::Hasher::new_derive_key(domain.tag()),
+            inner: blake3::Hasher::new_with_derived_key(domain.key_words()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn hash_one_shot(domain: Domain, bytes: &[u8]) -> Digest {
+        Digest(blake3::Hasher::hash_one_shot_derived(
+            &domain.key_words(),
+            bytes,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn hash_app_record(domain: Domain, tag: u8, fd: &Digest, ad: &Digest) -> Digest {
+        Digest(blake3::Hasher::hash_app_derived(
+            &domain.key_words(),
+            tag,
+            &fd.0,
+            &ad.0,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn hash_batch_app_records<const N: usize>(
+        domain: Domain,
+        tag: u8,
+        pairs: &[([u8; 32], [u8; 32]); N],
+    ) -> [Digest; N] {
+        let raw = blake3::Hasher::hash_batch_n_app_derived::<N>(&domain.key_words(), tag, pairs);
+        std::array::from_fn(|i| Digest(raw[i]))
+    }
+
+    #[inline]
+    pub(crate) fn hash_batch_single_block<const N: usize>(
+        domain: Domain,
+        blocks: &[[u8; 64]; N],
+        lens: &[u32; N],
+    ) -> [Digest; N] {
+        let raw = blake3::Hasher::hash_batch_n_single_block_derived::<N>(
+            &domain.key_words(),
+            blocks,
+            lens,
+        );
+        std::array::from_fn(|i| Digest(raw[i]))
     }
 
     pub fn update(&mut self, bytes: &[u8]) -> &mut DomainHasher {
@@ -232,6 +357,7 @@ mod tests {
     fn row_name(domain: Domain) -> &'static str {
         match domain {
             Domain::DeclContent => "DeclContent",
+            Domain::ExprNode => "ExprNode",
             Domain::LogicalRoot => "LogicalRoot",
             Domain::ExtensionDelta => "ExtensionDelta",
             Domain::OptionsSet => "OptionsSet",
@@ -249,6 +375,8 @@ mod tests {
             Domain::ArtifactClosureComponent => "ArtifactClosureComponent",
             Domain::ArtifactClosure => "ArtifactClosure",
             Domain::ArtifactProduct => "ArtifactProduct",
+            Domain::IrCallGraph => "IrCallGraph",
+            Domain::IrPartition => "IrPartition",
             Domain::Fixture => "Fixture",
         }
     }
@@ -358,7 +486,42 @@ mod tests {
 
     use fln_core::name::Name;
 
-    const DOMAIN_VECTORS: &str = include_str!("../fixtures/domain_vectors.txt");
+    // The recorded hosts attested this immutable historical vector set.
+    const HISTORICAL_DOMAIN_VECTORS: &str = include_str!("../fixtures/domain_vectors.txt");
+    // Current registry coverage extends, rather than rewrites, that evidence.
+    const DOMAIN_VECTORS: &str = concat!(
+        include_str!("../fixtures/domain_vectors.txt"),
+        include_str!("../fixtures/ir_domain_vectors.txt"),
+    );
+
+    /// The producer of `domain_vectors.txt`'s rows, so a registry change is regenerated by
+    /// code rather than by hand (added for bead fln-merkle-decl-digest-80ni). Run with
+    /// `-- --nocapture` and replace the fixture's rows with the `fln-domain-vector-row`
+    /// lines, keeping its header. Its own output must satisfy the contract.
+    #[test]
+    fn emit_domain_vector_rows_for_regeneration() {
+        let inputs = fixture_inputs();
+        let mut fixture = String::from("# schema fln-domain-vectors/1\n");
+        for domain in Domain::ALL {
+            let digests: Vec<String> = inputs
+                .iter()
+                .map(|input| hash(domain, input).to_hex())
+                .collect();
+            let row = format!(
+                "{}|{}|{}",
+                row_name(domain),
+                domain.tag(),
+                digests.join("|")
+            );
+            println!("fln-domain-vector-row {row}");
+            fixture.push_str(&row);
+            fixture.push('\n');
+        }
+        assert_eq!(
+            check_domain_vector_contract(&fixture),
+            Ok(Domain::ALL.len())
+        );
+    }
 
     #[test]
     fn every_domain_tag_and_digest_matches_the_frozen_fixture() {
@@ -457,7 +620,10 @@ mod tests {
 
         // THIS host must reproduce the consensus. This is what makes the file evidence
         // rather than a claim: it is re-checked wherever the suite runs.
-        let here_digest = hash(Domain::Fixture, DOMAIN_VECTORS.as_bytes()).to_hex();
+        // This claim remains scoped to the bytes those hosts actually ran.
+        // The new IR domains are covered by the whole-registry vector tests,
+        // not retroactively attributed to these historical hosts.
+        let here_digest = hash(Domain::Fixture, HISTORICAL_DOMAIN_VECTORS.as_bytes()).to_hex();
         assert_eq!(
             Some(here_digest.as_str()),
             digests.iter().next().copied(),
@@ -558,8 +724,8 @@ mod tests {
         // A TAG EDIT — the drift this fixture exists for. Before it, this change
         // re-digested every artifact in the program and no test failed.
         let retagged = plant(
-            "fln 2026 domain decl-content/1",
-            "fln 2026 domain decl-content/2",
+            "fln 2026 domain decl-content-dag/1",
+            "fln 2026 domain decl-content-dag/2",
         );
         let error = check_domain_vector_contract(&retagged).expect_err("a tag edit must fail");
         assert!(error.contains("tag drifted"), "{error}");

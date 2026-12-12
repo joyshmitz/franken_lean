@@ -7,6 +7,44 @@
 //! `matches!(v, Verdict::Rejected(_))` passes when the wrong law refused, which
 //! is how a rule stops being tested without any test going red.
 
+#[path = "admit/proof_irrelevance.rs"]
+mod proof_irrelevance;
+
+#[path = "admit/higher_order.rs"]
+mod higher_order;
+
+#[path = "admit/propositions.rs"]
+mod propositions;
+
+#[path = "admit/closed_subterm_origins.rs"]
+mod closed_subterm_origins;
+#[path = "admit/function_eta.rs"]
+mod function_eta;
+#[path = "admit/identical_unfolding.rs"]
+mod identical_unfolding;
+#[path = "admit/indexed.rs"]
+mod indexed;
+#[path = "admit/k_gate_lazy_conversion.rs"]
+mod k_gate_lazy_conversion;
+#[path = "admit/k_gate_proof_irrelevance.rs"]
+mod k_gate_proof_irrelevance;
+#[path = "admit/k_like.rs"]
+mod k_like;
+#[path = "admit/lazy_local_reservation.rs"]
+mod lazy_local_reservation;
+#[path = "admit/quotient_computation.rs"]
+mod quotient_computation;
+#[path = "admit/recursor_conversion.rs"]
+mod recursor_conversion;
+#[path = "admit/reduced_telescopes.rs"]
+mod reduced_telescopes;
+#[path = "admit/repeated_descent.rs"]
+mod repeated_descent;
+#[path = "admit/structure_eta.rs"]
+mod structure_eta;
+#[path = "admit/unit_like.rs"]
+mod unit_like;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 
@@ -522,6 +560,13 @@ fn enumeration_entries(recursor_motive_binder: BinderInfo) -> Vec<ConstantEntry>
 }
 
 fn dependent_field_inductive_entries() -> Vec<ConstantEntry> {
+    dependent_field_inductive_entries_at(Level::zero(), Level::one())
+}
+
+fn dependent_field_inductive_entries_at(
+    field_universe: Level,
+    record_universe: Level,
+) -> Vec<ConstantEntry> {
     let witness = primary_name("Witness");
     let make = Name::str(witness.clone(), "mk");
     let u_name = primary_name("u");
@@ -532,7 +577,7 @@ fn dependent_field_inductive_entries() -> Vec<ConstantEntry> {
     let constructor_type = primary_pi(
         "proposition",
         BinderInfo::Default,
-        Expr::sort(Level::zero()),
+        Expr::sort(field_universe.clone()),
         primary_pi("proof", BinderInfo::Default, bv(0), witness_expr()),
     );
     let motive_type = primary_pi(
@@ -544,7 +589,7 @@ fn dependent_field_inductive_entries() -> Vec<ConstantEntry> {
     let minor_type = primary_pi(
         "proposition",
         BinderInfo::Default,
-        Expr::sort(Level::zero()),
+        Expr::sort(field_universe.clone()),
         primary_pi(
             "proof",
             BinderInfo::Default,
@@ -576,7 +621,7 @@ fn dependent_field_inductive_entries() -> Vec<ConstantEntry> {
             minor_type,
             Expr::lam(
                 primary_name("proposition"),
-                Expr::sort(Level::zero()),
+                Expr::sort(field_universe.clone()),
                 Expr::lam(
                     primary_name("proof"),
                     bv(0),
@@ -594,7 +639,7 @@ fn dependent_field_inductive_entries() -> Vec<ConstantEntry> {
             checker_name("Witness"),
             ConstantDeclaration::inductive(
                 Vec::new(),
-                decoded(&Expr::sort(Level::one())),
+                decoded(&Expr::sort(record_universe)),
                 ConstantSafety::Safe,
                 InductiveDeclaration::new(
                     0,
@@ -1000,10 +1045,28 @@ fn init_option_entries() -> Vec<ConstantEntry> {
 /// family. The `cons` minor premise must carry the recursive hypothesis and
 /// the second rule must rebuild the recursive recursor call.
 fn init_list_entries() -> Vec<ConstantEntry> {
-    let list = checker_name("List");
-    let nil = checker_qualified(&["List", "nil"]);
-    let cons = checker_qualified(&["List", "cons"]);
-    let rec = checker_qualified(&["List", "rec"]);
+    named_list_entries("List", UniformMutation::None)
+}
+
+#[derive(Clone, Copy)]
+enum UniformMutation {
+    None,
+    RecursiveOnHead,
+    RecursiveOnWholeConstructor,
+    SwapRecursiveMinors,
+    SwapRecursiveUniverses,
+    WrongMinorFieldType,
+    TooLargeFieldUniverse,
+    FalseRecursiveFlag,
+}
+
+// This hand-written universe-polymorphic fixture does not call the primary
+// inductive generator. Its variable name must not select a checker special case.
+fn named_list_entries(family: &str, mutation: UniformMutation) -> Vec<ConstantEntry> {
+    let list = checker_name(family);
+    let nil = checker_qualified(&[family, "nil"]);
+    let cons = checker_qualified(&[family, "cons"]);
+    let rec = checker_qualified(&[family, "rec"]);
     let u_name = checker_name("u");
     let v_name = checker_name("v");
     let u = Level::param(primary_name("u"));
@@ -1011,13 +1074,13 @@ fn init_list_entries() -> Vec<ConstantEntry> {
     let parameter_type = || Expr::sort(Level::succ(u.clone()).expect("universe successor packs"));
     let list_expr = |parameter: Expr| {
         Expr::app(
-            Expr::const_(primary_name("List"), vec![u.clone()]),
+            Expr::const_(primary_name(family), vec![u.clone()]),
             parameter,
         )
     };
     let nil_expr = |parameter: Expr| {
         Expr::app(
-            Expr::const_(Name::from_components(["List", "nil"]), vec![u.clone()]),
+            Expr::const_(Name::from_components([family, "nil"]), vec![u.clone()]),
             parameter,
         )
     };
@@ -1025,7 +1088,7 @@ fn init_list_entries() -> Vec<ConstantEntry> {
         Expr::app(
             Expr::app(
                 Expr::app(
-                    Expr::const_(Name::from_components(["List", "cons"]), vec![u.clone()]),
+                    Expr::const_(Name::from_components([family, "cons"]), vec![u.clone()]),
                     parameter,
                 ),
                 head,
@@ -1047,7 +1110,11 @@ fn init_list_entries() -> Vec<ConstantEntry> {
         primary_pi(
             "head",
             BinderInfo::Default,
-            bv(2),
+            if matches!(mutation, UniformMutation::WrongMinorFieldType) {
+                Expr::sort(Level::zero())
+            } else {
+                bv(2)
+            },
             primary_pi(
                 "tail",
                 BinderInfo::Default,
@@ -1110,10 +1177,24 @@ fn init_list_entries() -> Vec<ConstantEntry> {
     );
     let recursive_call = {
         let recursor = Expr::const_(
-            Name::from_components(["List", "rec"]),
-            vec![v.clone(), u.clone()],
+            Name::from_components([family, "rec"]),
+            if matches!(mutation, UniformMutation::SwapRecursiveUniverses) {
+                vec![u.clone(), v.clone()]
+            } else {
+                vec![v.clone(), u.clone()]
+            },
         );
-        [bv(5), bv(4), bv(3), bv(2), bv(0)]
+        let smaller = match mutation {
+            UniformMutation::RecursiveOnHead => bv(1),
+            UniformMutation::RecursiveOnWholeConstructor => cons_expr(bv(5), bv(1), bv(0)),
+            _ => bv(0),
+        };
+        let (nil, cons) = if matches!(mutation, UniformMutation::SwapRecursiveMinors) {
+            (bv(2), bv(3))
+        } else {
+            (bv(3), bv(2))
+        };
+        [bv(5), bv(4), nil, cons, smaller]
             .into_iter()
             .fold(recursor, Expr::app)
     };
@@ -1166,7 +1247,7 @@ fn init_list_entries() -> Vec<ConstantEntry> {
                     vec![list.clone()],
                     vec![nil.clone(), cons.clone()],
                     0,
-                    true,
+                    !matches!(mutation, UniformMutation::FalseRecursiveFlag),
                     false,
                 ),
             ),
@@ -1196,7 +1277,11 @@ fn init_list_entries() -> Vec<ConstantEntry> {
                     primary_pi(
                         "head",
                         BinderInfo::Default,
-                        bv(0),
+                        if matches!(mutation, UniformMutation::TooLargeFieldUniverse) {
+                            parameter_type()
+                        } else {
+                            bv(0)
+                        },
                         primary_pi(
                             "tail",
                             BinderInfo::Default,
@@ -1232,35 +1317,66 @@ fn init_list_entries() -> Vec<ConstantEntry> {
     ]
 }
 
-/// `Init.Empty` has no constructor rows, but its recursor still must be
+/// An empty family has no constructor rows, but its recursor still must be
 /// reconstructed rather than treated as an empty success.
-fn init_empty_entries() -> Vec<ConstantEntry> {
-    let empty = checker_name("Empty");
-    let rec = checker_qualified(&["Empty", "rec"]);
+fn empty_entries(family: &str, parameterized: bool) -> Vec<ConstantEntry> {
+    let empty = checker_name(family);
+    let rec = checker_qualified(&[family, "rec"]);
     let u_name = checker_name("u");
     let u = Level::param(primary_name("u"));
-    let empty_expr = || Expr::const_(primary_name("Empty"), Vec::new());
     let bv = |index| Expr::bvar(index).expect("packs");
-    let motive_type = primary_pi("t", BinderInfo::Default, empty_expr(), Expr::sort(u));
-    let recursor_type = primary_pi(
+    let empty_expr = |parameter_depth| {
+        let head = Expr::const_(primary_name(family), Vec::new());
+        if parameterized {
+            Expr::app(head, bv(parameter_depth))
+        } else {
+            head
+        }
+    };
+    let motive_type = primary_pi("t", BinderInfo::Default, empty_expr(0), Expr::sort(u));
+    let mut recursor_type = primary_pi(
         "motive",
         BinderInfo::Default,
         motive_type.clone(),
         primary_pi(
             "t",
             BinderInfo::Default,
-            empty_expr(),
+            empty_expr(1),
             Expr::app(bv(1), bv(0)),
         ),
     );
+    let mut family_type = Expr::sort(Level::one());
+    if parameterized {
+        family_type = primary_pi(
+            "A",
+            BinderInfo::Default,
+            Expr::sort(Level::one()),
+            family_type,
+        );
+        recursor_type = primary_pi(
+            "A",
+            BinderInfo::Implicit,
+            Expr::sort(Level::one()),
+            recursor_type,
+        );
+    }
+    let parameters = u32::from(parameterized);
     vec![
         ConstantEntry::new(
             empty.clone(),
             ConstantDeclaration::inductive(
                 Vec::new(),
-                decoded(&Expr::sort(Level::one())),
+                decoded(&family_type),
                 ConstantSafety::Safe,
-                InductiveDeclaration::new(0, 0, vec![empty.clone()], Vec::new(), 0, false, false),
+                InductiveDeclaration::new(
+                    parameters,
+                    0,
+                    vec![empty.clone()],
+                    Vec::new(),
+                    0,
+                    false,
+                    false,
+                ),
             ),
         ),
         ConstantEntry::new(
@@ -1269,7 +1385,7 @@ fn init_empty_entries() -> Vec<ConstantEntry> {
                 vec![u_name],
                 decoded(&recursor_type),
                 ConstantSafety::Safe,
-                RecursorDeclaration::new(vec![empty], 0, 0, 1, 0, Vec::new(), false),
+                RecursorDeclaration::new(vec![empty], parameters, 0, 1, 0, Vec::new(), false),
             ),
         ),
     ]
@@ -10170,8 +10286,88 @@ fn kr600_803_init_list_fixture_pins_iota_rhs_closure() {
 }
 
 #[test]
+fn generic_empty_families_check_their_recursor_and_preserve_resource_stops() {
+    for (family, parameterized) in [("Vacant", false), ("VacantParameter", true)] {
+        let entries = empty_entries(family, parameterized);
+        let environment = ConstantEnvironment::empty();
+        let run = |rows: &[ConstantEntry], budget| {
+            admit_inductive(&environment, rows, budget, EnvironmentBudget::unlimited())
+        };
+        let mut limited = AdmissionBudget::unlimited();
+        limited.conversion.quick.max_comparisons = 0;
+        assert!(matches!(
+            run(&entries, limited),
+            fln_checker::admit::InductiveVerdict::Inconclusive(
+                fln_checker::admit::InductiveStop::Structural(_)
+            )
+        ));
+        let recovered = run(&entries, AdmissionBudget::unlimited());
+        assert!(recovered.is_admitted(), "{family}: {recovered:?}");
+        for mutation in 0..6 {
+            let recursor = entries[1].declaration();
+            let metadata = recursor.recursor_metadata().expect("fixture recursor");
+            let mut forged = entries.clone();
+            forged[1] = ConstantEntry::new(
+                entries[1].name().clone(),
+                ConstantDeclaration::recursor(
+                    recursor.level_parameters().to_vec(),
+                    recursor.type_().clone(),
+                    recursor.safety(),
+                    RecursorDeclaration::new(
+                        metadata.mutual().to_vec(),
+                        metadata.num_parameters() + u32::from(mutation == 3),
+                        u32::from(mutation == 4),
+                        1 + u32::from(mutation == 1),
+                        u32::from(mutation == 2),
+                        if mutation == 0 {
+                            vec![RecursorRule::new(
+                                checker_qualified(&[family, "forged"]),
+                                0,
+                                decoded(&Expr::bvar(0).expect("packs")),
+                            )]
+                        } else {
+                            Vec::new()
+                        },
+                        mutation == 5,
+                    ),
+                ),
+            );
+            let verdict = run(&forged, AdmissionBudget::unlimited());
+            assert!(
+                matches!(
+                    verdict,
+                    fln_checker::admit::InductiveVerdict::Rejected(
+                        fln_checker::admit::InductiveRejection::RecursorShape { .. }
+                    )
+                ),
+                "{family}, mutation {mutation}: {verdict:?}"
+            );
+        }
+        let mut wrong_type = entries.clone();
+        let recursor = entries[1].declaration();
+        wrong_type[1] = ConstantEntry::new(
+            entries[1].name().clone(),
+            ConstantDeclaration::recursor(
+                recursor.level_parameters().to_vec(),
+                decoded(&Expr::sort(Level::one())),
+                recursor.safety(),
+                recursor
+                    .recursor_metadata()
+                    .expect("fixture recursor")
+                    .clone(),
+            ),
+        );
+        assert!(matches!(
+            run(&wrong_type, AdmissionBudget::unlimited()),
+            fln_checker::admit::InductiveVerdict::Rejected(_)
+                | fln_checker::admit::InductiveVerdict::Deferred(_)
+        ));
+    }
+}
+
+#[test]
 fn kr600_803_init_empty_eliminator_is_reconstructed_independently() {
-    let entries = init_empty_entries();
+    let entries = empty_entries("Empty", false);
     let verdict = admit_inductive(
         &ConstantEnvironment::empty(),
         &entries,
@@ -10187,7 +10383,7 @@ fn kr600_803_init_empty_eliminator_is_reconstructed_independently() {
 
 #[test]
 fn kr600_803_init_empty_refuses_a_forged_recursor_rule() {
-    let mut entries = init_empty_entries();
+    let mut entries = empty_entries("Empty", false);
     let recursor = entries[1].declaration();
     let metadata = recursor
         .recursor_metadata()
@@ -10228,7 +10424,7 @@ fn kr600_803_init_empty_refuses_a_forged_recursor_rule() {
 
 #[test]
 fn kr600_803_init_empty_refuses_a_forged_num_motives_count() {
-    let mut entries = init_empty_entries();
+    let mut entries = empty_entries("Empty", false);
     let declaration = entries[1].declaration();
     let metadata = declaration
         .recursor_metadata()
@@ -10265,7 +10461,7 @@ fn kr600_803_init_empty_refuses_a_forged_num_motives_count() {
 
 #[test]
 fn kr600_803_init_empty_refuses_a_forged_num_minors_count() {
-    let mut entries = init_empty_entries();
+    let mut entries = empty_entries("Empty", false);
     let declaration = entries[1].declaration();
     let metadata = declaration
         .recursor_metadata()
@@ -10302,7 +10498,7 @@ fn kr600_803_init_empty_refuses_a_forged_num_minors_count() {
 
 #[test]
 fn kr600_803_init_empty_refuses_a_forged_num_parameters_count() {
-    let mut entries = init_empty_entries();
+    let mut entries = empty_entries("Empty", false);
     let declaration = entries[1].declaration();
     let metadata = declaration
         .recursor_metadata()
@@ -10339,7 +10535,7 @@ fn kr600_803_init_empty_refuses_a_forged_num_parameters_count() {
 
 #[test]
 fn kr600_803_init_empty_refuses_a_forged_k() {
-    let mut entries = init_empty_entries();
+    let mut entries = empty_entries("Empty", false);
     let declaration = entries[1].declaration();
     let metadata = declaration
         .recursor_metadata()
@@ -10380,7 +10576,7 @@ fn kr600_803_init_empty_refuses_a_forged_k() {
 
 #[test]
 fn kr600_803_init_empty_fixture_pins_recursor_levels_motives_minors_and_rules() {
-    let entries = init_empty_entries();
+    let entries = empty_entries("Empty", false);
     let recursor = entries[1].declaration();
     let metadata = recursor
         .recursor_metadata()
@@ -10395,7 +10591,7 @@ fn kr600_803_init_empty_fixture_pins_recursor_levels_motives_minors_and_rules() 
 
 #[test]
 fn kr600_803_init_empty_fixture_pins_recursor_mutual_family_and_k() {
-    let entries = init_empty_entries();
+    let entries = empty_entries("Empty", false);
     let metadata = entries[1]
         .declaration()
         .recursor_metadata()
@@ -10406,7 +10602,7 @@ fn kr600_803_init_empty_fixture_pins_recursor_mutual_family_and_k() {
 
 #[test]
 fn kr600_803_init_empty_fixture_pins_eliminator_bvar_closure() {
-    let entries = init_empty_entries();
+    let entries = empty_entries("Empty", false);
     let facts = match inspect(entries[1].declaration().type_(), TermBudget::unlimited()) {
         TermOutcome::Complete(facts) => facts,
         other => panic!("fixture eliminator inspection must complete: {other:?}"),
@@ -11509,7 +11705,8 @@ fn kr600_803_enumeration_rejects_constructor_and_recursor_forgery() {
 #[test]
 fn kr600_803_enumeration_resource_and_cancellation_are_nonanswers() {
     let entries = enumeration_entries(BinderInfo::Implicit);
-    let oversized = vec![entries[0].clone(); 35];
+    let limit = fln_checker::admit::MAX_NONRECURSIVE_CONSTRUCTORS + 2;
+    let oversized = vec![entries[0].clone(); limit + 1];
     assert!(matches!(
         admit_inductive(
             &ConstantEnvironment::empty(),
@@ -11518,11 +11715,8 @@ fn kr600_803_enumeration_resource_and_cancellation_are_nonanswers() {
             EnvironmentBudget::unlimited(),
         ),
         fln_checker::admit::InductiveVerdict::Deferred(
-            fln_checker::admit::InductiveSupportLimit::DeclarationRows {
-                observed: 35,
-                limit: 34,
-            }
-        )
+            fln_checker::admit::InductiveSupportLimit::DeclarationRows { observed, limit: bound }
+        ) if observed == limit + 1 && bound == limit
     ));
     let budget = AdmissionBudget::new(
         InferenceBudget::unlimited(),
@@ -12040,6 +12234,255 @@ fn kr975_an_unsafe_declaration_is_admitted_into_the_quarantine_not_deferred() {
         ),
         other => panic!("the safe control must be admitted, got {other:?}"),
     }
+}
+
+/// An environment holding one unsafe type, `Handle : Type`.
+fn handle_environment() -> ConstantEnvironment {
+    environment_of(vec![ConstantEntry::new(
+        checker_name("Handle"),
+        header(
+            Vec::new(),
+            decoded(&Expr::sort(Level::one())),
+            ConstantKind::Axiom,
+            ConstantSafety::Unsafe,
+        ),
+    )])
+}
+
+/// `structure Box where h : Handle`, each member carrying its own safety: the
+/// shape of the pin's `Lean.Expr.FoldConstsImpl.State`, a parameter-free
+/// structure over an unsafe field type.
+fn handle_box_entries(
+    family: ConstantSafety,
+    constructor: ConstantSafety,
+    recursor: ConstantSafety,
+) -> Vec<ConstantEntry> {
+    let family_name = primary_name("Box");
+    let make = Name::str(family_name.clone(), "mk");
+    let u = Level::param(primary_name("u"));
+    let box_expr = || Expr::const_(family_name.clone(), Vec::new());
+    let handle = || Expr::const_(primary_name("Handle"), Vec::new());
+    let bv = |index| Expr::bvar(index).expect("packs");
+    let motive_type = primary_pi("t", BinderInfo::Default, box_expr(), Expr::sort(u));
+    let minor_type = primary_pi(
+        "h",
+        BinderInfo::Default,
+        handle(),
+        Expr::app(bv(1), Expr::app(Expr::const_(make, Vec::new()), bv(0))),
+    );
+    let recursor_type = primary_pi(
+        "motive",
+        BinderInfo::Implicit,
+        motive_type.clone(),
+        primary_pi(
+            "minor",
+            BinderInfo::Default,
+            minor_type.clone(),
+            primary_pi(
+                "t",
+                BinderInfo::Default,
+                box_expr(),
+                Expr::app(bv(2), bv(0)),
+            ),
+        ),
+    );
+    let rule_rhs = Expr::lam(
+        primary_name("motive"),
+        motive_type,
+        Expr::lam(
+            primary_name("minor"),
+            minor_type,
+            Expr::lam(
+                primary_name("h"),
+                handle(),
+                Expr::app(bv(1), bv(0)),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    vec![
+        ConstantEntry::new(
+            checker_name("Box"),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(&Expr::sort(Level::one())),
+                family,
+                InductiveDeclaration::new(
+                    0,
+                    0,
+                    vec![checker_name("Box")],
+                    vec![checker_qualified(&["Box", "mk"])],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            checker_qualified(&["Box", "mk"]),
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&primary_pi("h", BinderInfo::Default, handle(), box_expr())),
+                constructor,
+                ConstructorDeclaration::new(checker_name("Box"), 0, 0, 1),
+            ),
+        ),
+        ConstantEntry::new(
+            checker_qualified(&["Box", "rec"]),
+            ConstantDeclaration::recursor(
+                vec![checker_name("u")],
+                decoded(&recursor_type),
+                recursor,
+                RecursorDeclaration::new(
+                    vec![checker_name("Box")],
+                    0,
+                    0,
+                    1,
+                    1,
+                    vec![RecursorRule::new(
+                        checker_qualified(&["Box", "mk"]),
+                        1,
+                        decoded(&rule_rhs),
+                    )],
+                    false,
+                ),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn an_unsafe_parameter_free_structure_is_admitted_as_the_pin_admits_it() {
+    let verdict = admit_inductive(
+        &handle_environment(),
+        &handle_box_entries(
+            ConstantSafety::Unsafe,
+            ConstantSafety::Unsafe,
+            ConstantSafety::Unsafe,
+        ),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    let members = [
+        checker_name("Box"),
+        checker_qualified(&["Box", "mk"]),
+        checker_qualified(&["Box", "rec"]),
+    ];
+    assert!(
+        matches!(
+            &verdict,
+            fln_checker::admit::InductiveVerdict::Admitted(admission)
+                if admission.members() == members
+        ),
+        "the unsafe structure must be admitted: {verdict:?}"
+    );
+
+    // Control: the same family marked safe may not mention the unsafe field
+    // type, so the verdict above is the unsafe checking mode at work.
+    let verdict = admit_inductive(
+        &handle_environment(),
+        &handle_box_entries(
+            ConstantSafety::Safe,
+            ConstantSafety::Safe,
+            ConstantSafety::Safe,
+        ),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        format!("{verdict:?}").contains("UnsafeConstant"),
+        "a safe family over an unsafe field type must be refused: {verdict:?}"
+    );
+}
+
+/// The pin declares an unsafe family's constructors and recursor unsafe; a
+/// row that says otherwise is not the declaration it produced.
+#[test]
+fn an_unsafe_family_refuses_members_of_another_safety() {
+    let verdict = admit_inductive(
+        &handle_environment(),
+        &handle_box_entries(
+            ConstantSafety::Unsafe,
+            ConstantSafety::Safe,
+            ConstantSafety::Unsafe,
+        ),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            verdict,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::ConstructorShape { .. }
+            )
+        ),
+        "safe constructor of an unsafe family: {verdict:?}"
+    );
+    let verdict = admit_inductive(
+        &handle_environment(),
+        &handle_box_entries(
+            ConstantSafety::Unsafe,
+            ConstantSafety::Unsafe,
+            ConstantSafety::Safe,
+        ),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            verdict,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::RecursorShape { .. }
+            )
+        ),
+        "safe recursor of an unsafe family: {verdict:?}"
+    );
+}
+
+/// Extending the unsafe route must not make a claimed parameter into a real
+/// binder: this unchanged malformed input has one parameter but no telescope.
+#[test]
+fn an_unsafe_family_with_forged_parameter_metadata_is_rejected() {
+    let mut entries = handle_box_entries(
+        ConstantSafety::Unsafe,
+        ConstantSafety::Unsafe,
+        ConstantSafety::Unsafe,
+    );
+    let family = entries[0].declaration();
+    entries[0] = ConstantEntry::new(
+        checker_name("Box"),
+        ConstantDeclaration::inductive(
+            Vec::new(),
+            family.type_().clone(),
+            ConstantSafety::Unsafe,
+            InductiveDeclaration::new(
+                1,
+                0,
+                vec![checker_name("Box")],
+                vec![checker_qualified(&["Box", "mk"])],
+                0,
+                false,
+                false,
+            ),
+        ),
+    );
+    let verdict = admit_inductive(
+        &handle_environment(),
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            verdict,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::ConstructorShape { .. }
+            )
+        ),
+        "a parameterized unsafe family: {verdict:?}"
+    );
 }
 
 #[test]
@@ -12891,6 +13334,71 @@ fn kr975b_the_reference_gate_is_keyed_on_the_header_and_fires_in_both_directions
     }
 }
 
+fn recursive_definition(
+    name: &str,
+    constant_safety: ConstantSafety,
+    def_safety: DefinitionSafety,
+) -> ConstantEntry {
+    let nat = Expr::const_(primary_name("Nat"), Vec::new());
+    let type_expr = Expr::forall_e(
+        primary_name("n"),
+        nat.clone(),
+        nat.clone(),
+        BinderInfo::Default,
+    );
+    let self_const = Expr::const_(primary_name(name), Vec::new());
+    let body_expr = Expr::lam(
+        primary_name("n"),
+        nat,
+        Expr::app(self_const, Expr::bvar(0).unwrap()),
+        BinderInfo::Default,
+    );
+    ConstantEntry::new(
+        checker_name(name),
+        ConstantDeclaration::definition(
+            Vec::new(),
+            decoded(&type_expr),
+            constant_safety,
+            DefinitionBody::new(
+                decoded(&body_expr),
+                ReducibilityHint::Regular(0),
+                def_safety,
+                Vec::new(),
+            ),
+        ),
+    )
+}
+
+#[test]
+fn kr974_unsafe_recursive_definition_is_admitted_into_quarantine() {
+    let entry = recursive_definition("loop_fn", ConstantSafety::Unsafe, DefinitionSafety::Unsafe);
+    match admit(&nat_environment(), &entry, AdmissionBudget::unlimited()) {
+        Verdict::Admitted(admission) => {
+            assert_eq!(admission.name(), &checker_name("loop_fn"));
+            assert_eq!(admission.ground(), AdmissionGround::UnsafeQuarantine);
+        }
+        other => panic!("an unsafe recursive definition must be admitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn kr974_safe_recursive_definition_is_rejected_as_unknown_constant() {
+    let entry = recursive_definition("loop_fn", ConstantSafety::Safe, DefinitionSafety::Safe);
+    match admit(&nat_environment(), &entry, AdmissionBudget::unlimited()) {
+        Verdict::Rejected(AdmissionRejection::BodyTypeRefused { name, refusal }) => {
+            assert_eq!(name, checker_name("loop_fn"));
+            assert!(
+                matches!(
+                    *refusal,
+                    fln_checker::infer::InferenceRefusal::UnknownConstant { .. }
+                ),
+                "safe recursive definition must fail because self is unknown: got {refusal:?}"
+            );
+        }
+        other => panic!("a safe recursive definition must be rejected, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------- KR-977
 
 /// One member of a mutual block: an unsafe definition naming the whole block.
@@ -13026,35 +13534,43 @@ fn kr977a_each_shape_defect_is_refused_on_its_own_variant() {
         }
         other => panic!("a repeated member must be refused on its own variant, got {other:?}"),
     }
+}
 
-    // Asymmetric membership: B thinks the block is {B, C}, but {A, B} was supplied.
-    let asymmetric = vec![
-        member("A", &["A", "B"], DefinitionSafety::Unsafe),
-        member("B", &["B", "C"], DefinitionSafety::Unsafe),
-    ];
-    match admit_block(&env, &asymmetric, budget) {
-        BlockVerdict::Rejected(BlockRejection::AsymmetricMembership { member: name }) => {
-            assert_eq!(name, checker_name("B"));
-        }
-        other => panic!("asymmetric membership must be refused on its own variant, got {other:?}"),
-    }
-
-    // A declaration carrying no mutual list is not part of a block at all.
-    let lone = vec![definition("A", a_type(), nat_constant())];
-    assert!(
-        matches!(
-            admit_block(&env, &lone, budget),
-            BlockVerdict::Rejected(BlockRejection::MemberDeclaresNoBlock { .. })
+#[test]
+fn kr977_member_mutual_lists_are_not_read_as_at_the_pin() {
+    // The pin's `add_mutual` judges the block it is handed and never a member's
+    // `all`. Mathlib's `compile_inductive` relies on that: its compiled recursors
+    // carry their inductive's block, not each other's names (bead fln-r0yh).
+    let env = nat_environment();
+    let budget = AdmissionBudget::unlimited();
+    let unsafe_member = |name, block| member(name, block, DefinitionSafety::Unsafe);
+    for (label, block) in [
+        (
+            "asymmetric",
+            vec![
+                unsafe_member("A", &["A", "B"]),
+                unsafe_member("B", &["B", "C"]),
+            ],
         ),
-        "a member declaring no block must be refused on its own variant"
-    );
+        (
+            "an inductive's block",
+            vec![unsafe_member("A", &["Tree"]), unsafe_member("B", &["Tree"])],
+        ),
+        ("empty", vec![unsafe_member("A", &[])]),
+    ] {
+        assert!(
+            admit_block(&env, &block, budget).is_admitted(),
+            "{label} membership lists must not decide the block"
+        );
+    }
 }
 
 #[test]
 fn kr977a_membership_is_compared_as_a_set_so_a_permutation_is_not_a_defect() {
-    // The order a declaration lists its peers in is not a semantic fact, and
-    // refusing a permutation would be a wall against a correct block. This is
-    // the direction a set-vs-sequence comparison gets wrong silently.
+    // The name predates bead fln-r0yh: membership lists are no longer compared
+    // at all (kr977_member_mutual_lists_are_not_read_as_at_the_pin), so a
+    // permuted list is admitted a fortiori. Kept under its name for gii.26's
+    // manifest citation.
     let permuted = vec![
         member("A", &["B", "A"], DefinitionSafety::Unsafe),
         member("B", &["A", "B"], DefinitionSafety::Unsafe),
@@ -13575,6 +14091,10 @@ fn the_admission_module_contains_no_panicking_construct() {
 /// Depths mirror the real pin data (see the `fln olean inspect --constants`
 /// sketch of `Init/Prelude.olean`).
 fn class_add_entries() -> Vec<ConstantEntry> {
+    class_add_entries_with_rule_domain(false)
+}
+
+fn class_add_entries_with_rule_domain(forged: bool) -> Vec<ConstantEntry> {
     let add = checker_qualified(&["Add"]);
     let mk = checker_qualified(&["Add", "mk"]);
     let rec = checker_qualified(&["Add", "rec"]);
@@ -13663,7 +14183,17 @@ fn class_add_entries() -> Vec<ConstantEntry> {
                 minor_type(),
                 Expr::lam(
                     primary_name("add"),
-                    arrow_alpha(),
+                    // Scope includes motive and minor before this field.
+                    if forged {
+                        arrow_alpha()
+                    } else {
+                        primary_pi(
+                            "a",
+                            BinderInfo::Default,
+                            bv(2),
+                            primary_pi("b", BinderInfo::Default, bv(3), bv(4)),
+                        )
+                    },
                     Expr::app(bv(1), bv(0)),
                     BinderInfo::Default,
                 ),
@@ -14089,6 +14619,175 @@ fn kr600_803_class_block_admits_a_small_elimination_recursor() {
     );
 }
 
+fn sort_box_entries(large: bool) -> Vec<ConstantEntry> {
+    let sort_box = checker_qualified(&["SortBox"]);
+    let mk = checker_qualified(&["SortBox", "mk"]);
+    let rec = checker_qualified(&["SortBox", "rec"]);
+    let u_name = checker_name("u");
+    let v_name = checker_name("v");
+    let u = Level::param(primary_name("u"));
+    let v = Level::param(primary_name("v"));
+    let usort = || Expr::sort(u.clone());
+    let elim_sort = || {
+        if large {
+            Expr::sort(v.clone())
+        } else {
+            Expr::sort(Level::zero())
+        }
+    };
+    let bv = |index| Expr::bvar(index).expect("packs");
+    let box_of = |alpha: Expr| {
+        Expr::app(
+            Expr::const_(primary_name("SortBox"), vec![u.clone()]),
+            alpha,
+        )
+    };
+    let mk_applied = |alpha: Expr, val: Expr| {
+        Expr::app(
+            Expr::app(
+                Expr::const_(Name::from_components(["SortBox", "mk"]), vec![u.clone()]),
+                alpha,
+            ),
+            val,
+        )
+    };
+    let motive_type = || primary_pi("t", BinderInfo::Default, box_of(bv(0)), elim_sort());
+    let minor_type = || {
+        primary_pi(
+            "val",
+            BinderInfo::Default,
+            bv(1),
+            Expr::app(bv(1), mk_applied(bv(2), bv(0))),
+        )
+    };
+    let recursor_type = primary_pi(
+        "α",
+        BinderInfo::Implicit,
+        usort(),
+        primary_pi(
+            "motive",
+            BinderInfo::Implicit,
+            motive_type(),
+            primary_pi(
+                "minor",
+                BinderInfo::Default,
+                minor_type(),
+                primary_pi(
+                    "major",
+                    BinderInfo::Default,
+                    box_of(bv(2)),
+                    Expr::app(bv(2), bv(0)),
+                ),
+            ),
+        ),
+    );
+    let rule_rhs = Expr::lam(
+        primary_name("α"),
+        usort(),
+        Expr::lam(
+            primary_name("motive"),
+            motive_type(),
+            Expr::lam(
+                primary_name("minor"),
+                minor_type(),
+                Expr::lam(
+                    primary_name("val"),
+                    bv(2),
+                    Expr::app(bv(1), bv(0)),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let rec_levels = if large {
+        vec![v_name, u_name.clone()]
+    } else {
+        vec![u_name.clone()]
+    };
+    vec![
+        ConstantEntry::new(
+            sort_box.clone(),
+            ConstantDeclaration::inductive(
+                vec![u_name.clone()],
+                decoded(&primary_pi("α", BinderInfo::Default, usort(), usort())),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    1,
+                    0,
+                    vec![sort_box.clone()],
+                    vec![mk.clone()],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            mk.clone(),
+            ConstantDeclaration::constructor(
+                vec![u_name],
+                decoded(&primary_pi(
+                    "α",
+                    BinderInfo::Implicit,
+                    usort(),
+                    primary_pi("val", BinderInfo::Default, bv(0), box_of(bv(1))),
+                )),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(sort_box.clone(), 0, 1, 1),
+            ),
+        ),
+        ConstantEntry::new(
+            rec,
+            ConstantDeclaration::recursor(
+                rec_levels,
+                decoded(&recursor_type),
+                ConstantSafety::Safe,
+                RecursorDeclaration::new(
+                    vec![sort_box],
+                    1,
+                    0,
+                    1,
+                    1,
+                    vec![RecursorRule::new(mk, 1, decoded(&rule_rhs))],
+                    false,
+                ),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn kr600_803_sort_polymorphic_box_admits_small_and_refuses_large_elimination() {
+    let admitted = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &sort_box_entries(false),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        admitted.is_admitted(),
+        "Sort-polymorphic box with Prop elimination must admit: {admitted:?}"
+    );
+    let forged = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &sort_box_entries(true),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            forged,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::RecursorShape { .. }
+            )
+        ),
+        "Sort-polymorphic box hiding data cannot forge large elimination: {forged:?}"
+    );
+}
+
 /// A parameterized block with TWO constructors carrying DIFFERENT field counts
 /// (`nil` none, `one` a single field) — the shape `Init.Decidable` and
 /// `Init.Option` have and the single-constructor fixtures above cannot reach.
@@ -14431,6 +15130,10 @@ fn kr600_803_class_block_refuses_a_motive_head_iota_rule() {
 /// and the minor rebuild hardcoded `Default`, and a block like this deferred
 /// at `constructor-compare` no matter how well formed.
 fn class_wrap_entries() -> Vec<ConstantEntry> {
+    class_wrap_entries_with_rule_domain(false)
+}
+
+fn class_wrap_entries_with_rule_domain(forged: bool) -> Vec<ConstantEntry> {
     let wrap = checker_qualified(&["WrapInst"]);
     let mk = checker_qualified(&["WrapInst", "mk"]);
     let rec = checker_qualified(&["WrapInst", "rec"]);
@@ -14507,7 +15210,12 @@ fn class_wrap_entries() -> Vec<ConstantEntry> {
                 minor_type(),
                 Expr::lam(
                     primary_name("field"),
-                    arrow_alpha(),
+                    // Scope includes motive and minor before this field.
+                    if forged {
+                        arrow_alpha()
+                    } else {
+                        primary_pi("x", BinderInfo::Default, bv(2), bv(3))
+                    },
                     Expr::app(bv(1), bv(0)),
                     BinderInfo::InstImplicit,
                 ),
@@ -14585,5 +15293,439 @@ fn kr600_803_class_block_reconstructs_an_inst_implicit_field() {
     assert!(
         verdict.is_admitted(),
         "inst-implicit-field class block admits: {verdict:?}"
+    );
+}
+
+#[test]
+fn nonrecursive_higher_universe_records_are_checked_independently() {
+    use fln_checker::admit::InductiveVerdict;
+    let two = Level::one().succ().unwrap();
+    for universe in [two.clone(), Level::max(Level::one(), two).unwrap()] {
+        let rows = dependent_field_inductive_entries_at(Level::one(), universe);
+        let result = admit_inductive(
+            &environment_of(vec![]),
+            &rows,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(result, InductiveVerdict::Admitted(_)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn nonrecursive_field_universes_cannot_exceed_the_declared_result() {
+    use fln_checker::admit::{InductiveRejection, InductiveVerdict};
+    let rows = dependent_field_inductive_entries_at(Level::one(), Level::one());
+    let result = admit_inductive(
+        &environment_of(vec![]),
+        &rows,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn higher_universe_record_cancellation_is_not_a_shape_verdict() {
+    use fln_checker::admit::InductiveVerdict;
+    let rows = dependent_field_inductive_entries_at(Level::one(), Level::one().succ().unwrap());
+    let result = admit_inductive_with(
+        &environment_of(vec![]),
+        &rows,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+        || true,
+    );
+    assert!(
+        matches!(result, InductiveVerdict::Inconclusive(_)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn arbitrary_named_uniform_recursive_families_are_checked_at_symbolic_universes() {
+    for family in ["Sequence", "CustomChain", "UserDefinedList"] {
+        let entries = named_list_entries(family, UniformMutation::None);
+        let environment = ConstantEnvironment::empty();
+        let before = environment.clone();
+        let result = admit_inductive(
+            &environment,
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(result, fln_checker::admit::InductiveVerdict::Admitted(_)),
+            "{family}: {result:?}"
+        );
+        assert_eq!(
+            environment, before,
+            "the checker only observes, it does not publish"
+        );
+    }
+}
+
+#[test]
+fn uniform_recursor_rules_cannot_forge_structural_decrease_or_recursive_arguments() {
+    for mutation in [
+        UniformMutation::RecursiveOnHead,
+        UniformMutation::RecursiveOnWholeConstructor,
+        UniformMutation::SwapRecursiveMinors,
+        UniformMutation::SwapRecursiveUniverses,
+    ] {
+        let entries = named_list_entries("Sequence", mutation);
+        let result = admit_inductive(
+            &ConstantEnvironment::empty(),
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(
+                result,
+                fln_checker::admit::InductiveVerdict::Rejected(
+                    fln_checker::admit::InductiveRejection::RecursorShape { .. }
+                )
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn uniform_constructor_domains_are_not_borrowed_from_the_claimed_recursor() {
+    // Both the claimed recursor type and all its rule lambda domains use the
+    // same forged field domain. Only constructor-derived reconstruction exposes
+    // that mutually consistent lie; comparing the rules against that claimed
+    // type alone would miss it.
+    let entries = named_list_entries("Sequence", UniformMutation::WrongMinorFieldType);
+    let result = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::RecursorShape { .. }
+            )
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_false_nonrecursive_flag_cannot_skip_the_uniform_recursion_audit() {
+    let entries = named_list_entries("Sequence", UniformMutation::FalseRecursiveFlag);
+    let result = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::ConstructorShape { .. }
+            )
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn uniform_fields_cannot_exceed_the_familys_universe() {
+    let entries = named_list_entries("Sequence", UniformMutation::TooLargeFieldUniverse);
+    let result = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Deferred(
+                fln_checker::admit::InductiveSupportLimit::ResultUniverse
+            )
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn uniform_family_cancellation_and_materialization_exhaustion_do_not_publish_or_reject() {
+    let entries = named_list_entries("Sequence", UniformMutation::None);
+    let environment = ConstantEnvironment::empty();
+    let before = environment.clone();
+    let result = admit_inductive_with(
+        &environment,
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+        || true,
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Inconclusive(_)
+        ),
+        "{result:?}"
+    );
+    let mut budget = AdmissionBudget::unlimited();
+    budget.inference.materialization.max_arena_nodes = 0;
+    let result = admit_inductive(
+        &environment,
+        &entries,
+        budget,
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Inconclusive(_)
+        ),
+        "{result:?}"
+    );
+    assert_eq!(environment, before);
+    assert!(matches!(
+        admit_inductive(
+            &environment,
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited()
+        ),
+        fln_checker::admit::InductiveVerdict::Admitted(_)
+    ));
+}
+
+#[test]
+fn class_rule_domains_cannot_capture_motive_or_minor_in_place_of_a_parameter() {
+    for entries in [
+        class_add_entries_with_rule_domain(true),
+        class_wrap_entries_with_rule_domain(true),
+    ] {
+        let result = admit_inductive(
+            &ConstantEnvironment::empty(),
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(
+                result,
+                fln_checker::admit::InductiveVerdict::Rejected(
+                    fln_checker::admit::InductiveRejection::RecursorShape { .. }
+                )
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn uniform_rule_table_cardinality_is_checked_before_untrusted_rule_traversal() {
+    let mut entries = named_list_entries("Sequence", UniformMutation::None);
+    let decl = entries[3].declaration();
+    let rec = decl.recursor_metadata().unwrap();
+    entries[3] = ConstantEntry::new(
+        checker_qualified(&["Sequence", "rec"]),
+        ConstantDeclaration::recursor(
+            decl.level_parameters().to_vec(),
+            decl.type_().clone(),
+            ConstantSafety::Safe,
+            RecursorDeclaration::new(
+                rec.mutual().to_vec(),
+                rec.num_parameters(),
+                rec.num_indices(),
+                rec.num_motives(),
+                rec.num_minors(),
+                vec![rec.rules()[0].clone(); 1_000],
+                rec.k(),
+            ),
+        ),
+    );
+    let mut budget = AdmissionBudget::unlimited();
+    budget.conversion.quick.max_comparisons = 32;
+    let result = admit_inductive(
+        &ConstantEnvironment::empty(),
+        &entries,
+        budget,
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            fln_checker::admit::InductiveVerdict::Rejected(
+                fln_checker::admit::InductiveRejection::RecursorShape { .. }
+            )
+        ),
+        "{result:?}"
+    );
+}
+
+/// An unsafe declaration may unfold the unsafe definitions it may reference,
+/// as the pin's `is_delta` does for any definition: `mkBox : Box := n₀` for an
+/// unsafe `Box : Type := N` needs `Box` unfolded to see that `n₀ : N` fits
+/// (the shape of `Lean.mkPtrMap : PtrMap α β`). A safe declaration still
+/// cannot reference `Box` at all.
+#[test]
+fn an_unsafe_declaration_unfolds_the_unsafe_definitions_it_references() {
+    let n = || decoded(&Expr::const_(primary_name("N"), Vec::new()));
+    let unsafe_definition = |name: &str, declared: WireExpr, body: WireExpr| {
+        ConstantEntry::new(
+            checker_name(name),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                declared,
+                ConstantSafety::Unsafe,
+                DefinitionBody::new(
+                    body,
+                    ReducibilityHint::Regular(1),
+                    DefinitionSafety::Unsafe,
+                    Vec::new(),
+                ),
+            ),
+        )
+    };
+    let environment = environment_of(vec![
+        ConstantEntry::new(
+            checker_name("N"),
+            header(
+                Vec::new(),
+                decoded(&Expr::sort(Level::one())),
+                ConstantKind::Axiom,
+                ConstantSafety::Safe,
+            ),
+        ),
+        ConstantEntry::new(
+            checker_name("n0"),
+            header(Vec::new(), n(), ConstantKind::Axiom, ConstantSafety::Safe),
+        ),
+        unsafe_definition("Box", decoded(&Expr::sort(Level::one())), n()),
+    ]);
+    let boxed = decoded(&Expr::const_(primary_name("Box"), Vec::new()));
+    let n0 = decoded(&Expr::const_(primary_name("n0"), Vec::new()));
+    let verdict = admit(
+        &environment,
+        &unsafe_definition("mkBox", boxed.clone(), n0.clone()),
+        AdmissionBudget::unlimited(),
+    );
+    assert!(matches!(verdict, Verdict::Admitted(_)), "{verdict:?}");
+    let verdict = admit(
+        &environment,
+        &definition("safeBox", boxed, n0),
+        AdmissionBudget::unlimited(),
+    );
+    assert!(matches!(verdict, Verdict::Rejected(_)), "{verdict:?}");
+}
+
+/// Pin `add_definition` (vendored environment.cpp:160-190) puts a definition's own
+/// header in scope only on its UNSAFE branch. A partial `defnDecl` is checked with
+/// no header in scope, so it cannot refer to itself; partial recursion is admitted
+/// as a mutual block (`add_mutual`), which is how Lean adds every partial
+/// definition, singletons included, and how the .olean planner presents them
+/// (fln-tio5). `P : Prop := P` type-checks exactly when `P` is in scope.
+#[test]
+fn kr976_a_lone_partial_definition_cannot_refer_to_itself_but_a_one_member_block_can() {
+    let recursive = |safety| {
+        ConstantEntry::new(
+            checker_name("P"),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                a_type(),
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    decoded(&Expr::const_(primary_name("P"), Vec::new())),
+                    ReducibilityHint::Regular(0),
+                    safety,
+                    vec![checker_name("P")],
+                ),
+            ),
+        )
+    };
+    let lone_partial = admit(
+        &nat_environment(),
+        &recursive(DefinitionSafety::Partial),
+        AdmissionBudget::unlimited(),
+    );
+    assert!(
+        matches!(lone_partial, Verdict::Rejected(_)),
+        "a lone partial definition referring to itself: {lone_partial:?}"
+    );
+    assert!(
+        admit(
+            &nat_environment(),
+            &recursive(DefinitionSafety::Unsafe),
+            AdmissionBudget::unlimited()
+        )
+        .is_admitted(),
+        "the pin's unsafe branch puts the header in scope"
+    );
+    assert!(
+        admit_block(
+            &nat_environment(),
+            &[recursive(DefinitionSafety::Partial)],
+            AdmissionBudget::unlimited()
+        )
+        .is_admitted(),
+        "a one-member partial block may refer to itself"
+    );
+}
+
+/// The same pin split, for a reference to ANOTHER partial constant: a partial
+/// `defnDecl` is checked by a safe type checker, which refuses it ("safe
+/// declaration must not contain partial declaration"), while `add_mutual` checks
+/// the block at its own partial safety and accepts it. Measured against the
+/// pinned kernel for fln-tio5 (leantests/partial_defn_pin.lean). `Q` is in the
+/// environment and `P : Prop := Q` is well typed, so safety is the only question.
+#[test]
+fn kr976_a_lone_partial_definition_cannot_reference_a_partial_constant_but_a_block_member_can() {
+    let partial = |name: &str, body: &str| {
+        ConstantEntry::new(
+            checker_name(name),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                a_type(),
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    decoded(&Expr::const_(primary_name(body), Vec::new())),
+                    ReducibilityHint::Regular(0),
+                    DefinitionSafety::Partial,
+                    vec![checker_name(name)],
+                ),
+            ),
+        )
+    };
+    let environment = environment_of(vec![partial("Q", "Q")]);
+    let lone = admit(
+        &environment,
+        &partial("P", "Q"),
+        AdmissionBudget::unlimited(),
+    );
+    assert!(
+        matches!(lone, Verdict::Rejected(_)),
+        "a lone partial definition referring to a partial constant: {lone:?}"
+    );
+    let block = admit_block(
+        &environment,
+        &[partial("P", "Q")],
+        AdmissionBudget::unlimited(),
+    );
+    assert!(
+        block.is_admitted(),
+        "a partial block member may refer to a partial constant: {block:?}"
     );
 }
