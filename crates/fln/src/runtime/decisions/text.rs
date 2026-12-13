@@ -2,11 +2,13 @@
 //!
 //! For String/Char, `Decidable.decide` applied to the exact standard decision
 //! selects the adapter. The kernel expressions, propositions and proof fields are
-//! untouched. The inventories bind the full type/body/structural dependency
-//! closure, extracted by `cargo run -p fln --example extract_text_equality`.
+//! untouched. The inventories bind the type, body, structure and executable
+//! dependency closure. Regenerate each group with
+//! `cargo run -p fln --example extract_text_equality -- <String|Char|Nat>`.
 //! The raw Nat decision bindings share these checks and keep their constructor
 //! representation rather than applying `Decidable.decide`.
 use super::*;
+use crate::source_intrinsics::array_iteration::{Selection, execution_inventory};
 
 const STRING: &str = include_str!("string_dependencies.txt");
 const CHARACTER: &str = include_str!("char_dependencies.txt");
@@ -14,6 +16,23 @@ const NATURAL: &str = include_str!("nat_dependencies.txt");
 const PRIMITIVE: &str = "_fln_runtime_text_equality_abi";
 /// The checked `String.decEq` as a first-class decision, over [`PRIMITIVE`].
 const STRING_DECISION: &str = "_fln_runtime_string_decEq";
+const CHAR_DECISION: &str = "_fln_runtime_char_decEq";
+
+fn checked_selection(selection: Selection) -> Result<bool, IngressError> {
+    match selection {
+        Selection::Pinned => Ok(true),
+        Selection::Initializer | Selection::Replacement => Ok(false),
+        Selection::DifferentModel => Err(unsupported(
+            "decision dependency differs from the pinned model",
+        )),
+        Selection::DifferentCompanion => Err(unsupported(
+            "decision dependency has a different recursive companion",
+        )),
+        Selection::DifferentExtern => Err(unsupported(
+            "decision dependency has a different selected extern",
+        )),
+    }
+}
 
 #[derive(Default)]
 pub(in crate::runtime) struct Store {
@@ -21,23 +40,8 @@ pub(in crate::runtime) struct Store {
     char_checked: bool,
     string_primitive: Option<IntrinsicBinding>,
     string_decision: bool,
+    char_decision: bool,
     pub(super) natural_primitives: [Option<IntrinsicBinding>; 3],
-}
-
-fn dependency(encoded: &str) -> Name {
-    encoded.split('/').fold(Name::anonymous(), |prefix, part| {
-        if let Some(text) = part.strip_prefix("s:") {
-            Name::str(prefix, text)
-        } else {
-            Name::num(
-                prefix,
-                part.strip_prefix("n:")
-                    .expect("fixed text equality name")
-                    .parse()
-                    .expect("fixed numeric component"),
-            )
-        }
-    })
 }
 
 impl Preparation<'_> {
@@ -73,17 +77,23 @@ impl Preparation<'_> {
     }
 
     fn text_equality_model(&mut self, character: bool) -> Result<bool, IngressError> {
-        if if character {
+        checked_selection(self.text_equality_selection(character)?)
+    }
+
+    fn text_equality_selection(&mut self, character: bool) -> Result<Selection, IngressError> {
+        let checked = if character {
             self.text_decisions.char_checked
         } else {
             self.text_decisions.string_checked
-        } {
+        };
+        if checked {
             self.tick()?;
-            return Ok(true);
+            return Ok(Selection::Pinned);
         }
         let inventory = if character { CHARACTER } else { STRING };
-        if !self.checked_equality_inventory(inventory)? {
-            return Ok(false);
+        let selection = self.checked_equality_inventory(inventory)?;
+        if !matches!(selection, Selection::Pinned) {
+            return Ok(selection);
         }
         // Cache only after every body, rule, metadata entry and budget check.
         if character {
@@ -91,7 +101,7 @@ impl Preparation<'_> {
         } else {
             self.text_decisions.string_checked = true;
         }
-        Ok(true)
+        Ok(Selection::Pinned)
     }
 
     pub(super) fn native_natural_decision_model(
@@ -114,70 +124,32 @@ impl Preparation<'_> {
         }
         let inventory =
             inventory.ok_or_else(|| unsupported("missing natural decision contract section"))?;
-        // This contract refuses every selected replacement in its dependency
-        // closure. Inspect those edges before resolving targets so a refused
-        // candidate cannot invoke another native recognizer during selection.
-        for line in inventory.lines() {
-            self.tick()?;
-            let (encoded, _) = line.split_once('\t').expect("fixed natural equality row");
-            for _ in encoded.split('/') {
-                self.tick()?;
-            }
-            if self.implementations()?.get(&dependency(encoded)).is_some() {
-                return Ok(false);
-            }
-        }
-        self.checked_equality_inventory(inventory)
+        checked_selection(self.checked_equality_inventory(inventory)?)
     }
 
-    fn checked_equality_inventory(&mut self, inventory: &str) -> Result<bool, IngressError> {
-        if inventory.trim().is_empty() {
-            return Err(unsupported(
-                "text equality requires its complete pinned model",
-            ));
-        }
-        for line in inventory.lines() {
-            self.tick()?;
-            let (encoded, digest) = line
-                .split_once('\t')
-                .expect("fixed text equality inventory row");
-            for _ in encoded.split('/') {
-                self.tick()?;
-            }
-            let label = dependency(encoded);
-            if self
-                .environment
-                .entry(&label)
-                .is_none_or(|entry| entry.digest().to_hex() != digest)
-            {
-                return Err(unsupported(
-                    "text equality dependency differs from the complete pinned model",
-                ));
-            }
-            // Logical identities do not bind execution journals. Do not bypass
-            // a user-selected implementation or an initialized runtime value.
-            if self
-                .runtime_initializers
-                .is_some_and(|names| names.contains(&label))
-                || self.implementation_target(&label)?.is_some()
-            {
-                return Ok(false);
-            }
-            source_intrinsics::check_selected_extern_attribute(
-                self.environment,
-                &label,
-                &mut self.externs,
-                &mut self.visited,
-                self.limits,
-            )?;
-        }
-        Ok(true)
+    fn checked_equality_inventory(&mut self, inventory: &str) -> Result<Selection, IngressError> {
+        // The pin itself replaces some ctorIdx definitions. Require the
+        // recorded edge and its complete target closure, and never authorize
+        // the adapter for a different user-selected implementation.
+        self.implementations()?;
+        execution_inventory(
+            inventory,
+            self.environment,
+            self.implementations
+                .as_ref()
+                .expect("checked implementation journal"),
+            self.runtime_initializers,
+            &mut self.externs,
+            &mut self.visited,
+            self.limits,
+        )
     }
 
     pub(super) fn text_equality_decision(
         &mut self,
         callee: &Name,
         operands: &[Expr],
+        bindings: Vec<(Name, Expr, Expr, bool)>,
     ) -> Result<Option<Expr>, IngressError> {
         let character = if callee == &name("instDecidableEqChar") {
             true
@@ -186,9 +158,27 @@ impl Preparation<'_> {
         } else {
             return Ok(None);
         };
-        if operands.len() != 2 || !self.text_equality_model(character)? {
+        if operands.len() != 2
+            || self.csimp_target(callee)?.is_some()
+            || !self.text_equality_model(character)?
+        {
             return Ok(None);
         }
+        let (value, pending) = self.prepare_text_comparison(character, operands)?;
+        let value = self.restore_decision_bindings(value, bindings)?;
+        if let Some(binding) = pending {
+            self.text_decisions.string_primitive = Some(binding);
+        }
+        Ok(Some(value))
+    }
+
+    /// Stage the intrinsic until the caller has restored all strict lets or
+    /// reserved the first-class callable. Leave an earlier applied use intact.
+    fn prepare_text_comparison(
+        &mut self,
+        character: bool,
+        operands: &[Expr],
+    ) -> Result<(Expr, Option<IntrinsicBinding>), IngressError> {
         if character {
             // Preserve the logical Char/UInt32/BitVec/Fin records. Read each
             // operand exactly once through their checked projection layout.
@@ -202,27 +192,16 @@ impl Preparation<'_> {
                 }
                 values.push(value);
             }
-            return Ok(Some(
+            return Ok((
                 values
                     .into_iter()
                     .fold(Expr::const_(name("Nat.beq"), vec![]), Expr::app),
+                None,
             ));
         }
-        self.text_string_primitive()?;
-        Ok(Some(
-            operands
-                .iter()
-                .cloned()
-                .fold(Expr::const_(name(PRIMITIVE), vec![]), Expr::app),
-        ))
-    }
-
-    /// One native row per program: the applied decision and the first-class
-    /// one call the same private primitive.
-    fn text_string_primitive(&mut self) -> Result<(), IngressError> {
-        if self.text_decisions.string_primitive.is_none() {
+        let pending = if self.text_decisions.string_primitive.is_none() {
             let primitive = name(PRIMITIVE);
-            if self.environment.contains(&primitive) {
+            if self.environment.contains(&primitive) || self.has_private_callable(&primitive) {
                 return Err(unsupported("text equality primitive name collision"));
             }
             let mut binding = generated_source_intrinsic_binding(&name("String.decEq"))
@@ -234,54 +213,66 @@ impl Preparation<'_> {
                 return Err(unsupported("text equality generated native signature"));
             }
             binding.name = primitive;
-            self.text_decisions.string_primitive = Some(binding);
-        }
-        Ok(())
+            Some(binding)
+        } else {
+            None
+        };
+        let value = operands
+            .iter()
+            .cloned()
+            .fold(Expr::const_(name(PRIMITIVE), vec![]), Expr::app);
+        Ok((value, pending))
     }
 
-    /// `String.decEq` passed as a value (an instance argument, a `BEq` built
-    /// by `instBEqOfDecidableEq`) has no `decide` around it to select the
-    /// applied adapter. Under the same complete pinned model and extern check,
-    /// rebuild its `Decidable` from the native Boolean, as `Nat.decEq` does;
-    /// otherwise its body would match on the String structure itself.
-    pub(super) fn native_string_decision_target(
+    /// A first-class decision has no surrounding `decide`. Rebuild its
+    /// constructor from the same checked comparison as the applied form.
+    pub(super) fn native_text_decision_target(
         &mut self,
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
-        let target = name(STRING_DECISION);
-        if self.text_decisions.string_decision {
-            self.tick()?;
-            return Ok(Some(target));
-        }
-        source_intrinsics::read_extern_attributes(
-            self.environment,
-            &mut self.externs,
-            &mut self.visited,
-            self.limits,
-        )?;
-        if !self
-            .externs
-            .as_ref()
-            .is_some_and(|table| table.get(requested).is_some())
+        let character = requested == &name("instDecidableEqChar");
+        if (!character && requested != &name("String.decEq"))
+            || self.csimp_target(requested)?.is_some()
         {
             return Ok(None);
         }
-        source_intrinsics::check_selected_extern_attribute(
-            self.environment,
-            requested,
-            &mut self.externs,
-            &mut self.visited,
-            self.limits,
-        )?;
+        let (target, carrier, ready) = if character {
+            (
+                name(CHAR_DECISION),
+                "Char",
+                self.text_decisions.char_decision,
+            )
+        } else {
+            (
+                name(STRING_DECISION),
+                "String",
+                self.text_decisions.string_decision,
+            )
+        };
+        if ready {
+            self.tick()?;
+            return Ok(Some(target));
+        }
+        // String.decEq has its own ABI. The Char instance is a definition
+        // and its pinned comparison is Nat.beq on the two projected scalars.
+        if !character {
+            if !self.has_extern_attribute(requested)? {
+                return Ok(None);
+            }
+            source_intrinsics::check_selected_extern_attribute(
+                self.environment,
+                requested,
+                &mut self.externs,
+                &mut self.visited,
+                self.limits,
+            )?;
+        }
         // Callable-type and companion lookups consult this target for any
-        // String.decEq they meet, including in an environment holding only
+        // matching name they meet, including in an environment holding only
         // part of the pinned model. A model that is absent or different grants
-        // no native authority and leaves the ordinary path in force; only a
-        // budget stop is an answer here.
-        match self.text_equality_model(false) {
-            Ok(true) => {}
-            Ok(false) | Err(IngressError::UnsupportedNode { .. }) => return Ok(None),
-            Err(error) => return Err(error),
+        // no native authority. Invalid metadata and resource errors propagate.
+        if !matches!(self.text_equality_selection(character)?, Selection::Pinned) {
+            return Ok(None);
         }
         let decision = Expr::app(
             Expr::const_(name("Decidable"), vec![]),
@@ -290,43 +281,19 @@ impl Preparation<'_> {
         if self.value_type(&decision)? != Some(ValueType::Constructor) {
             return Err(unsupported("native decision constructor representation"));
         }
-        self.text_string_primitive()?;
-        let string = Expr::const_(name("String"), vec![]);
-        let mut value = Expr::const_(name(PRIMITIVE), vec![]);
-        for index in [1, 0] {
-            value = Expr::app(
-                value,
-                Expr::bvar(index).expect("fixed native decision argument"),
-            );
+        let domain = Expr::const_(name(carrier), vec![]);
+        let arguments =
+            [1, 0].map(|index| Expr::bvar(index).expect("fixed native decision argument"));
+        let (comparison, pending) = self.prepare_text_comparison(character, &arguments)?;
+        self.remember_decision_adapter(&target, domain, decision, comparison)?;
+        if let Some(binding) = pending {
+            self.text_decisions.string_primitive = Some(binding);
         }
-        value = self.native_decision_from_bool(&decision, value)?;
-        let mut type_ = decision;
-        for _ in 0..2 {
-            value = Expr::lam(
-                Name::anonymous(),
-                string.clone(),
-                value,
-                BinderInfo::Default,
-            );
-            type_ = Expr::forall_e(
-                Name::anonymous(),
-                string.clone(),
-                type_,
-                BinderInfo::Default,
-            );
+        if character {
+            self.text_decisions.char_decision = true;
+        } else {
+            self.text_decisions.string_decision = true;
         }
-        self.remember_native_scalar_adapter_definition(DefinitionVal {
-            base: fln_env::constants::ConstantVal {
-                name: target.clone(),
-                level_params: Vec::new(),
-                type_,
-            },
-            value,
-            hints: fln_env::constants::ReducibilityHints::Abbrev,
-            safety: fln_env::constants::DefinitionSafety::Safe,
-            all: Vec::new(),
-        })?;
-        self.text_decisions.string_decision = true;
         Ok(Some(target))
     }
 }
@@ -336,7 +303,7 @@ mod tests {
     use super::*;
     use crate::source_check::modules::imported::SourceOleanImportLimits;
     use fln_comp::fir::EffectClass;
-    use fln_comp::flbc::{ArgumentOwnership, ResultOwnership};
+    use fln_comp::flbc::{self, ArgumentOwnership, Instruction, ResultOwnership};
     use std::sync::OnceLock;
 
     const STACK: usize = 128 << 20;
@@ -394,10 +361,7 @@ mod tests {
         })
     }
 
-    #[test]
-    fn pinned_natural_decisions_execute_dynamic_constructor_branches() {
-        on_stack(|| {
-            let definitions = r"
+    const NAT_DEFINITIONS: &str = r"
 def chooseEq (n m : Nat) : Bool := if _h : n = m then true else false
 def chooseLe (n m : Nat) : Bool := if _h : n ≤ m then true else false
 def chooseLt (n m : Nat) : Bool := if _h : n < m then true else false
@@ -414,9 +378,207 @@ def chooseStored (n m : Nat) : Bool :=
   | .isFalse _ => false
   | .isTrue _ => true
 ";
+
+    #[test]
+    fn cached_decision_respects_the_compiler_rules_of_each_owner() {
+        on_stack(|| {
+            let seed = Engine::builder()
+                .build_source_seed()
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            // A rule for the comparison dependency must also invalidate a
+            // cached contract even when the decision itself has no redirect.
+            for source in ["Nat.decEq", "Nat.beq"] {
+                let checked = with_redirect(&seed, source);
+                let env = checked.environment();
+                let requested = name("Nat.decEq");
+                let mut warm = Preparation::new(env, IngressLimits::default());
+                warm.csimp_owner = Some(name("oldDecision"));
+                assert_eq!(warm.csimp_target(&requested).unwrap(), None);
+                let target = warm
+                    .native_natural_decision_target(&requested)
+                    .unwrap()
+                    .unwrap();
+                warm.csimp_owner = None;
+                assert_eq!(
+                    warm.csimp_target(&name(source)).unwrap(),
+                    Some(name("oldDecision"))
+                );
+                let mut cold = Preparation::new(env, IngressLimits::default());
+                assert_eq!(
+                    cold.native_natural_decision_target(&requested).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    warm.native_natural_decision_target(&requested).unwrap(),
+                    None
+                );
+                warm.csimp_owner = Some(name("oldDecision"));
+                assert_eq!(
+                    warm.native_natural_decision_target(&requested).unwrap(),
+                    Some(target)
+                );
+            }
+        });
+    }
+
+    fn with_redirect(engine: &Engine, source: &str) -> Engine {
+        let definitions = format!(
+            "def oldDecision := {source}\n@[csimp] theorem redirect : {source} = oldDecision := rfl"
+        );
+        engine
+            .check_source_files(
+                &[definitions.as_bytes()],
+                &KVMap::new(),
+                crate::SourceCheckLimits::new(crate::EngineAdmissionLimits::new(
+                    Budget::for_stack_bytes(STACK),
+                )),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+            .engine
+    }
+
+    #[test]
+    fn pinned_string_decision_checks_compiler_rules_even_inside_decide() {
+        on_stack(|| {
+            let checked = with_redirect(engine(), "String.decEq");
+            let mut prep = Preparation::new(checked.environment(), IngressLimits::default());
+            let requested = name("String.decEq");
+            let operands = [string("same"), string("same")];
+            prep.csimp_owner = Some(name("oldDecision"));
+            assert!(
+                prep.text_equality_decision(&requested, &operands, vec![])
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                prep.native_text_decision_target(&requested)
+                    .unwrap()
+                    .is_some()
+            );
+            prep.csimp_owner = None;
+            assert_eq!(
+                prep.csimp_target(&requested).unwrap(),
+                Some(name("oldDecision"))
+            );
+            assert_eq!(
+                prep.text_equality_decision(&requested, &operands, vec![])
+                    .unwrap(),
+                None
+            );
+            assert_eq!(prep.native_text_decision_target(&requested).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn redirected_decision_aliases_execute_before_and_after_registration() {
+        on_stack(|| {
+            let seed = Engine::builder()
+                .build_source_seed()
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            for (base, carrier, left, right, row) in [
+                (
+                    &seed,
+                    "Nat",
+                    "18446744073709551616",
+                    "0",
+                    "extern:Nat.decEq",
+                ),
+                (
+                    engine(),
+                    "String",
+                    "\"λ😀\"",
+                    "\"λ\"",
+                    "extern:String.decEq",
+                ),
+            ] {
+                let source = format!(
+                    "def beforeRule (a b : {carrier}) : Bool :=\n  match {carrier}.decEq a b with\n  | .isFalse _ => false\n  | .isTrue _ => true\n\
+                     def oldDecision := {carrier}.decEq\n\
+                     @[csimp] theorem redirect : {carrier}.decEq = oldDecision := rfl\n\
+                     def afterRule (a b : {carrier}) : Bool :=\n  match {carrier}.decEq a b with\n  | .isFalse _ => false\n  | .isTrue _ => true\n\
+                     #eval beforeRule {left} {left}\n#eval afterRule {left} {right}\n\
+                     #eval afterRule {left} {left}\n#eval beforeRule {left} {right}"
+                );
+                let batch = base
+                    .execute_source_commands_with_checks(
+                        source.as_bytes(),
+                        &KVMap::new(),
+                        crate::EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+                    )
+                    .unwrap()
+                    .into_complete()
+                    .unwrap()
+                    .batch;
+                assert_eq!(batch.source_evaluation_indices.len(), 4);
+                for (&index, expected) in batch.source_evaluation_indices.iter().zip([1, 0, 1, 0]) {
+                    let execution = &batch.executions[index];
+                    assert_eq!(
+                        crate::closed_vm_value(&execution.exit).unwrap(),
+                        Some(crate::ClosedVmValue::Scalar(expected))
+                    );
+                    check_decision_artifact(execution, row);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn seeded_natural_equality_handles_large_dynamic_and_first_class_operands() {
+        on_stack(|| {
+            let engine = Engine::builder()
+                .build_source_seed()
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let checked = engine
+                .check_source_files(
+                    &[NAT_DEFINITIONS.as_bytes()],
+                    &KVMap::new(),
+                    crate::SourceCheckLimits::new(crate::EngineAdmissionLimits::new(
+                        Budget::for_stack_bytes(STACK),
+                    )),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let source = "
+#eval chooseEq 0 7
+#eval chooseEq 18446744073709551616 18446744073709551616
+#eval choosePartial 18446744073709551617 18446744073709551616
+#eval choosePartial 18446744073709551616 18446744073709551616
+#eval chooseStored 18446744073709551616 18446744073709551616
+#eval chooseStored 18446744073709551617 18446744073709551616";
+            let mut limits = crate::EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
+            limits.vm.max_steps = 100_000;
+            let result = checked
+                .engine
+                .execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(result.executions.len(), 6);
+            for (execution, expected) in result.executions.iter().zip([0, 1, 0, 1, 1, 0]) {
+                assert_eq!(
+                    crate::closed_vm_value(&execution.exit).unwrap(),
+                    Some(crate::ClosedVmValue::Scalar(expected))
+                );
+                check_decision_artifact(execution, "extern:Nat.decEq");
+            }
+        });
+    }
+
+    #[test]
+    fn pinned_natural_decisions_execute_dynamic_constructor_branches() {
+        on_stack(|| {
             let checked = engine()
                 .check_source_files(
-                    &[definitions.as_bytes()],
+                    &[NAT_DEFINITIONS.as_bytes()],
                     &KVMap::new(),
                     crate::SourceCheckLimits::new(crate::EngineAdmissionLimits::new(
                         Budget::for_stack_bytes(STACK),
@@ -475,7 +637,82 @@ def chooseStored (n m : Nat) : Bool :=
                 [1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0]
                     .map(crate::ClosedVmValue::Scalar)
             );
+            for (index, execution) in result.executions.iter().enumerate() {
+                let expected_row = match index {
+                    4..=7 => "extern:Nat.decLe",
+                    8..=11 => "extern:Nat.decLt",
+                    _ => "extern:Nat.decEq",
+                };
+                check_decision_artifact(execution, expected_row);
+            }
         });
+    }
+
+    #[test]
+    fn pinned_character_decisions_compare_unicode_scalars_and_replay() {
+        on_stack(|| {
+            let source = r"
+def sameChar (a b : Char) : Bool := decide (a = b)
+def partialChar (a b : Char) : Bool :=
+  let f := instDecidableEqChar a
+  match f b with
+  | .isFalse _ => false
+  | .isTrue _ => true
+#eval sameChar 'λ' 'λ'
+#eval sameChar 'λ' '😀'
+#eval partialChar '😀' '😀'
+#eval partialChar '😀' 'λ'
+";
+            let result = engine()
+                .execute_source_commands_with_checks(
+                    source.as_bytes(),
+                    &KVMap::new(),
+                    crate::EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let indices = &result.batch.source_evaluation_indices;
+            assert_eq!(indices.len(), 4);
+            for (&index, value) in indices.iter().zip([1, 0, 1, 0]) {
+                let execution = &result.batch.executions[index];
+                assert_eq!(
+                    crate::closed_vm_value(&execution.exit).unwrap(),
+                    Some(crate::ClosedVmValue::Scalar(value))
+                );
+                check_decision_artifact(execution, "extern:Nat.beq");
+            }
+        });
+    }
+
+    fn check_decision_artifact(execution: &crate::DefinitionExecution, expected_row: &str) {
+        let artifact = &execution.flbc_artifact;
+        let program = flbc::decode_canonical(artifact, Default::default()).unwrap();
+        assert_eq!(
+            flbc::encode_canonical(&program, Default::default()).unwrap(),
+            *artifact
+        );
+        let rows: Vec<_> = program
+            .functions()
+            .iter()
+            .flat_map(|function| &function.code)
+            .filter_map(|instruction| match instruction {
+                Instruction::Intrinsic { row, .. } => Some(row.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rows.contains(&expected_row),
+            "missing {expected_row} in {rows:?}"
+        );
+        let replay = crate::execute_flbc_artifact(artifact, &KVMap::new(), Default::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(
+            crate::closed_vm_value(&replay).unwrap(),
+            crate::closed_vm_value(&execution.exit).unwrap()
+        );
     }
 
     /// `String.decEq` used as a value — a partial application, a stored field,
@@ -543,6 +780,9 @@ def stringBoth (a b : String) : Bool :=
                 values,
                 [1, 0, 1, 0, 1, 0, 1, 0].map(crate::ClosedVmValue::Scalar)
             );
+            for execution in &result.executions {
+                check_decision_artifact(execution, "extern:String.decEq");
+            }
 
             let mut prep = Preparation::new(environment(), IngressLimits::default());
             let target = prep
@@ -644,6 +884,152 @@ def stringBoth (a b : String) : Bool :=
                 Err(IngressError::ResourceLimit { .. })
             ));
             assert!(!stopped.text_decisions.string_decision);
+            assert!(stopped.text_decisions.string_primitive.is_none());
+            assert!(!stopped.has_private_callable(&target));
+            stopped.limits = IngressLimits::default();
+            assert_eq!(
+                stopped
+                    .native_natural_decision_target(&name("String.decEq"))
+                    .unwrap(),
+                Some(target)
+            );
+        });
+    }
+
+    #[test]
+    fn strict_let_budget_stop_does_not_publish_an_applied_string_primitive() {
+        on_stack(|| {
+            let head = Expr::const_(name("Decidable.decide"), vec![]);
+            let comparison = Expr::app(
+                Expr::app(
+                    Expr::const_(name("String.decEq"), vec![]),
+                    Expr::bvar(0).unwrap(),
+                ),
+                string("λ"),
+            );
+            let proposition = [
+                Expr::const_(name("String"), vec![]),
+                string("λ"),
+                string("λ"),
+            ]
+            .into_iter()
+            .fold(Expr::const_(name("Eq"), vec![Level::one()]), Expr::app);
+            let args = [
+                proposition,
+                Expr::let_e(
+                    name("x"),
+                    Expr::const_(name("String"), vec![]),
+                    string("λ"),
+                    comparison,
+                    false,
+                ),
+            ];
+            let mut complete = Preparation::new(environment(), IngressLimits::default());
+            let expected = complete.equality_decision(&head, &args).unwrap().unwrap();
+            assert!(matches!(expected.node(), ExprNode::LetE { .. }));
+            let mut prep = Preparation::new(environment(), IngressLimits::default());
+            prep.limits.max_nodes = complete.visited - 1;
+            assert!(matches!(
+                prep.equality_decision(&head, &args),
+                Err(IngressError::ResourceLimit { resource: IngressResource::Nodes, observed, .. })
+                    if observed == complete.visited
+            ));
+            assert!(!prep.has_private_callable(&name(PRIMITIVE)));
+            prep.limits = IngressLimits::default();
+            assert_eq!(
+                prep.equality_decision(&head, &args).unwrap(),
+                Some(expected)
+            );
+            assert!(prep.has_private_callable(&name(PRIMITIVE)));
+        });
+    }
+
+    #[test]
+    fn failed_string_adapter_publication_preserves_exactly_the_existing_bindings() {
+        on_stack(|| {
+            let requested = name("String.decEq");
+            let target = name(STRING_DECISION);
+            for already_applied in [false, true] {
+                let mut prep = Preparation::new(environment(), IngressLimits::default());
+                if already_applied {
+                    assert!(
+                        prep.text_equality_decision(
+                            &requested,
+                            &[string("a"), string("b")],
+                            vec![]
+                        )
+                        .unwrap()
+                        .is_some()
+                    );
+                }
+                prep.limits.fir.max_functions = 0;
+                assert!(matches!(
+                    prep.native_natural_decision_target(&requested),
+                    Err(IngressError::ResourceLimit {
+                        resource: IngressResource::ProgramTables,
+                        limit: 0,
+                        observed: 1,
+                    })
+                ));
+                assert_eq!(prep.has_private_callable(&name(PRIMITIVE)), already_applied);
+                assert!(!prep.has_private_callable(&target));
+                assert!(!prep.text_decisions.string_decision);
+                prep.limits.fir.max_functions = 1;
+                assert_eq!(
+                    prep.native_natural_decision_target(&requested).unwrap(),
+                    Some(target.clone())
+                );
+                assert!(prep.has_private_callable(&name(PRIMITIVE)));
+                assert!(prep.has_private_callable(&target));
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_inventory_rows_are_errors_even_for_optional_models() {
+        let env = Environment::new();
+        let mut prep = Preparation::new(&env, IngressLimits::default());
+        let digest = "0".repeat(64);
+        for row in [
+            "s:test".to_owned(),
+            format!("s:test\t{digest}\t-\t-\t-\t-"),
+            format!("s:test\t{digest}\t-\tunknown\t-"),
+            "s:test\tinvalid\t-\t-\t-".to_owned(),
+            format!("n:invalid\t{digest}\t-\t-\t-"),
+            format!("test\t{digest}\t-\t-\t-"),
+        ] {
+            assert!(
+                matches!(
+                    prep.checked_equality_inventory(&row),
+                    Err(IngressError::UnsupportedNode {
+                        kind: "malformed executable dependency inventory"
+                    })
+                ),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_execution_metadata_is_not_an_absent_text_model() {
+        on_stack(|| {
+            let changed = environment()
+                .push_extension_entry(
+                    &fln_elab::implemented_by::journal_name(),
+                    b"broken".to_vec(),
+                )
+                .unwrap();
+            for label in ["String.decEq", "instDecidableEqChar"] {
+                let mut prep = Preparation::new(&changed, IngressLimits::default());
+                assert!(matches!(
+                    prep.native_natural_decision_target(&name(label)),
+                    Err(IngressError::UnsupportedNode {
+                        kind: "invalid native implemented_by journal"
+                    })
+                ));
+                assert!(!prep.text_decisions.string_checked && !prep.text_decisions.char_checked);
+                assert!(!prep.has_private_callable(&name(PRIMITIVE)));
+            }
         });
     }
 
@@ -730,6 +1116,9 @@ def stringBoth (a b : String) : Bool :=
             for (target, operation) in [
                 ("Nat.decEq", "Nat.decEq"),
                 ("Nat.decEq.match_1", "Nat.decEq"),
+                ("Nat.beq._unsafe_rec", "Nat.decEq"),
+                ("Bool.ctorIdx._impl", "Nat.decLe"),
+                ("Bool.ctorIdx._impl", "Nat.decLt"),
                 ("Nat", "Nat.decEq"),
                 ("Nat.zero", "Nat.decEq"),
                 ("Nat.rec", "Nat.decEq"),
@@ -823,7 +1212,7 @@ def stringBoth (a b : String) : Bool :=
             let mut prep = Preparation::new(environment(), IngressLimits::default());
             let operands = [string("λ"), string("λ")];
             assert!(
-                prep.text_equality_decision(&name("instDecidableEqString"), &operands)
+                prep.text_equality_decision(&name("instDecidableEqString"), &operands, vec![])
                     .unwrap()
                     .is_some()
             );
@@ -854,8 +1243,10 @@ def stringBoth (a b : String) : Bool :=
                 ("String.decEq", false),
                 ("instDecidableEqString", false),
                 ("Decidable.decide", false),
+                ("Bool.ctorIdx._impl", false),
                 ("instDecidableEqChar", true),
                 ("Nat.beq", true),
+                ("Nat.beq._unsafe_rec", true),
                 ("Char", true),
                 ("Char.mk", true),
                 ("Decidable.rec", true),
@@ -884,6 +1275,109 @@ def stringBoth (a b : String) : Bool :=
                     assert!(prep.text_decisions.string_primitive.is_none());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn redirecting_a_pinned_helper_declines_only_the_dependent_adapters() {
+        on_stack(|| {
+            let ConstantInfo::Defn(mut replacement) = environment()
+                .find(&name("Bool.ctorIdx._impl"))
+                .unwrap()
+                .clone()
+            else {
+                unreachable!();
+            };
+            // Same signature and body, different compiler selection. Keep
+            // both original declarations present with their exact digests.
+            let other = name("alternateBoolCtorIdx");
+            replacement.base.name = other.clone();
+            replacement.all = vec![other.clone()];
+            let changed = environment()
+                .add_decl(ConstantInfo::Defn(replacement))
+                .unwrap();
+            let changed =
+                fln_elab::implemented_by::register(&changed, &name("Bool.ctorIdx"), &other)
+                    .unwrap();
+            let mut prep = Preparation::new(&changed, IngressLimits::default());
+            assert!(!prep.text_equality_model(false).unwrap());
+            assert!(!prep.text_decisions.string_checked);
+            assert!(prep.text_decisions.string_primitive.is_none());
+            for operation in ["Nat.decLe", "Nat.decLt"] {
+                assert!(
+                    prep.native_natural_decision_target(&name(operation))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(
+                prep.text_decisions
+                    .natural_primitives
+                    .iter()
+                    .all(Option::is_none)
+            );
+            assert!(prep.text_equality_model(true).unwrap());
+            assert!(
+                prep.native_natural_decision_target(&name("Nat.decEq"))
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn character_callable_publication_requires_the_pinned_model_and_available_slot() {
+        on_stack(|| {
+            let requested = name("instDecidableEqChar");
+            let target = name(CHAR_DECISION);
+            let mut prep = Preparation::new(environment(), IngressLimits::default());
+            prep.limits.fir.max_functions = 0;
+            assert!(matches!(
+                prep.native_natural_decision_target(&requested),
+                Err(IngressError::ResourceLimit {
+                    resource: IngressResource::ProgramTables,
+                    limit: 0,
+                    observed: 1,
+                })
+            ));
+            assert!(!prep.text_decisions.char_decision);
+            assert!(prep.specialized_definition(&target).is_none());
+            prep.limits.fir.max_functions = 1;
+            for _ in 0..2 {
+                assert_eq!(
+                    prep.native_natural_decision_target(&requested)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&target)
+                );
+            }
+            assert!(prep.specialized_definition(&target).is_some());
+            assert!(!environment().contains(&target));
+
+            let ConstantInfo::Defn(mut collision) = environment().find(&requested).unwrap().clone()
+            else {
+                unreachable!();
+            };
+            collision.base.name = target.clone();
+            collision.all = vec![target.clone()];
+            let changed = environment()
+                .add_decl(ConstantInfo::Defn(collision))
+                .unwrap();
+            let mut prep = Preparation::new(&changed, IngressLimits::default());
+            assert!(prep.native_natural_decision_target(&requested).is_err());
+            assert!(!prep.text_decisions.char_decision);
+            assert!(prep.specialized_definition(&target).is_none());
+
+            let changed = altered("Nat.beq._unsafe_rec", |_| None);
+            let mut prep = Preparation::new(&changed, IngressLimits::default());
+            assert!(
+                prep.native_natural_decision_target(&requested)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!prep.text_decisions.char_checked);
+            assert!(!prep.text_decisions.char_decision);
+            assert!(prep.specialized_definition(&target).is_none());
         });
     }
 
@@ -974,17 +1468,35 @@ def stringBoth (a b : String) : Bool :=
             else {
                 unreachable!();
             };
-            collision.base.name = name(PRIMITIVE);
             collision.all.clear();
-            let changed = environment()
-                .add_decl(ConstantInfo::Defn(collision))
-                .unwrap();
-            let mut prep = Preparation::new(&changed, IngressLimits::default());
-            assert!(
-                prep.text_equality_decision(&name("String.decEq"), &[string("a"), string("b")])
-                    .is_err()
-            );
-            assert!(prep.text_decisions.string_primitive.is_none());
+            for reserved in [PRIMITIVE, STRING_DECISION] {
+                collision.base.name = name(reserved);
+                let changed = environment()
+                    .add_decl(ConstantInfo::Defn(collision.clone()))
+                    .unwrap();
+                let mut prep = Preparation::new(&changed, IngressLimits::default());
+                assert!(matches!(
+                    prep.native_text_decision_target(&name("String.decEq")),
+                    Err(IngressError::UnsupportedNode {
+                        kind: "text equality primitive name collision"
+                            | "native scalar adapter private callable name collision"
+                    })
+                ));
+                assert!(!prep.text_decisions.string_decision);
+                assert!(prep.text_decisions.string_primitive.is_none());
+                let applied = prep.text_equality_decision(
+                    &name("String.decEq"),
+                    &[string("a"), string("b")],
+                    vec![],
+                );
+                if reserved == PRIMITIVE {
+                    assert!(applied.is_err());
+                    assert!(prep.text_decisions.string_primitive.is_none());
+                } else {
+                    assert!(applied.unwrap().is_some());
+                    assert!(prep.text_decisions.string_primitive.is_some());
+                }
+            }
         });
     }
 }

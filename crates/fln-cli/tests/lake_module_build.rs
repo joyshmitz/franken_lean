@@ -53,8 +53,8 @@ impl Drop for Package {
 }
 
 const CONFIG: &str = "name = \"checked\"\ndefaultTargets = [\"Library\"]\n[[lean_lib]]\nname = \"Library\"\nroots = [\"Lib\"]\n";
-const BASE: &str = "prelude\ndef Lib.identity (A : Type) (a : A) : A := a\n";
-const TOP: &str = "prelude\nimport Lib.Base\ndef Lib.again (A : Type) (a : A) : A := Lib.identity A a\ntheorem Lib.proof (P : Prop) (h : P) : P := h\n";
+const BASE: &str = "prelude\nnoncomputable def Lib.identity (A : Type) (a : A) : A := a\n";
+const TOP: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.again (A : Type) (a : A) : A := Lib.identity A a\ntheorem Lib.proof (P : Prop) (h : P) : P := h\n";
 const MODULE_BASE: &str = "module\nprelude\npublic inductive Token where\n | left\n | right\nprivate def hidden (x : Token) : Token := x\n@[expose] public def identity (x : Token) : Token := x\nprivate theorem localProof (P : Prop) (h : P) : P := h\npublic theorem keep (P : Prop) (h : P) : P := localProof P h\n";
 const MODULE_TOP: &str = "module\nprelude\npublic import Lib.Base\npublic theorem forwards (P : Prop) (h : P) : P := keep P h\n";
 const FAMILY_PARTS: [&str; 3] = ["olean", "olean.server", "olean.private"];
@@ -920,7 +920,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         ),
     ] {
         package.write("Lib/Top.lean", format!("{source}{unsupported}"));
-        let refused = failure(&build());
+        let refused = unsupported_failure(&build());
         assert!(refused.contains(reason), "{refused}");
         assert_eq!(family_bytes(&package, "Lib.Top"), previous);
         assert_eq!(std::fs::read(&ir_path).unwrap(), bytes);
@@ -938,6 +938,11 @@ fn success(output: &Output) -> String {
 }
 fn failure(output: &Output) -> String {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+fn unsupported_failure(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -1492,7 +1497,7 @@ fn source_file_targets_preserve_explicit_owner_and_refuse_conflicting_modules() 
     assert!(inspected.contains("fromDependency"));
     assert!(!inspected.contains("fromRoot"));
     assert!(!package.artifact("Shared").exists());
-    let error = failure(&file_target_command(
+    let error = unsupported_failure(&file_target_command(
         &package,
         &package.0,
         "build",
@@ -1810,7 +1815,7 @@ fn boxed_data_ir_facets_build_import_and_execute_payloads() {
         // Generated auxiliaries may be omitted; unsupported ordinary functions
         // with the same suffix must still fail without replacing any artifacts.
         package.write("Lib/Top.lean", replacement);
-        let report = failure(&build());
+        let report = unsupported_failure(&build());
         assert!(report.contains(reason), "{report}");
         assert!(report.contains(declaration), "{report}");
         for (index, name) in ["Lib.Base", "Lib.Top"].into_iter().enumerate() {
@@ -1866,7 +1871,7 @@ fn unsupported_ir_facet_preserves_the_previous_admission_artifacts() {
         .into_iter()
         .map(|name| family_bytes(&package, name))
         .collect();
-    let report = failure(&package.build(&["+Lib.Top:ir"]));
+    let report = unsupported_failure(&package.build(&["+Lib.Top:ir"]));
     assert!(report.contains("source export carrier"), "{report}");
     for (name, original) in ["Lib.Base", "Lib.Top"].into_iter().zip(previous) {
         assert_eq!(family_bytes(&package, name), original);
@@ -1896,7 +1901,7 @@ fn legacy_nat_modules_refuse_unusable_standalone_ir_without_replacing_artifacts(
     let previous = std::fs::read(&artifact).unwrap();
     let snapshot = package.0.join(".lake/build/fln-build.snapshot");
     let previous_snapshot = std::fs::read(&snapshot).unwrap();
-    let report = failure(&package.build(&["+Lib.Top:ir"]));
+    let report = unsupported_failure(&package.build(&["+Lib.Top:ir"]));
     assert!(
         report.contains("standalone IR requires a module-system file"),
         "{report}"
@@ -2222,7 +2227,11 @@ fn native_ir_facets_build_dependencies_and_execute_in_the_pinned_reference() {
     ] {
         package.write("Lib/Top.lean", source);
         let failed = build();
-        let report = failure(&failed);
+        let report = if unsupported_export {
+            unsupported_failure(&failed)
+        } else {
+            failure(&failed)
+        };
         if unsupported_export {
             assert!(report.contains("source export carrier"), "{report}");
             assert!(report.contains("\"class\":\"unsupported\""), "{report}");
@@ -2367,7 +2376,7 @@ fn opaque_module_ir_preserves_opacity_and_executes_in_the_pinned_reference() {
         "Lib/Top.lean",
         format!("{source}public unsafe opaque Lib.unsafeValue : Nat := 9\n"),
     );
-    let refused = failure(&build());
+    let refused = unsupported_failure(&build());
     assert!(
         refused.contains("unsafe or partial source export"),
         "{refused}"
@@ -2547,7 +2556,10 @@ fn module_family_failures_preserve_all_previous_parts_and_ir() {
         "Lib/Base.lean",
         "prelude\ndef replacement (P : Prop) (h : P) : P := h\n",
     );
-    assert!(failure(&package.build(&["+Lib.Base:olean"])).contains("coordinated replacement"));
+    assert!(
+        unsupported_failure(&package.build(&["+Lib.Base:olean"]))
+            .contains("coordinated replacement")
+    );
     assert_eq!(family_bytes(&package, "Lib.Base"), base);
     package.write("Lib/Base.lean", MODULE_BASE);
     let ir = package.artifact("Lib.Base").with_extension("ir");
@@ -2625,11 +2637,11 @@ fn builds_real_module_closure_and_downstream_source_imports_it() {
     let consumer = Package::new("name = \"consumer\"\n[[lean_lib]]\nname = \"Consumer\"\n");
     consumer.write(
         "Consumer.lean",
-        "prelude\nimport Consumer.Helper\ndef downstream (A : Type) (a : A) : A := Consumer.forward A a\n",
+        "prelude\nimport Consumer.Helper\nnoncomputable def downstream (A : Type) (a : A) : A := Consumer.forward A a\n",
     );
     consumer.write(
         "Consumer/Helper.lean",
-        "prelude\nimport Lib.Top\ndef Consumer.forward (A : Type) (a : A) : A := Lib.again A a\n",
+        "prelude\nimport Lib.Top\nnoncomputable def Consumer.forward (A : Type) (a : A) : A := Lib.again A a\n",
     );
     let out = Command::new(env!("CARGO_BIN_EXE_lake"))
         .arg("--dir")
@@ -2686,7 +2698,7 @@ fn rebuilds_changed_bytes_and_never_trusts_forged_or_stale_outputs() {
     );
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.second (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.second (A : Type) (a : A) : A := a\n"),
     );
     std::fs::File::options()
         .write(true)
@@ -2720,7 +2732,7 @@ fn source_failure_and_multiple_target_failure_preserve_every_previous_artifact()
     }
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.newValue (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.newValue (A : Type) (a : A) : A := a\n"),
     );
     package.write("Lib/Bad.lean", "prelude\ninvalid !!!\n");
     failure(&package.build(&["+Lib.Top:olean", "+Lib.Bad:olean"]));
@@ -2841,7 +2853,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         vec!["+Lib.Top:c"],
         vec!["+Lib.Top:olean", "--no-build"],
     ] {
-        let error = failure(&package.build(&args));
+        let error = unsupported_failure(&package.build(&args));
         assert!(error.contains("unavailable"), "{error}");
         assert!(!package.0.join(".lake").exists());
     }
@@ -2850,7 +2862,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         "lakefile.toml",
         CONFIG.replace("[\"Library\"]", "[\"+Lib.Top:olean\"]"),
     );
-    failure(&package.build(&[]));
+    unsupported_failure(&package.build(&[]));
     assert!(!package.0.join(".lake").exists());
     package.write("lakefile.toml", CONFIG);
     package.write("Lib/Base.lean", "def plain (A : Type) (a : A) : A := a\n");
@@ -2865,7 +2877,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         "moreLeanArgs = [\"-DautoImplicit=false\"]",
     ] {
         package.write("lakefile.toml", format!("{CONFIG}{setting}\n"));
-        let error = failure(&package.build(&["+Lib.Top:olean"]));
+        let error = unsupported_failure(&package.build(&["+Lib.Top:olean"]));
         assert!(error.contains("unsupported"), "{error}");
         assert!(!package.0.join(".lake").exists());
     }
@@ -2879,7 +2891,7 @@ fn cycles_leaked_sibling_declarations_and_resource_overflow_never_publish() {
     package.write("Lib/Base.lean", BASE);
     package.write(
         "Lib/Sibling.lean",
-        "prelude\ndef leak (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nnoncomputable def leak (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     package.write(
         "Lib/Top.lean",
@@ -2940,7 +2952,7 @@ fn external_imports_build_identically_at_one_and_several_jobs() {
     library.write("Lib/Base.lean", BASE);
     library.write(
         "Lib/Left.lean",
-        "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     library.write(
         "Lib/Right.lean",
@@ -2951,7 +2963,7 @@ fn external_imports_build_identically_at_one_and_several_jobs() {
         let consumer = Package::new("name = \"consumer\"\n[[lean_lib]]\nname = \"Consumer\"\n");
         consumer.write(
             "Consumer.lean",
-            "prelude\nimport Lib.Left\nimport Lib.Right\ndef Consumer.value (A : Type) (a : A) : A := Lib.left A a\ntheorem Consumer.proof (P : Prop) (h : P) : P := Lib.right P h\n",
+            "prelude\nimport Lib.Left\nimport Lib.Right\nnoncomputable def Consumer.value (A : Type) (a : A) : A := Lib.left A a\ntheorem Consumer.proof (P : Prop) (h : P) : P := Lib.right P h\n",
         );
         let output = Command::new(env!("CARGO_BIN_EXE_lake"))
             .arg("--dir")
@@ -3304,15 +3316,15 @@ fn executable_module_facets_build_checked_dependencies_and_reuse_their_records()
     );
     package.write(
         "dep/code/Shared/Base.lean",
-        "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def Shared.identity (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "src/proofs/Lib/Base.lean",
-        "prelude\nimport Shared.Base\ndef Lib.identity (A : Type) (a : A) : A := Shared.identity A a\n",
+        "prelude\nimport Shared.Base\nnoncomputable def Lib.identity (A : Type) (a : A) : A := Shared.identity A a\n",
     );
     package.write(
         "src/app/App/Main.lean",
-        "prelude\nimport Lib.Base\ndef App.identity (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nimport Lib.Base\nnoncomputable def App.identity (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     package.write("src/app/App/Main/Child.lean", BASE);
     package.write("src/app/App/Unused.lean", "not a Lean module");
@@ -3352,9 +3364,9 @@ fn executable_module_facets_build_checked_dependencies_and_reuse_their_records()
         explanation.contains("\"name\":\"Shared.Base\""),
         "{explanation}"
     );
-    assert!(failure(&package.build(&["runner:olean"])).contains("select the module"));
+    assert!(unsupported_failure(&package.build(&["runner:olean"])).contains("select the module"));
     assert!(failure(&package.build(&["+App.Main.Child:olean"])).contains("declared lean_lib"));
-    assert!(failure(&package.build(&["runner"])).contains("unavailable"));
+    assert!(unsupported_failure(&package.build(&["runner"])).contains("unavailable"));
     assert!(!package.0.join("products/bin/runner").exists());
     assert!(
         !package
@@ -3382,15 +3394,15 @@ fn explicit_executable_roots_do_not_replace_library_import_sources() {
     ));
     package.write(
         "app/App/Main.lean",
-        "prelude\ndef executableOrigin (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def executableOrigin (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "lib/App/Main.lean",
-        "prelude\ndef libraryOrigin (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def libraryOrigin (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "lib/App/Use.lean",
-        "prelude\nimport App.Main\ndef consumer (A : Type) (a : A) : A := libraryOrigin A a\n",
+        "prelude\nimport App.Main\nnoncomputable def consumer (A : Type) (a : A) : A := libraryOrigin A a\n",
     );
     success(&package.build(&["+App.Main:olean"]));
     assert!(inspect(&package.artifact("App.Main")).contains("executableOrigin"));
@@ -3417,7 +3429,7 @@ fn explicit_executable_roots_do_not_replace_library_import_sources() {
         ["+App.Main:olean", "+App.Use:olean"],
         ["+App.Use:olean", "+App.Main:olean"],
     ] {
-        let error = failure(&package.build(&targets));
+        let error = unsupported_failure(&package.build(&targets));
         assert!(
             error.contains("different build-target and library-import"),
             "{error}"
@@ -3501,4 +3513,48 @@ fn executable_module_ir_facets_execute_in_the_pinned_reference() {
     assert!(warm.contains("\"modules_cached\":1"), "{warm}");
     assert_eq!(std::fs::read(artifact.with_extension("ir")).unwrap(), bytes);
     assert!(!package.0.join(".lake/build/bin/runner").exists());
+}
+
+#[test]
+fn olean_facet_enforces_compiler_prerequisites_like_the_pin() {
+    let config = "name = \"p\"\n[[lean_lib]]\nname = \"Shared\"\n";
+    let rejected_src = "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n";
+    let package = Package::new(config);
+    package.write("Shared.lean", rejected_src);
+    let err = failure(&package.build(&["+Shared:olean"]));
+    assert!(err.contains("\"class\":\"compilation\""), "{err}");
+    assert!(err.contains("Unknown constant `lcAny`"), "{err}");
+    assert!(!package.artifact("Shared").exists());
+
+    if let Some(reference) = pinned_family_reference() {
+        let pin_lake = reference.parent().unwrap().join("lake");
+        if pin_lake.is_file() {
+            let pin_pkg = Package::new(config);
+            pin_pkg.write("Shared.lean", rejected_src);
+            let pin_out = Command::new(&pin_lake)
+                .current_dir(&pin_pkg.0)
+                .args(["build", "+Shared:olean"])
+                .output()
+                .unwrap();
+            assert_eq!(pin_out.status.code(), Some(1), "{pin_out:?}");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&pin_out.stdout),
+                String::from_utf8_lossy(&pin_out.stderr)
+            );
+            assert!(combined.contains("Unknown constant `lcAny`"), "{combined}");
+            assert!(!pin_pkg.artifact("Shared").exists());
+        }
+    }
+
+    for accepted_src in [
+        "prelude\nnoncomputable def Shared.identity (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable section\ndef Shared.identity (A : Type) (a : A) : A := a\nend\n",
+    ] {
+        let ok_pkg = Package::new(config);
+        ok_pkg.write("Shared.lean", accepted_src);
+        let report = success(&ok_pkg.build(&["+Shared:olean"]));
+        assert!(report.contains("\"modules_built\":1"), "{report}");
+        assert!(ok_pkg.artifact("Shared").is_file());
+    }
 }

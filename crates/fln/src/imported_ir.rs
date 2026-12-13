@@ -47,6 +47,59 @@ mod native_signature;
 mod operands;
 mod sha256;
 
+/// Live pin tests compile a pair of regions. The body can point back into
+/// its sibling signature even for a module that exports no user signatures.
+/// Require the companion at the exact generated path. Standalone fixtures
+/// continue to exercise the single-region reader.
+#[cfg(test)]
+pub(crate) fn decode_test_ir(
+    path: &std::path::Path,
+    artifact: &[u8],
+    max_bytes: usize,
+) -> Result<IrModule, crate::IrArtifactError> {
+    assert_eq!(path.extension().and_then(|s| s.to_str()), Some("ir"));
+    let companion = path.with_extension("ir.sig");
+    let sig = std::fs::read(&companion)
+        .unwrap_or_else(|error| panic!("read pinned {}: {error}", companion.display()));
+    assert!(artifact.len().saturating_add(sig.len()) <= max_bytes);
+    decode_ir_artifact_with_sig(artifact, Some(&sig), max_bytes)
+}
+
+/// Decode the compiled declarations stored in one `.ir` file of the pinned
+/// Reference epoch, optionally chained against its `.ir.sig` companion region.
+///
+/// `max_bytes` is the caller's byte allowance for the artifact; the capture
+/// allowance scales by 64x to match [`crate::decode_ir_artifact`].
+pub fn decode_ir_artifact_with_sig(
+    artifact: &[u8],
+    sig: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<IrModule, crate::IrArtifactError> {
+    let capture = max_bytes.saturating_mul(64);
+    let view = match sig {
+        Some(sig) => fln_olean::region::OleanView::parse_with_dependencies(artifact, &[sig]),
+        None => fln_olean::region::OleanView::parse(artifact),
+    }
+    .map_err(|error| crate::IrArtifactError::Container {
+        phase: "container",
+        error,
+    })?;
+    let blocks = view
+        .extension_payloads(crate::OleanWalkBudget::default(), capture)
+        .map_err(|error| crate::IrArtifactError::Container {
+            phase: "entries",
+            error,
+        })?;
+    fln_olean::ir::decode_ir(
+        &blocks,
+        crate::IrDecodeLimits {
+            max_bytes: capture,
+            ..crate::IrDecodeLimits::default()
+        },
+    )
+    .map_err(crate::IrArtifactError::Decode)
+}
+
 /// A census whose complete bytes match the checked-in pinned publication.
 /// Constructing the graph reader's annotation-only `CensusPartition` cannot
 /// construct this execution policy.
@@ -483,6 +536,16 @@ fn native_row(name: &Name) -> Option<&'static GeneratedExternRow> {
         .find(|row| Name::from_components(row.name.split('.')) == *name)
 }
 
+// Compiler wrappers share the native owner's namespace even when no boxed
+// implementation is registered. Reserving a name never authorizes a call.
+fn reserved_native_name(name: &Name) -> bool {
+    native_row(name).is_some()
+        || native_signature::boxed_row(name).is_some()
+        || fln_vm::macro_native::row_for_name(name).is_some()
+        || (matches!(name.leaf_view(), fln_core::name::LeafView::Str("_boxed"))
+            && fln_vm::macro_native::row_for_name(&name.parent()).is_some())
+}
+
 fn classified_ancestor(partition: &VerifiedPartition, name: &Name) -> Option<GraphClass> {
     let mut current = name.clone();
     loop {
@@ -546,9 +609,7 @@ fn library_forwarding_origin(
     };
     if !(reduced || closed || boxed)
         || partition.classify(&census_owner) != Some(GraphClass::LibraryCode)
-        || native_row(&origin).is_some()
-        || native_signature::boxed_row(&origin).is_some()
-        || fln_vm::macro_native::row_for_name(&origin).is_some()
+        || reserved_native_name(&origin)
     {
         return None;
     }
@@ -900,11 +961,7 @@ fn compile_with_policy(
         globals::validate_actions(&initializer_index, &declarations)?;
     }
     for name in user_declarations {
-        if native_row(name).is_some()
-            || native_signature::boxed_row(name).is_some()
-            || fln_vm::macro_native::row_for_name(name).is_some()
-            || classified_ancestor(partition, name).is_some()
-        {
+        if reserved_native_name(name) || classified_ancestor(partition, name).is_some() {
             return Err(IrExecutionError::UserOverridesCensus(name.clone()));
         }
         if !declarations.contains_key(name) {

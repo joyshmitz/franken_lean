@@ -13,7 +13,7 @@ use super::*;
 pub(super) mod editor;
 pub(super) mod execution;
 pub(super) mod macros;
-mod metadata;
+pub(super) mod metadata;
 mod reuse;
 use fln::source_check::modules::imported::SourceOleanImport;
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
@@ -21,8 +21,8 @@ use fln::source_check::modules::{SourceModuleCheckLimits, parse_source_header};
 use fln::{LeafView, Name, Outcome, SourceFileCheck, SourceModuleInput};
 use std::collections::BTreeMap;
 
-const MAX_MODULES: usize = 256;
-const MAX_IMPORTS: usize = 4096;
+pub(super) const MAX_MODULES: usize = 256;
+pub(super) const MAX_IMPORTS: usize = 4096;
 const MAX_NAME_DEPTH: usize = 128;
 const MAX_OLEAN_MODULES: usize = 4096;
 const MAX_OLEAN_BYTES: usize = 1 << 30;
@@ -52,6 +52,7 @@ pub(super) struct Failure {
     pub(super) detail: String,
     pub(super) authority: bool,
     pub(super) exit: u8,
+    pub(super) lean_diagnostic: Option<(usize, &'static str, String)>,
 }
 impl Failure {
     pub(super) fn new(class: &'static str, detail: &str, authority: bool, exit: u8) -> Self {
@@ -60,30 +61,43 @@ impl Failure {
             detail: detail.to_owned(),
             authority,
             exit,
+            lean_diagnostic: None,
         }
     }
-    fn input(detail: impl Into<String>) -> Self {
+    pub(super) fn with_lean_diagnostic(
+        mut self,
+        at: usize,
+        tag: &'static str,
+        message: String,
+    ) -> Self {
+        self.lean_diagnostic = Some((at, tag, message));
+        self
+    }
+    pub(super) fn input(detail: impl Into<String>) -> Self {
         Self {
             class: "input",
             detail: detail.into(),
             authority: false,
             exit: 1,
+            lean_diagnostic: None,
         }
     }
-    fn resource(detail: impl Into<String>) -> Self {
+    pub(super) fn resource(detail: impl Into<String>) -> Self {
         Self {
             class: "resource",
             detail: detail.into(),
             authority: false,
             exit: 3,
+            lean_diagnostic: None,
         }
     }
-    fn io(path: &Path, error: std::io::Error) -> Self {
+    pub(super) fn io(path: &Path, error: std::io::Error) -> Self {
         Self {
             class: "io",
             detail: format!("{}: {error}", path.display()),
             authority: false,
             exit: 2,
+            lean_diagnostic: None,
         }
     }
 }
@@ -174,10 +188,32 @@ impl Loaded {
         jobs: std::num::NonZeroUsize,
         posture: ImportPosture,
     ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
+        self.base_engine_with_cancel(seed, jobs, posture, None)
+    }
+
+    pub(super) fn base_engine_with_cancel(
+        &self,
+        seed: impl FnOnce() -> Result<fln::Engine, Failure>,
+        jobs: std::num::NonZeroUsize,
+        posture: ImportPosture,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
+        if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
+            return Err(Failure::new(
+                "cancelled",
+                "importing .olean modules was cancelled",
+                false,
+                3,
+            ));
+        }
         let oleans = self.oleans()?;
         if oleans.is_empty() {
             if matches!(&self.inputs, Inputs::Modules { sources, .. }
-                if sources.iter().any(|source| parse_source_header(source).is_ok_and(|header| header.module_system)))
+                if sources.iter().any(|source| parse_source_header(source).is_ok_and(|header| header.module_system))
+                    || (!sources.is_empty()
+                        && sources
+                            .iter()
+                            .all(|source| parse_source_header(source).is_ok_and(|header| header.prelude))))
             {
                 return Ok((fln::Engine::builder().build_empty(), None));
             }
@@ -223,7 +259,7 @@ impl Loaded {
                     ..fln::source_check::modules::imported::SourceOleanImportLimits::new(limits)
                 },
                 resolved.request(),
-                None,
+                cancellation,
             )
             .map_err(metadata::failure)?;
         match checked {
@@ -246,18 +282,28 @@ impl Loaded {
                     }),
                 ))
             }
-            Outcome::Inconclusive(reason) => Err(Failure {
-                class: "inconclusive",
-                detail: format!("importing .olean modules did not finish: {reason:?}"),
-                authority: false,
-                exit: 3,
-            }),
-            Outcome::InternalFault(fault) => Err(Failure {
-                class: "internal-fault",
-                detail: format!("importing .olean modules faulted: {fault:?}"),
-                authority: false,
-                exit: 4,
-            }),
+            Outcome::Inconclusive(reason) => {
+                let class = if matches!(
+                    reason.cause,
+                    fln_core::outcome::InconclusiveCause::Cancelled { .. }
+                ) {
+                    "cancelled"
+                } else {
+                    "inconclusive"
+                };
+                Err(Failure::new(
+                    class,
+                    &format!("importing .olean modules did not finish: {reason:?}"),
+                    false,
+                    3,
+                ))
+            }
+            Outcome::InternalFault(fault) => Err(Failure::new(
+                "internal-fault",
+                &format!("importing .olean modules faulted: {fault:?}"),
+                false,
+                4,
+            )),
         }
     }
 
@@ -270,12 +316,7 @@ impl Loaded {
                 let inputs: Vec<_> = sources.iter().map(Vec::as_slice).collect();
                 fln::source_check::preflight_source_files(&inputs).map_err(|error| {
                     let (class, authority, exit) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        exit,
-                        detail: error.to_string(),
-                    }
+                    Failure::new(class, &error.to_string(), authority, exit)
                 })
             }
             Inputs::Modules { names, sources } => {
@@ -290,12 +331,7 @@ impl Loaded {
                 )
                 .map_err(|error| {
                     let (class, authority, exit) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        exit,
-                        detail: error.to_string(),
-                    }
+                    Failure::new(class, &error.to_string(), authority, exit)
                 })
             }
         }
@@ -314,12 +350,7 @@ impl Loaded {
                     .check_source_files(&inputs, &fln::KVMap::new(), limits)
                     .map_err(|error| {
                         let (class, authority, exit) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            exit,
-                            detail: error.to_string(),
-                        }
+                        Failure::new(class, &error.to_string(), authority, exit)
                     })
             }
             Inputs::Modules { names, sources } => {
@@ -351,12 +382,7 @@ impl Loaded {
                     .map(|outcome| outcome.map_complete(|result| result.checked))
                     .map_err(|error| {
                         let (class, authority, exit) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            exit,
-                            detail: error.to_string(),
-                        }
+                        Failure::new(class, &error.to_string(), authority, exit)
                     })
             }
         }
@@ -602,12 +628,7 @@ fn load_with_implicit_init(
                 .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
             let bytes =
                 read_bounded(&path, remaining, "imported Lean source").map_err(|error| {
-                    Failure {
-                        class: error.class(),
-                        detail: error.to_string(),
-                        authority: false,
-                        exit: error.exit_code(),
-                    }
+                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
                 })?;
             total_bytes = total_bytes
                 .checked_add(bytes.len())
@@ -695,7 +716,7 @@ fn load_package(
 /// Whether `name` resolves to a source file under `root`. A missing component
 /// anywhere means "not a local module"; a present one must pass the same
 /// symlink and file-kind checks as any source import.
-fn local_source_exists(root: &Path, name: &Name) -> Result<bool, Failure> {
+pub(super) fn local_source_exists(root: &Path, name: &Name) -> Result<bool, Failure> {
     let (path, present) = module_file(root, name, "lean")?;
     if !present {
         return Ok(false);
@@ -836,7 +857,10 @@ fn missing_import(name: &Name, source_root: &Path, search: &[PathBuf]) -> Result
 /// log has errors), so a missing import is the error even when the body cannot
 /// parse. Finding each root is a path probe that reads no `.olean` bytes, which
 /// keeps the parse-before-imports preflight's cost bound (`fln-parse-before-imports-j8p6`).
-fn require_olean_roots_present(roots: &[Name], source_root: &Path) -> Result<(), Failure> {
+pub(super) fn require_olean_roots_present(
+    roots: &[Name],
+    source_root: &Path,
+) -> Result<(), Failure> {
     if roots.is_empty() {
         return Ok(());
     }
@@ -884,19 +908,31 @@ fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImp
             let remaining = MAX_OLEAN_BYTES
                 .checked_sub(total)
                 .ok_or_else(|| Failure::resource(".olean import closure exceeds 1 GiB"))?;
-            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| Failure {
-                class: error.class(),
-                detail: error.to_string(),
-                authority: false,
-                exit: error.exit_code(),
+            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| {
+                Failure::new(error.class(), &error.to_string(), false, error.exit_code())
             })?;
             total += slot.len();
         }
         let imports = fln::olean_module_imports(&parts[0], decode).map_err(|error| {
+            let reason = match &error {
+                fln::OleanDecodeError::Region(
+                    fln::OleanRegionError::BadMagic
+                    | fln::OleanRegionError::Truncated { .. }
+                    | fln::OleanRegionError::UnsupportedVersion(_)
+                    | fln::OleanRegionError::MisalignedBase { .. },
+                ) => "invalid header".to_owned(),
+                fln::OleanDecodeError::HeaderNotPinned { .. } => "incompatible header".to_owned(),
+                _ => error.to_string(),
+            };
             Failure::input(format!(
                 "{}: cannot read its imports: {error}",
                 base.display()
             ))
+            .with_lean_diagnostic(
+                0,
+                "error",
+                format!("failed to read file '{}', {reason}", base.display()),
+            )
         })?;
         pending.extend(imports);
         loaded.push(OleanImport {
@@ -908,6 +944,14 @@ fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImp
     Ok(loaded)
 }
 
+/// Admitted external `.olean` base with its posture report and closure content
+/// digest (over every byte of every imported part and root, independent of posture).
+pub(super) struct AdmittedBuildBase {
+    pub(super) receipt: SourceOleanImport,
+    pub(super) report: ImportPostureReport,
+    pub(super) closure_digest: fln_hash::domain::Digest,
+}
+
 /// Builds use the same bounded import loader, posture and dual-checker admission
 /// as source checking, but never substitute a synthetic seed for missing imports.
 pub(super) fn load_build_base(
@@ -916,6 +960,28 @@ pub(super) fn load_build_base(
     jobs: std::num::NonZeroUsize,
     posture: ImportPosture,
 ) -> Result<Option<(SourceOleanImport, ImportPostureReport)>, Failure> {
+    load_build_base_with_cancel(roots, source_root, jobs, posture, None)
+        .map(|opt| opt.map(|base| (base.receipt, base.report)))
+}
+
+pub(super) fn load_build_base_with_cancel(
+    roots: &[Name],
+    source_root: &Path,
+    jobs: std::num::NonZeroUsize,
+    posture: ImportPosture,
+    cancellation: Option<&dyn fln::CancellationProbe>,
+) -> Result<Option<AdmittedBuildBase>, Failure> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
+        return Err(Failure::new(
+            "cancelled",
+            "importing .olean modules was cancelled",
+            false,
+            3,
+        ));
+    }
     let loaded = Loaded {
         inputs: Inputs::Files(Vec::new()),
         total_bytes: 0,
@@ -923,13 +989,23 @@ pub(super) fn load_build_base(
         oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root)?),
         olean_roots: roots.to_vec(),
     };
+    let closure_digest = loaded
+        .closure_cache_key()?
+        .unwrap_or(fln_hash::domain::Digest([0u8; 32]));
     loaded
-        .base_engine(
+        .base_engine_with_cancel(
             || Ok(fln::Engine::from_environment(fln::Environment::new())),
             jobs,
             posture,
+            cancellation,
         )
-        .map(|(_, base)| base.map(|base| (base.receipt, base.report)))
+        .map(|(_, base)| {
+            base.map(|base| AdmittedBuildBase {
+                receipt: base.receipt,
+                report: base.report,
+                closure_digest,
+            })
+        })
 }
 
 /// Immutable macro compilation inputs captured from the same artifacts as the
@@ -1137,7 +1213,7 @@ pub(crate) fn posture_sentence(report: &ImportPostureReport) -> String {
     reuse::sentence(report)
 }
 
-fn validate_component(component: &str) -> Result<(), Failure> {
+pub(super) fn validate_component(component: &str) -> Result<(), Failure> {
     if component.is_empty()
         || matches!(component, "." | "..")
         || component.ends_with(['.', ' '])
@@ -1158,7 +1234,7 @@ fn validate_component(component: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn module_path(root: &Path, name: &Name) -> Result<PathBuf, Failure> {
+pub(super) fn module_path(root: &Path, name: &Name) -> Result<PathBuf, Failure> {
     checked_module_path(root, name, false)
 }
 

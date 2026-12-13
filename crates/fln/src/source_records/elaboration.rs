@@ -38,6 +38,37 @@ pub(crate) fn register_source_reducibility(
         fln_elab::reducibility::Reducibility::Semireducible
     };
     engine.environment = set_reducibility(engine, &definition.base.name, status)?;
+    if engine
+        .environment()
+        .extension(&fln_elab::csimp::journal_name())
+        .is_some()
+    {
+        let mut references = BTreeSet::new();
+        collect_constant_references(&definition.value, &mut references, &mut 0, usize::MAX)
+            .map_err(|error| match error {
+                ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
+                    EngineExecutionError::SourceDependencyPresentationLimit { observed, limit }
+                }
+                ConstantReferenceCollectionError::AllocationFailure { requested } => {
+                    EngineExecutionError::AllocationFailure {
+                        resource: "csimp dependency worklist",
+                        requested,
+                    }
+                }
+            })?;
+        engine.environment =
+            fln_elab::csimp::bind_body(engine.environment(), &definition.base.name, &references)
+                .map_err(|error| {
+                    EngineExecutionError::Ingress(match error {
+                        fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                            kind: "csimp dependency journal",
+                        },
+                        _ => IngressError::UnsupportedNode {
+                            kind: "invalid csimp dependency journal",
+                        },
+                    })
+                })?;
+    }
     Ok(true)
 }
 
@@ -167,4 +198,82 @@ pub(crate) fn apply_execution_effects(
         execution.result_logical_root = execution.engine.logical_root(options);
     }
     Ok(())
+}
+
+impl Engine {
+    /// Admit the matchers a definition's value (or `_sunfold`) applies, each through K1 and the
+    /// independent checker, before the definition: the pin adds a matcher when its `match` is
+    /// elaborated (`mkMatcherAuxDefinition`, vendored `Lean/Meta/Match/Match.lean:1094-1132`).
+    /// Each new matcher is `[instance_reducible]` unless it is private, and its information is
+    /// recorded (`fln_elab::source::matcher::journal`). `None` when there is nothing to admit.
+    pub(crate) fn admit_matchers(
+        &self,
+        matchers: &[fln_elab::source::matcher::Matcher],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        let declarations: Vec<Declaration> = matchers
+            .iter()
+            .filter_map(|matcher| matcher.declaration.clone().map(Declaration::Defn))
+            .collect();
+        if declarations.is_empty() {
+            return Ok(Outcome::Complete(None));
+        }
+        let mut batch = match self
+            .admit_declarations(&declarations, options, limits)
+            .map_err(EngineExecutionError::from)?
+        {
+            Outcome::Complete(batch) => batch,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let elaborate =
+            |error| EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
+        for matcher in matchers {
+            let Some(declaration) = &matcher.declaration else {
+                continue;
+            };
+            if !matches!(batch.engine.environment().find(&declaration.base.name),
+                Some(ConstantInfo::Defn(checked)) if checked == declaration)
+            {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "matcher information requires the exact admitted matcher",
+                });
+            }
+            let status = if declaration
+                .base
+                .name
+                .to_display_string()
+                .starts_with("_private")
+            {
+                // Lean's `mkMatcherAuxDefinition` (Match.lean:1111-1123) gives every matcher
+                // kernel `.abbrev` hints but skips `setReducibilityStatus` for private ones,
+                // leaving their Meta status `.semireducible` rather than `.reducible`.
+                fln_elab::reducibility::Reducibility::Semireducible
+            } else {
+                fln_elab::reducibility::Reducibility::InstanceReducible
+            };
+            batch.engine.environment = fln_elab::reducibility::register(
+                batch.engine.environment(),
+                &declaration.base.name,
+                status,
+            )
+            .map_err(|error| {
+                elaborate(fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Unification(Box::new(
+                        fln_elab::constraint::unify::UnificationError::Reducibility(error),
+                    )),
+                ))
+            })?;
+            batch.engine.environment =
+                fln_elab::source::matcher::journal::push(batch.engine.environment(), &matcher.info)
+                    .map_err(elaborate)?;
+        }
+        batch.result_logical_root = batch.engine.logical_root(options);
+        if let Some(last) = batch.admissions.last_mut() {
+            last.engine = batch.engine.clone();
+            last.result_logical_root = batch.result_logical_root;
+        }
+        Ok(Outcome::Complete(Some(batch)))
+    }
 }

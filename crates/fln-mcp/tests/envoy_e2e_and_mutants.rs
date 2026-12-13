@@ -198,15 +198,9 @@ fn snapshot_codec_covers_all_expr_variants_deep_terms_o1_fork_and_mutants() {
     // 4. SnapshotStore O(1) fork, lineage, prune_subtree (sibling isolation), and rollback_descendants.
     let mut store = SnapshotStore::new();
     let root_id = store.insert_root(envelope).unwrap();
-    let branch_a = store
-        .fork(root_id, |env| env.snapshot.journal_position += 1)
-        .unwrap();
-    let branch_a_child = store
-        .fork(branch_a, |env| env.snapshot.journal_position += 1)
-        .unwrap();
-    let branch_b = store
-        .fork(root_id, |env| env.snapshot.journal_position += 10)
-        .unwrap();
+    let branch_a = store.fork(root_id, |env| env.advance_journal(1)).unwrap();
+    let branch_a_child = store.fork(branch_a, |env| env.advance_journal(1)).unwrap();
+    let branch_b = store.fork(root_id, |env| env.advance_journal(10)).unwrap();
 
     assert_eq!(
         store.lineage(branch_a_child).unwrap(),
@@ -349,6 +343,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                     },
                     receipt_digest: None,
                     resulting_snapshot_id: Some(2),
+                    resulting_env_root: None,
                 })
             },
         )
@@ -379,15 +374,42 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                     },
                     receipt_digest: Some([0xEE; 32]),
                     resulting_snapshot_id: Some(3),
+                    resulting_env_root: Some(root_env_a),
                 })
             },
         )
         .unwrap();
     assert_eq!(verified.response.grade, DataGrade::Verified);
+    assert_eq!(verified.provenance.env_root, root_env_a);
     assert_eq!(
         verified.provenance.consensus_policy,
         ConsensusPolicy::Release
     );
+
+    // Handler attempting to advance to a root outside `delegated`'s allowed_env_roots is refused.
+    assert!(matches!(
+        disp.dispatch_tool(
+            &delegated,
+            &ToolRequest {
+                idempotency_key: None,
+                ..req_ok.clone()
+            },
+            root_env_a,
+            ConsensusPolicy::Strict,
+            |_| Ok(HandlerOutput {
+                payload: "forbidden-advance",
+                resources: ResourceFacts {
+                    wall_ms: 1,
+                    memory_bytes: 0,
+                    heartbeats: 1,
+                },
+                receipt_digest: Some(root_env_c),
+                resulting_snapshot_id: None,
+                resulting_env_root: Some(root_env_c),
+            }),
+        ),
+        Err(McpError::Unauthorized(_))
+    ));
 
     // Budget exceeded during handler execution -> typed Inconclusive(BudgetExceeded).
     assert_eq!(
@@ -408,6 +430,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                 },
                 receipt_digest: Some([0x11; 32]),
                 resulting_snapshot_id: None,
+                resulting_env_root: None,
             })
         )
         .unwrap_err(),
@@ -461,6 +484,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                 },
                 receipt_digest: Some([0x88; 32]),
                 resulting_snapshot_id: Some(10),
+                resulting_env_root: None,
             })
         })
         .unwrap();
@@ -551,7 +575,7 @@ fn multi_agent_orchestration_enforces_disjointness_kernel_gate_rollback_conflict
             .unwrap();
         // Plant an unrelated sibling branch under base_id to prove rollback isolation!
         let sibling_id = store
-            .fork(base_id, |env| env.snapshot.journal_position = 999)
+            .fork(base_id, |env| env.set_journal_position(999))
             .unwrap();
         (store, base_id, sibling_id)
     };
@@ -826,14 +850,15 @@ fn fresh_eyes_regressions_default_store_id_fork_pinning_expanded_weight_and_dupl
 
     let child_id = store
         .fork(root_id, |env| {
-            // Hostile/buggy closure attempts to corrupt store lineage!
-            env.snapshot.snapshot_id = 777;
-            env.parent_snapshot_id = Some(777);
+            // Store identity (`snapshot_id`, `parent_snapshot_id`) is structurally immutable
+            // through `LiveSnapshotEditor`; only header/payload deltas are permitted.
+            env.advance_journal(7);
         })
         .unwrap();
     let stored_child = store.get(child_id).unwrap();
-    assert_eq!(stored_child.envelope.snapshot.snapshot_id, child_id);
-    assert_eq!(stored_child.envelope.parent_snapshot_id, Some(root_id));
+    assert_eq!(stored_child.snapshot_id(), child_id);
+    assert_eq!(stored_child.parent_snapshot_id(), Some(root_id));
+    assert_eq!(stored_child.journal_position(), 7);
     assert_eq!(store.lineage(child_id).unwrap(), vec![root_id, child_id]);
 
     // 2. Expanded-weight enforcement and blank idempotency_key rejection on dispatch_tool.

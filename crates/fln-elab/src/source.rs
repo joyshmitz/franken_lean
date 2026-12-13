@@ -42,6 +42,7 @@ mod instances;
 mod level_syntax;
 mod levels;
 mod local_functions;
+pub mod matcher;
 pub use level_syntax::LevelSyntaxError;
 pub mod inspect;
 mod matching;
@@ -249,6 +250,7 @@ pub enum SourceInferenceError {
     InvalidInstanceBinder,
     InstanceRegistry(crate::instances::InstanceRegistryError),
     Symm(crate::symm::SymmRegistryError),
+    CustomEliminator(crate::custom_eliminators::CustomEliminatorError),
     GrindPattern(crate::grind_patterns::GrindPatternError),
     Option(scope::options::OptionRefusal),
     SimpSet(scope::simp::SimpSetError),
@@ -586,6 +588,7 @@ impl std::fmt::Display for SourceInferenceError {
             ),
             Self::InstanceRegistry(error) => write!(f, "{error}"),
             Self::Symm(error) => write!(f, "{error}"),
+            Self::CustomEliminator(error) => write!(f, "{error}"),
             Self::GrindPattern(error) => write!(f, "{error}"),
             Self::SimpSet(error) => write!(f, "{error}"),
             Self::ProtectedJournal(error) => write!(f, "{error}"),
@@ -739,6 +742,21 @@ struct GuardedInstanceRecovery {
     in_body: bool,
 }
 
+#[derive(Clone, Default)]
+pub(in crate::source) struct MatcherState {
+    pub(in crate::source) matchers: Vec<matcher::Matcher>,
+    compiled_value: Option<Expr>,
+    sunfold_matcher: Option<(Expr, matcher::journal::Row)>,
+    compiled_sunfold: Option<DefinitionVal>,
+}
+
+#[derive(Clone, Default)]
+struct MatrixOwnership {
+    next_id: u64,
+    column_owner: std::collections::HashMap<Name, u64>,
+    input_columns: std::collections::HashSet<Name>,
+}
+
 #[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
@@ -793,7 +811,7 @@ struct Context {
     // Completion may observe only a resolved declaration header. The value is
     // returned at that boundary; no body or declaration is constructed.
     declaration_header_probe: Option<bool>,
-    source_scope: SourceScope,
+    source_scope: Box<SourceScope>,
     /// The pin's `getDeclName?`, independent of recursion's temporary owner.
     diagnostic_declaration: Option<Name>,
     guarded_binding_decision: Option<GuardedBindingDecision>,
@@ -871,6 +889,9 @@ struct Context {
     // index by a checked outer elimination. Key by binder identity: a sibling
     // branch can use the same private column name at a different index.
     matrix_refined_indices: std::collections::HashSet<FVarId>,
+    // Lazily allocated pattern-matrix ownership and root input-column metadata.
+    // Boxed so `Context` stays small on 128 KiB debug test stacks.
+    matrix_ownership: Option<Box<MatrixOwnership>>,
     // A written match the pattern-matrix compiler lowered, by its last input's binder: the
     // inputs in order and the alternatives' patterns, typed as the pin types them once that
     // binder is in scope (`pattern_typing`).
@@ -1023,6 +1044,15 @@ struct Context {
     auxiliary_visibility: AuxiliaryVisibility,
     // Only entry points that return all ordered effects may create auxiliaries.
     allow_auxiliary_declarations: bool,
+    // Only entry points that admit matchers (or scratch-admit example auxiliaries) may emit
+    // declared matchers for inline `match` expressions.
+    allow_inline_matchers: bool,
+    // Inside `example`, inline matchers are scratch-only auxiliaries (pushed to
+    // `auxiliary_declarations`) rather than persistent module matchers.
+    inline_matcher_as_auxiliary: bool,
+    // Pointer identity of a `def` body's root `Term.match` so `capture_equation_info` remains
+    // its sole matcher/equation producer (preserving `compiled_value` and `equation_info`).
+    root_def_match_syntax: Option<usize>,
     // A public owner's hidden body creates private auxiliaries even though the
     // owner's declaration scope still exports its frozen public signature.
     private_auxiliary_declarations: bool,
@@ -1035,6 +1065,11 @@ struct Context {
     /// The definition's root `match`, read for its equation theorems
     /// (`equation_theorems::capture`), once the definition is elaborated.
     equation_info: Option<equation_theorems::journal::Record>,
+    /// Boxed so `Context` stays compact on small host stacks.
+    matcher_state: Option<Box<MatcherState>>,
+    /// Reducing a matcher's discriminants below default transparency: `canUnfoldAtMatcher`'s
+    /// definitions unfold too (`reduce::matcher`).
+    matcher_unfold: bool,
     /// Only the definition body's root match is watched. Its borrowed syntax
     /// stays alive through equation capture, and the watch is cleared before
     /// definition elaboration returns. No owned macro allocation is registered.
@@ -1092,7 +1127,7 @@ impl Context {
             public_instance_signature: None,
             private_instance_body: false,
             declaration_header_probe: None,
-            source_scope: SourceScope::default(),
+            source_scope: Box::default(),
             diagnostic_declaration: None,
             guarded_binding_decision: None,
             guarded_instance: None,
@@ -1129,6 +1164,7 @@ impl Context {
             matrix_record_projections: std::collections::HashMap::new(),
             matrix_shared_columns: std::collections::HashSet::new(),
             matrix_refined_indices: std::collections::HashSet::new(),
+            matrix_ownership: None,
             pattern_typing_checks: std::collections::HashMap::new(),
             registry_cache,
             alias_cache: crate::aliases::AliasCache::default(),
@@ -1179,11 +1215,16 @@ impl Context {
             auxiliary_declarations: Vec::new(),
             auxiliary_visibility: AuxiliaryVisibility::default(),
             allow_auxiliary_declarations: false,
+            allow_inline_matchers: false,
+            inline_matcher_as_auxiliary: false,
+            root_def_match_syntax: None,
             private_auxiliary_declarations: false,
             aux_lemma_cache: Default::default(),
             aux_names: None,
             header_aux_names: None,
             equation_info: None,
+            matcher_state: None,
+            matcher_unfold: false,
             equation_pattern_source: None,
             equation_patterns: None,
             equation_macros: None,
@@ -1198,12 +1239,59 @@ impl Context {
         }
     }
 
+    pub(in crate::source) fn take_matcher_effects(
+        &mut self,
+    ) -> (
+        Vec<matcher::Matcher>,
+        Option<Expr>,
+        Option<Box<DefinitionVal>>,
+    ) {
+        match self.matcher_state.take() {
+            Some(state) => (
+                state.matchers,
+                state.compiled_value,
+                state.compiled_sunfold.map(Box::new),
+            ),
+            None => (Vec::new(), None, None),
+        }
+    }
+
     fn tick(&mut self) -> Result<(), NatDefinitionElabError> {
         self.charge_equation_macro_work()?;
         self.txn
             .budget
             .check_heartbeat()
             .map_err(|_| failure(SourceInferenceError::ResourceLimit))
+    }
+
+    fn alloc_matrix_id(&mut self) -> Result<u64, NatDefinitionElabError> {
+        let state = self.matrix_ownership.get_or_insert_with(Box::default);
+        let id = state.next_id;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+        Ok(id)
+    }
+
+    fn record_matrix_column_owner(&mut self, name: Name, owner: u64, is_input: bool) {
+        let state = self.matrix_ownership.get_or_insert_with(Box::default);
+        state.column_owner.insert(name.clone(), owner);
+        if is_input {
+            state.input_columns.insert(name);
+        }
+    }
+
+    fn matrix_column_owner_of(&self, name: &Name) -> Option<u64> {
+        self.matrix_ownership
+            .as_ref()
+            .and_then(|state| state.column_owner.get(name).copied())
+    }
+
+    fn is_matrix_input_column(&self, name: &Name) -> bool {
+        self.matrix_ownership
+            .as_ref()
+            .is_some_and(|state| state.input_columns.contains(name))
     }
 
     fn fresh_name(&mut self) -> Result<Name, NatDefinitionElabError> {
@@ -2571,12 +2659,19 @@ impl Context {
                 .map(|expected| self.begin_application_typing(syntax, expected))
                 .transpose()?
                 .flatten();
+            let original_addr = std::ptr::from_ref(syntax).addr();
             let syntax = self.lower_pattern_matrices(syntax)?;
+            let saved_root_match = self.root_def_match_syntax;
+            if saved_root_match == Some(original_addr) {
+                self.root_def_match_syntax = Some(std::ptr::from_ref(syntax.as_ref()).addr());
+            }
             if let Some(check) = &check {
                 self.bind_application_typing(&syntax, check)?;
             }
             self.block_root_implicit_lambda = !implicit_lambda;
-            let term = self.term_prepared(&syntax, expected)?;
+            let term = self.term_prepared(&syntax, expected);
+            self.root_def_match_syntax = saved_root_match;
+            let term = term?;
             if let Some(check) = check {
                 self.finish_application_typing(&syntax, check)?;
             }
@@ -2784,6 +2879,11 @@ impl Context {
             ConditionalBranch(Box<matching::ConditionalBuild<'a>>),
             Ascription(&'a Syntax, Option<Expr>, bool),
             AscribedValue(Expr, Option<Expr>, bool),
+            /// `(e :)` (`elabTypeAscription`, empty type slot): insert ordinary
+            /// trailing implicits on non-`@` terms, synthesize `e`'s own instance
+            /// goals without postponing, restore outer pending goals, then ensure
+            /// the outer expected type.
+            EmptyAscription(&'a Syntax, Option<Expr>, Vec<MVarId>),
             Noindex,
             Borrowed,
             /// `↑e`'s value, made to have the expected type.
@@ -3807,6 +3907,16 @@ impl Context {
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "match"])
+                                        && let Some(term) = self.try_elaborate_inline_matcher(
+                                            syntax,
+                                            expected.as_ref(),
+                                            finish,
+                                        )?
+                                    {
+                                        values.push(term);
+                                        continue;
+                                    }
+                                    if kind == &parser_kind(&["Term", "match"])
                                         && self.complex_pattern_match_for_elab(syntax)?
                                     {
                                         let compiled =
@@ -4009,17 +4119,36 @@ impl Context {
                                         let parts =
                                             expect_node(syntax, kind, 5, "term ascription")?;
                                         expect_atom(&parts[2], ":", "ascription colon")?;
-                                        let [annotation] =
-                                            expect_null_args(&parts[3], "ascribed type")?
-                                        else {
-                                            return Err(failure(SourceInferenceError::Scope));
-                                        };
-                                        tasks.push(Task::Ascription(&parts[1], expected, false));
-                                        tasks.push(Task::Visit(
-                                            annotation,
-                                            Some(self.type_expected()?),
-                                            true,
-                                        ));
+                                        match expect_null_args(&parts[3], "ascribed type")? {
+                                            [annotation] => {
+                                                tasks.push(Task::Ascription(
+                                                    &parts[1], expected, false,
+                                                ));
+                                                tasks.push(Task::Visit(
+                                                    annotation,
+                                                    Some(self.type_expected()?),
+                                                    true,
+                                                ));
+                                            }
+                                            [] => {
+                                                // `(e :)` (`elabTypeAscription`,
+                                                // Lean/Elab/BuiltinNotation.lean:433-435):
+                                                // elaborate `e` without an expected type under
+                                                // `withSynthesize (postpone := .no)`, then check
+                                                // against the outer expected type.
+                                                let saved_goals =
+                                                    std::mem::take(&mut self.instance_goals);
+                                                tasks.push(Task::EmptyAscription(
+                                                    &parts[1],
+                                                    expected,
+                                                    saved_goals,
+                                                ));
+                                                tasks.push(Task::Visit(&parts[1], None, true));
+                                            }
+                                            _ => {
+                                                return Err(failure(SourceInferenceError::Scope));
+                                            }
+                                        }
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "structInst"]) {
@@ -4425,10 +4554,14 @@ impl Context {
                                         }
                                         // `(a : α) × β a` is the pin's dependent pair
                                         // (`Init/NotationExtra.lean:93`, `Sigma`/`PSigma`), not
-                                        // `Prod` of an ascription.
+                                        // `Prod` of an ascription; `(Nat :) × Nat` has an empty
+                                        // type slot and remains `Prod`.
                                         if matches!(intrinsic.spelling(), "×" | "×'")
-                                            && matches!(&parts[0], Syntax::Node { kind, .. }
-                                            if kind == &parser_kind(&["Term", "typeAscription"]))
+                                            && matches!(&parts[0], Syntax::Node { kind, args, .. }
+                                            if kind == &parser_kind(&["Term", "typeAscription"])
+                                                && args.get(3).is_some_and(|slot| {
+                                                    matches!(slot, Syntax::Node { args, .. } if !args.is_empty())
+                                                }))
                                         {
                                             return Err(NatDefinitionElabError::UnexpectedSyntax {
                                                 expected: "a product of types, not a dependent pair",
@@ -4774,6 +4907,32 @@ impl Context {
                                 // Coerce outside the assertion: its inner annotation
                                 // must remain checked even if a conversion discards it.
                                 values.push(self.finish_term(ascribed, expected.as_ref())?);
+                            }
+                            Task::EmptyAscription(inner_syntax, expected, mut saved_goals) => {
+                                let term = values.pop().expect("empty ascription term visit");
+                                let result = (|| -> Result<Typed, NatDefinitionElabError> {
+                                    let (_, explicit) =
+                                        self.explicit_application_head(inner_syntax)?;
+                                    let term = if explicit {
+                                        term
+                                    } else {
+                                        self.insert_implicits(
+                                            term,
+                                            ImplicitInsertion::ApplicationEnd,
+                                        )?
+                                    };
+                                    self.resolve_instances_with_defaults()?;
+                                    self.resolve_instances(true)?;
+                                    self.flush(false)?;
+                                    Ok(Typed {
+                                        value: self.instantiate(&term.value)?,
+                                        type_: self.instantiate(&term.type_)?,
+                                    })
+                                })();
+                                saved_goals.extend(std::mem::take(&mut self.instance_goals));
+                                self.instance_goals = saved_goals;
+                                let term = result?;
+                                values.push(self.finish_term(term, expected.as_ref())?);
                             }
                             Task::RecordType(parts, expected) => {
                                 let type_ = values.pop().expect("record type visit");
@@ -7649,6 +7808,9 @@ pub fn elaborate_public_theorem(
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
         equation_info: None,
+        matchers: Vec::new(),
+        compiled_value: None,
+        compiled_sunfold: None,
         local_functions,
         irreducible: false,
         noncomputable: context.noncomputable_definition,
@@ -7818,6 +7980,15 @@ pub struct ElaboratedDeclaration {
     /// The root `match` of a definition by pattern matching, for its equation theorems: the
     /// caller records it with the admitted definition (`equation_theorems::journal::push`).
     pub equation_info: Option<equation_theorems::journal::Record>,
+    /// The matchers `declaration` (or its `_sunfold`) applies, in order. The caller admits each,
+    /// through both checkers, before it, and records its information (`matcher::journal::push`).
+    pub matchers: Vec<matcher::Matcher>,
+    /// With matchers, the definition's value as this engine compiles a `match`, for a
+    /// caller that cannot admit them first ([`ElaboratedDeclaration::without_matchers`]).
+    pub compiled_value: Option<Expr>,
+    /// With matchers on a structurally recursive definition, the recursor-compiled `_sunfold`
+    /// fallback for [`ElaboratedDeclaration::without_matchers`].
+    pub compiled_sunfold: Option<Box<DefinitionVal>>,
     /// Closed local recursive helpers. They grant no authority: callers must
     /// admit every helper and the owner atomically through both checkers.
     pub local_functions: Vec<Declaration>,
@@ -7827,6 +7998,31 @@ pub struct ElaboratedDeclaration {
     /// An actual supported code-generation refusal suppressed by the enclosing
     /// noncomputable section, not merely the presence of that section.
     pub noncomputable: bool,
+}
+
+impl ElaboratedDeclaration {
+    /// The declaration as this engine compiles a `match`, without the matchers its value
+    /// (or `_sunfold`) would otherwise apply: for a caller with no place to admit them first.
+    pub fn without_matchers(mut self) -> Self {
+        if let (Some(value), Declaration::Defn(definition)) =
+            (self.compiled_value.take(), &mut self.declaration)
+        {
+            definition.value = value;
+        }
+        if let Some(sunfold) = self.compiled_sunfold.take() {
+            let sunfold = *sunfold;
+            for helper in &mut self.local_functions {
+                if let Declaration::Defn(existing) = helper
+                    && existing.base.name == sunfold.base.name
+                {
+                    *existing = sunfold;
+                    break;
+                }
+            }
+        }
+        self.matchers.clear();
+        self
+    }
 }
 
 fn definition_scoped(
@@ -7887,6 +8083,9 @@ fn definition_scoped_elaboration(
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.allow_auxiliary_declarations = native;
+    context.allow_inline_matchers = native
+        && !(context.source_scope.exports_declaration()
+            && !context.source_scope.expose_definitions);
     if native {
         context.native = scope.native.clone();
     }
@@ -7910,11 +8109,15 @@ fn definition_scoped_elaboration(
         None => definition_in_context_named(syntax, &mut context, None, None)?,
     };
     let local_functions = context.lift_local_functions(&declaration)?;
+    let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ElaboratedDeclaration {
         declaration,
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
         equation_info: context.equation_info.take(),
+        matchers,
+        compiled_value,
+        compiled_sunfold,
         local_functions,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
@@ -9063,6 +9266,13 @@ fn definition_elaboration(
         _ => return Err(failure(SourceInferenceError::Scope)),
     };
     context.watch_equation_patterns(body);
+    let root_body = equation_theorems::capture::under_lambdas(body);
+    context.root_def_match_syntax = (!is_theorem
+        && !is_example
+        && !is_opaque
+        && !is_axiom
+        && root_body.kind() == Some(&parser_kind(&["Term", "match"])))
+    .then_some(std::ptr::from_ref(root_body).addr());
     // The pin cleans the ambient section locals as well as the freshly opened
     // header domains when it enters the declaration's value (MutualDef.lean).
     if context.traces.enabled() {
@@ -9082,6 +9292,7 @@ fn definition_elaboration(
         termination.as_ref(),
         header_parameters,
     );
+    context.root_def_match_syntax = None;
     if let Some(recovery) = &mut context.guarded_instance {
         recovery.in_body = false;
     }
@@ -9390,8 +9601,27 @@ fn definition_elaboration(
             safety: DefinitionSafety::Safe,
             all: vec![name.clone()],
         };
-        context.equation_info =
-            context.capture_equation_info(&definition, body, partial_captures.len())?;
+        if let Some(captured) =
+            context.capture_equation_info(&definition, body, partial_captures.len())?
+        {
+            context.equation_info = captured.record;
+            // A definition with lifted local functions keeps its value: the lifting reads it.
+            if let Some(built) = captured.matcher
+                && context.local_function_lifting.roots().next().is_none()
+            {
+                let state = context
+                    .matcher_state
+                    .get_or_insert_with(|| Box::new(MatcherState::default()));
+                if !captured.recursive {
+                    state.compiled_value =
+                        Some(std::mem::replace(&mut definition.value, built.value));
+                    state.matchers.push(built.matcher);
+                } else {
+                    state.sunfold_matcher = Some((built.value, built.matcher.info.clone()));
+                    state.matchers.push(built.matcher);
+                }
+            }
+        }
         if scope::simp::macro_inline(syntax)? {
             definition.value = context
                 .mark_source_recursors(&definition.value, &context.source_recursors.clone())?;

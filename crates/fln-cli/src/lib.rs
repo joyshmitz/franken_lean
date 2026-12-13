@@ -3977,14 +3977,25 @@ fn ir_name_list<'a>(names: impl ExactSizeIterator<Item = &'a fln::Name>) -> (Str
     )
 }
 
+#[cfg(test)]
 fn inspect_ir_bytes(
     bytes: &[u8],
     max_bytes: usize,
     json: bool,
     declarations: bool,
 ) -> MultiplexerOutput {
+    inspect_ir_bytes_with_sig(bytes, None, max_bytes, json, declarations)
+}
+
+fn inspect_ir_bytes_with_sig(
+    bytes: &[u8],
+    sig: Option<&[u8]>,
+    max_bytes: usize,
+    json: bool,
+    declarations: bool,
+) -> MultiplexerOutput {
     use fln::IrDecl;
-    let module = match fln::decode_ir_artifact(bytes, max_bytes) {
+    let module = match fln::imported_ir::decode_ir_artifact_with_sig(bytes, sig, max_bytes) {
         Ok(module) => module,
         Err(error) => return ir_inspect_failure(IrInspectFailure::Artifact(error), json),
     };
@@ -4092,10 +4103,45 @@ fn inspect_ir_bytes(
 }
 
 fn inspect_ir(path: &Path, max_bytes: usize, json: bool, declarations: bool) -> MultiplexerOutput {
-    match read_bounded(path, max_bytes, ".ir artifact") {
-        Ok(bytes) => inspect_ir_bytes(&bytes, max_bytes, json, declarations),
-        Err(error) => ir_inspect_failure(IrInspectFailure::Read(error), json),
-    }
+    let bytes = match read_bounded(path, max_bytes, ".ir artifact") {
+        Ok(bytes) => bytes,
+        Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
+    };
+    let mut sig_os = path.as_os_str().to_os_string();
+    sig_os.push(".sig");
+    let sig_path = PathBuf::from(sig_os);
+    let sig = match std::fs::symlink_metadata(&sig_path) {
+        Ok(metadata) if metadata.is_file() => {
+            match read_bounded(
+                &sig_path,
+                max_bytes.saturating_sub(bytes.len()),
+                ".ir.sig artifact",
+            ) {
+                Ok(sig) => Some(sig),
+                Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
+            }
+        }
+        Ok(_) => {
+            return ir_inspect_failure(
+                IrInspectFailure::Read(BoundedReadFailure::Input {
+                    subject: ".ir.sig artifact",
+                    detail: format!("{} is not a regular file", sig_path.display()),
+                }),
+                json,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return ir_inspect_failure(
+                IrInspectFailure::Read(BoundedReadFailure::Input {
+                    subject: ".ir.sig artifact",
+                    detail: format!("cannot inspect {}: {error}", sig_path.display()),
+                }),
+                json,
+            );
+        }
+    };
+    inspect_ir_bytes_with_sig(&bytes, sig.as_deref(), max_bytes, json, declarations)
 }
 
 #[derive(Debug)]
@@ -14900,13 +14946,13 @@ fn render_lean_source_observation(
                     Ok(Some(value)) => value,
                     Ok(None) => {
                         return source_failure(
-                            "execution",
+                            "capability",
                             &format!(
                                 "evaluation command {command_index} did not produce a closed Nat, String, or Bool value"
                             ),
-                            true,
+                            false,
                             SourcePresentation::Lean,
-                            1,
+                            CAPABILITY_NOT_IMPLEMENTED_EXIT,
                         );
                     }
                     Err(error) => return error.failure(command_index, SourcePresentation::Lean),
@@ -15178,13 +15224,18 @@ fn execution_error_disposition(error: &fln::EngineExecutionError) -> (&'static s
         fln::EngineExecutionError::NotImplemented { .. } => {
             ("capability", false, CAPABILITY_NOT_IMPLEMENTED_EXIT)
         }
-        // The frontend classifies its own refusals. Where it reads one as a nonanswer (an option
-        // this engine cannot honor, or one of its own parse or elaboration stops), the run reports
-        // that class; a rejection keeps this route's class.
-        fln::EngineExecutionError::Frontend(_) if fln::source_check::classify(error).2 != 1 => {
-            fln::source_check::classify(error)
+        // `classify` already declares which engine errors are nonanswers
+        // (options, parse/elaboration capability stops, imported-macro
+        // nonanswers, resource limits, inconclusive/internal faults). Adopt
+        // any nonanswer verdict; rejections keep this route's `execution` class.
+        other => {
+            let classified = fln::source_check::classify(other);
+            if !classified.1 && classified.2 != 1 {
+                classified
+            } else {
+                ("execution", true, 1)
+            }
         }
-        _ => ("execution", true, 1),
     }
 }
 
@@ -15251,6 +15302,120 @@ fn olean_write_error_disposition(error: &fln::OleanWriteError) -> (&'static str,
         | fln::OleanWriteError::Contract { .. }
         | fln::OleanWriteError::Region(_) => ("internal-fault", false, 4),
     }
+}
+
+/// Minimal `Init.Prelude` quotation types and `autoParam` marker admitted into
+/// the native `fln run` seed so deferred tactic defaults (such as structure
+/// field `:= by rfl` proofs) quote and check as real `Lean.Syntax` values
+/// through both checkers without weakening `Engine::with_source_seed`.
+const AUTO_PARAM_QUOTATION_SEED: &str = "\
+structure Array.{u} (α : Type u) where\n\
+  toList : List α\n\
+structure String.Pos.Raw where\n\
+  byteIdx : Nat\n\
+structure Substring.Raw where\n\
+  str : String\n\
+  startPos : String.Pos.Raw\n\
+  stopPos : String.Pos.Raw\n\
+inductive Lean.Name where\n\
+  | anonymous\n\
+  | str (pre : Lean.Name) (str : String)\n\
+  | num (pre : Lean.Name) (i : Nat)\n\
+inductive Lean.SourceInfo where\n\
+  | original (leading : Substring.Raw) (pos : String.Pos.Raw) (trailing : Substring.Raw) (endPos : String.Pos.Raw)\n\
+  | synthetic (pos : String.Pos.Raw) (endPos : String.Pos.Raw) (canonical : Bool)\n\
+  | none\n\
+inductive Lean.Syntax.Preresolved where\n\
+  | namespace (ns : Lean.Name)\n\
+  | decl (name : Lean.Name) (fields : List String)\n\
+inductive Lean.Syntax where\n\
+  | missing\n\
+  | node (info : Lean.SourceInfo) (kind : Lean.Name) (args : Array Lean.Syntax)\n\
+  | atom (info : Lean.SourceInfo) (val : String)\n\
+  | ident (info : Lean.SourceInfo) (rawVal : Substring.Raw) (val : Lean.Name) (preresolved : List Lean.Syntax.Preresolved)\n\
+abbrev autoParam.{u} (α : Sort u) (tactic : Lean.Syntax) : Sort u := α\n";
+
+fn source_run_seed_engine(
+    kernel_budget: fln::Budget,
+    presentation: SourcePresentation,
+) -> Result<fln::Engine, MultiplexerOutput> {
+    static CACHED: std::sync::OnceLock<fln::Engine> = std::sync::OnceLock::new();
+    if let Some(engine) = CACHED.get() {
+        return Ok(engine.clone());
+    }
+    let admission_limits = fln::EngineAdmissionLimits::new(kernel_budget);
+    let engine = match fln::Engine::with_source_seed(admission_limits) {
+        Ok(fln::Outcome::Complete(engine)) => engine,
+        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
+            return Err(source_failure(
+                "inconclusive",
+                &format!("{inconclusive:?}"),
+                false,
+                presentation,
+                3,
+            ));
+        }
+        Ok(fln::Outcome::InternalFault(fault)) => {
+            return Err(source_failure(
+                "internal-fault",
+                &format!("{fault:?}"),
+                false,
+                presentation,
+                4,
+            ));
+        }
+        Err(error) => {
+            // Seed admission is ordinary declaration admission. A second
+            // catch-all here used to promote AllocationFailure to an
+            // authoritative `seed` rejection (FL-INV-07).
+            let (class, authority, exit_code) = admission_error_disposition(&error);
+            return Err(source_failure(
+                class,
+                &error.to_string(),
+                authority,
+                presentation,
+                exit_code,
+            ));
+        }
+    };
+    let options = fln::KVMap::new();
+    let checked = match engine.check_source_files(
+        &[AUTO_PARAM_QUOTATION_SEED.as_bytes()],
+        &options,
+        fln::SourceCheckLimits::new(admission_limits),
+    ) {
+        Ok(fln::Outcome::Complete(checked)) => checked,
+        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
+            return Err(source_failure(
+                "inconclusive",
+                &format!("{inconclusive:?}"),
+                false,
+                presentation,
+                3,
+            ));
+        }
+        Ok(fln::Outcome::InternalFault(fault)) => {
+            return Err(source_failure(
+                "internal-fault",
+                &format!("{fault:?}"),
+                false,
+                presentation,
+                4,
+            ));
+        }
+        Err(error) => {
+            let (class, authority, exit_code) = error.disposition();
+            return Err(source_failure(
+                class,
+                &error.to_string(),
+                authority,
+                presentation,
+                exit_code,
+            ));
+        }
+    };
+    let _ = CACHED.set(checked.engine.clone());
+    Ok(checked.engine)
 }
 
 fn execute_source_bytes_with_publisher_and_presentation<P, E>(
@@ -15344,40 +15509,9 @@ where
     }
     source_refs.extend(sources.iter().map(Vec::as_slice));
     let kernel_budget = fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
-    let engine = match fln::Engine::with_source_seed(fln::EngineAdmissionLimits::new(kernel_budget))
-    {
-        Ok(fln::Outcome::Complete(engine)) => engine,
-        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
-            return source_failure(
-                "inconclusive",
-                &format!("{inconclusive:?}"),
-                false,
-                presentation,
-                3,
-            );
-        }
-        Ok(fln::Outcome::InternalFault(fault)) => {
-            return source_failure(
-                "internal-fault",
-                &format!("{fault:?}"),
-                false,
-                presentation,
-                4,
-            );
-        }
-        Err(error) => {
-            // Seed admission is ordinary declaration admission. A second
-            // catch-all here used to promote AllocationFailure to an
-            // authoritative `seed` rejection (FL-INV-07).
-            let (class, authority, exit_code) = admission_error_disposition(&error);
-            return source_failure(
-                class,
-                &error.to_string(),
-                authority,
-                presentation,
-                exit_code,
-            );
-        }
+    let engine = match source_run_seed_engine(kernel_budget, presentation) {
+        Ok(engine) => engine,
+        Err(output) => return output,
     };
     let options = fln::KVMap::new();
     // A user's program, not a probe: no instruction ceiling, real recursion depth.
@@ -15602,11 +15736,11 @@ where
     };
     let Some(final_execution) = completed.executions.last() else {
         return source_failure(
-            "execution",
+            "usage",
             "source contains only declarations; use check-source when no execution is requested",
-            true,
+            false,
             presentation,
-            1,
+            2,
         );
     };
     let Some(flbc_bytes) = completed
@@ -15688,13 +15822,13 @@ where
             Ok(Some(value)) => value,
             Ok(None) => {
                 return source_failure(
-                    "execution",
+                    "capability",
                     &format!(
                         "evaluation command {index} did not produce a closed Nat, String, or Bool value"
                     ),
-                    true,
+                    false,
                     presentation,
-                    1,
+                    CAPABILITY_NOT_IMPLEMENTED_EXIT,
                 );
             }
             Err(error) => return error.failure(index, presentation),
@@ -15745,11 +15879,11 @@ where
         Ok(Some(value)) => value,
         Ok(None) => {
             return source_failure(
-                "execution",
+                "capability",
                 "final command did not produce a closed Nat, String, or Bool value",
-                true,
+                false,
                 presentation,
-                1,
+                CAPABILITY_NOT_IMPLEMENTED_EXIT,
             );
         }
         Err(error) => return error.failure(commands - 1, presentation),
@@ -17338,7 +17472,14 @@ fn lake_operation_failure(
     } else {
         format!("{detail}\n")
     };
-    MultiplexerOutput::failure(stderr, 1)
+    MultiplexerOutput::failure(
+        stderr,
+        if unsupported {
+            CAPABILITY_NOT_IMPLEMENTED_EXIT
+        } else {
+            1
+        },
+    )
 }
 
 fn run_lean_with_optional_input(
@@ -19590,11 +19731,15 @@ mod tests {
     /// `Lean/Util/Profile.ir` of the pinned toolchain. Every figure asserted
     /// below was counted from the pin's own printout of that file
     /// (`fln-olean/fixtures/ir/Lean.Util.Profile.irdump`), not from this reader.
+    use super::inspect_ir_bytes_with_sig;
     const PINNED_IR: &[u8] = include_bytes!("../../fln-olean/fixtures/ir/Lean.Util.Profile.ir");
+    const PINNED_IR_SIG: &[u8] =
+        include_bytes!("../../fln-olean/fixtures/ir/Lean.Util.Profile.ir.sig");
 
     #[test]
     fn ir_inspect_reports_a_real_pinned_ir_file_in_human_and_robot_forms() {
-        let robot = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), true, false);
+        let robot =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, false);
         assert_eq!(robot.exit_code, 0, "{}", robot.stderr);
         assert!(robot.stderr.is_empty());
         for expected in [
@@ -19618,7 +19763,8 @@ mod tests {
         // Without --declarations the listing is absent, not empty.
         assert!(!robot.stdout.contains("declarationNames"));
 
-        let listed = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), true, true);
+        let listed =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, true);
         assert_eq!(listed.exit_code, 0, "{}", listed.stderr);
         assert!(
             listed
@@ -19627,7 +19773,13 @@ mod tests {
         );
         assert!(listed.stdout.contains("\"declarationNamesOmitted\":0"));
 
-        let human = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), false, false);
+        let human = inspect_ir_bytes_with_sig(
+            PINNED_IR,
+            Some(PINNED_IR_SIG),
+            PINNED_IR.len(),
+            false,
+            false,
+        );
         assert_eq!(human.exit_code, 0, "{}", human.stderr);
         assert!(
             human
@@ -19642,7 +19794,8 @@ mod tests {
         assert!(human.stdout.contains("direct call edges: 56\n"));
         assert!(human.stdout.contains("extern: Lean.profileit\n"));
         assert!(!human.stdout.contains("declaration: "));
-        let human_listed = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), false, true);
+        let human_listed =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), false, true);
         assert_eq!(human_listed.stdout.matches("declaration: ").count(), 45);
     }
 
@@ -19672,11 +19825,11 @@ mod tests {
 
         // The capture allowance is 64 times the byte allowance: one byte of the
         // latter cannot hold this file's entries.
-        let exhausted = inspect_ir_bytes(PINNED_IR, 1, true, false);
+        let exhausted = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, true, false);
         assert_eq!(exhausted.exit_code, 3, "{}", exhausted.stderr);
         assert!(exhausted.stdout.is_empty());
         assert!(exhausted.stderr.contains("\"class\":\"resource\""));
-        let human = inspect_ir_bytes(PINNED_IR, 1, false, false);
+        let human = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, false, false);
         assert_eq!(human.exit_code, 3);
         assert!(human.stderr.starts_with("fln ir inspect: resource: "));
 
@@ -19692,12 +19845,12 @@ mod tests {
         assert!(
             wired
                 .stdout
-                .contains("\"declarations\":42,\"functions\":42,\"externs\":0")
+                .contains("\"declarations\":34,\"functions\":34,\"externs\":0")
         );
         assert!(
             wired
                 .stdout
-                .contains("\"directCallEdges\":51,\"distinctCallTargets\":24")
+                .contains("\"directCallEdges\":39,\"distinctCallTargets\":20")
         );
         assert!(wired.stdout.contains("\"targetsDeclaredElsewhere\":5"));
         assert!(wired.stdout.contains("\"declarationNames\":[\"Nat.blt\","));
@@ -21001,9 +21154,13 @@ mod tests {
 
         let fln_contract =
             execute_source_bytes(vec![b"def add (x : Nat) : Nat := x + 1".to_vec()], true);
-        assert_eq!(fln_contract.exit_code, 1);
+        assert_eq!(
+            fln_contract.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT
+        );
         assert!(fln_contract.stdout.is_empty());
-        assert!(fln_contract.stderr.contains("\"class\":\"execution\""));
+        assert!(fln_contract.stderr.contains("\"authority\":false"));
+        assert!(fln_contract.stderr.contains("\"class\":\"capability\""));
         assert!(
             fln_contract
                 .stderr
@@ -21286,10 +21443,11 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(refused.exit_code, 1);
+        assert_eq!(refused.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert_eq!(failed_publications, 0);
         assert!(refused.stdout.is_empty());
-        assert!(refused.stderr.contains("\"class\":\"execution\""));
+        assert!(refused.stderr.contains("\"authority\":false"));
+        assert!(refused.stderr.contains("\"class\":\"capability\""));
         assert!(
             refused
                 .stderr
@@ -21347,7 +21505,12 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(failed_batch.exit_code, 1);
+        assert_eq!(
+            failed_batch.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT
+        );
+        assert!(failed_batch.stderr.contains("\"authority\":false"));
+        assert!(failed_batch.stderr.contains("\"class\":\"capability\""));
         assert_eq!(failed_batch_publications, 0);
 
         let publication_failure = execute_source_bytes_with_publisher(
@@ -21613,7 +21776,9 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
+        assert!(failed.stderr.contains("\"authority\":false"));
+        assert!(failed.stderr.contains("\"class\":\"capability\""));
         assert_eq!(failed_publications, 0);
     }
 
@@ -21936,17 +22101,73 @@ mod tests {
     }
 
     #[test]
-    fn source_run_refuses_a_nonclosed_final_definition_without_panicking() {
+    fn source_run_reports_nonclosed_final_definition_as_capability_stop_without_panicking() {
         let output = execute_source_bytes(vec![b"def first (x y : Nat) : Nat := x".to_vec()], true);
 
-        assert_eq!(output.exit_code, 1);
+        assert_eq!(output.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert!(output.stdout.is_empty());
-        assert!(output.stderr.contains("\"authority\":true"));
-        assert!(output.stderr.contains("\"class\":\"execution\""));
+        assert!(output.stderr.contains("\"authority\":false"));
+        assert!(output.stderr.contains("\"class\":\"capability\""));
         assert!(
             output
                 .stderr
                 .contains("final command did not produce a closed Nat, String, or Bool value")
+        );
+    }
+
+    #[test]
+    fn source_run_reports_declarations_only_as_usage_and_adopts_nonanswer_dispositions() {
+        let decls_only = execute_source_bytes(
+            vec![b"theorem t (P : Prop) (h : P) : P := h".to_vec()],
+            true,
+        );
+        assert_eq!(decls_only.exit_code, 2, "{}", decls_only.stderr);
+        assert!(decls_only.stdout.is_empty());
+        assert!(decls_only.stderr.contains("\"authority\":false"));
+        assert!(decls_only.stderr.contains("\"class\":\"usage\""));
+        assert!(
+            decls_only
+                .stderr
+                .contains("source contains only declarations")
+        );
+
+        let unprintable_eval = execute_source_bytes(
+            vec![b"structure R where\n  x : Nat\n#eval R.mk 3".to_vec()],
+            true,
+        );
+        assert_eq!(
+            unprintable_eval.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT,
+            "{}",
+            unprintable_eval.stderr
+        );
+        assert!(unprintable_eval.stdout.is_empty());
+        assert!(unprintable_eval.stderr.contains("\"authority\":false"));
+        assert!(unprintable_eval.stderr.contains("\"class\":\"capability\""));
+
+        let imported_macro_capability = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("capability", false, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT),
+            message: "imported macro stopped at capability boundary".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_capability),
+            ("capability", false, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT)
+        );
+        let imported_macro_resource = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("resource", false, 3),
+            message: "imported macro hit budget".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_resource),
+            ("resource", false, 3)
+        );
+        let imported_macro_rejection = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("macro", false, 1),
+            message: "imported macro threw user error".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_rejection),
+            ("execution", true, 1)
         );
     }
 

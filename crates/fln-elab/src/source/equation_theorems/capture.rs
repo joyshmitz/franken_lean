@@ -29,10 +29,13 @@ use super::journal::{self, Record};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
 
 /// One elaborated alternative, over the opened parameters.
-struct Alternative {
-    fields: Vec<LocalDecl>,
-    patterns: Vec<Expr>,
-    rhs: Expr,
+use crate::source::matcher::Arm as Alternative;
+
+/// A definition's recorded match, and the matcher built from it when the match is modelled.
+pub(in crate::source) struct Captured {
+    pub record: Option<Record>,
+    pub matcher: Option<crate::source::matcher::Built>,
+    pub recursive: bool,
 }
 
 fn replace_fvar(expr: &Expr, id: &FVarId, value: &Expr) -> Option<Expr> {
@@ -128,7 +131,7 @@ impl Context {
         definition: &DefinitionVal,
         body: &Syntax,
         sections: usize,
-    ) -> Result<Option<Record>, NatDefinitionElabError> {
+    ) -> Result<Option<Captured>, NatDefinitionElabError> {
         let body = under_lambdas(body);
         let Some((discriminants, mut alternatives)) = match_parts(body) else {
             return Ok(None);
@@ -156,6 +159,12 @@ impl Context {
         scope.variables = Default::default();
         scope.tactic_macros = None;
         let mut cx = Context::scoped(&self.txn.env, self.kernel, &scope)?;
+        cx.allow_auxiliary_declarations = self.allow_auxiliary_declarations;
+        cx.generated_name_environment = self.generated_name_environment.clone();
+        cx.diagnostic_declaration = self.diagnostic_declaration.clone();
+        cx.native = self.native.clone();
+        cx.private_decl_world = self.private_decl_world.clone();
+        cx.protected_declarations = self.protected_declarations.clone();
         cx.txn.budget = self.txn.budget.clone();
         cx.txn.lctx = LocalContext::new();
         cx.level_params = definition.base.level_params.clone();
@@ -176,11 +185,11 @@ impl Context {
     fn capture(
         &mut self,
         definition: &DefinitionVal,
-        discriminants: &[&Name],
+        discriminants: &[&Syntax],
         alternatives: &[(Vec<&Syntax>, &Syntax)],
         sections: usize,
         macros: Option<&super::macro_replay::Rows>,
-    ) -> Result<Option<Record>, NatDefinitionElabError> {
+    ) -> Result<Option<Captured>, NatDefinitionElabError> {
         // The definition's value lambdas, opened with their binder names.
         let mut value = definition.value.clone();
         let mut type_ = definition.base.type_.clone();
@@ -255,24 +264,70 @@ impl Context {
             recursion.push(id);
         }
         let mut positions = Vec::new();
-        for name in discriminants {
-            let Some(position) = parameters.iter().rposition(|id| {
-                self.txn
-                    .lctx
-                    .find(id)
-                    .is_some_and(|local| &local.user_name == *name)
-            }) else {
-                return Ok(None);
-            };
-            if positions.contains(&position) {
-                return Ok(None);
+        let mut all_param_discrs = true;
+        for term in discriminants {
+            if let Syntax::Ident { val, .. } = term
+                && let Some(position) = parameters.iter().rposition(|id| {
+                    self.txn
+                        .lctx
+                        .find(id)
+                        .is_some_and(|local| &local.user_name == val)
+                })
+                && !positions.contains(&position)
+            {
+                positions.push(position);
+            } else {
+                all_param_discrs = false;
+                break;
             }
-            positions.push(position);
         }
+        let site_discrs: Vec<crate::source::matcher::Discriminant> = if all_param_discrs {
+            let mut out = Vec::with_capacity(positions.len());
+            for &position in &positions {
+                let type_ = self
+                    .txn
+                    .lctx
+                    .find(&parameters[position])
+                    .map(|local| local.type_.clone())
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                out.push(crate::source::matcher::Discriminant {
+                    value: Expr::fvar(parameters[position].clone()),
+                    type_,
+                    parameter: Some(position),
+                });
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(discriminants.len());
+            for term in discriminants {
+                let elaborated_discr = self.term(term, None).and_then(|typed| self.finish(typed));
+                let Some(typed) = super::macro_replay::capture_result(elaborated_discr)? else {
+                    return Ok(None);
+                };
+                let discr_value = self.instantiate(&typed.value)?;
+                let discr_type = self.instantiate(&typed.type_)?;
+                if discr_value.has_expr_mvar()
+                    || discr_value.has_level_mvar()
+                    || discr_type.has_expr_mvar()
+                    || discr_type.has_level_mvar()
+                    || recursion
+                        .iter()
+                        .any(|id| mentions(&discr_value, id) || mentions(&discr_type, id))
+                {
+                    return Ok(None);
+                }
+                out.push(crate::source::matcher::Discriminant {
+                    value: discr_value,
+                    type_: discr_type,
+                    parameter: None,
+                });
+            }
+            out
+        };
         let opened = self.txn.lctx.len();
         let mut elaborated = Vec::new();
         for (index, (patterns, rhs)) in alternatives.iter().enumerate() {
-            if patterns.len() != positions.len() {
+            if patterns.len() != site_discrs.len() {
                 return Ok(None);
             }
             let recorded = match macros {
@@ -284,7 +339,7 @@ impl Context {
             };
             let Some(alternative) = self.capture_alternative(
                 &parameters,
-                &positions,
+                &site_discrs,
                 patterns,
                 rhs,
                 &result,
@@ -304,6 +359,28 @@ impl Context {
                 };
                 alternative.rhs = rhs;
             }
+        }
+        let recursive = elaborated
+            .iter()
+            .any(|alternative| mentions_constant(&alternative.rhs, &definition.base.name));
+        if !all_param_discrs {
+            if recursive {
+                return Ok(None);
+            }
+            let motive_names = vec![wildcard(); site_discrs.len()];
+            let matcher = self.build_matcher(&crate::source::matcher::Site {
+                definition,
+                parameters: &parameters,
+                discriminants: &site_discrs,
+                motive_names: &motive_names,
+                result: &result,
+                arms: &elaborated,
+            })?;
+            return Ok(matcher.map(|matcher| Captured {
+                record: None,
+                matcher: Some(matcher),
+                recursive: false,
+            }));
         }
         // Rebuild the alternatives' locals to close them.
         let mut closed = Vec::new();
@@ -375,42 +452,52 @@ impl Context {
                 .map(|(alternative, names)| rename_lambdas(&alternative, parameters.len(), names))
                 .collect();
         }
-        Ok(Some(Record {
-            declaration: definition.base.name.clone(),
-            arity: parameters.len(),
-            discriminants: positions,
-            motive_names,
-            key,
-            alternatives: closed,
+        // Build the matcher for both non-recursive definitions (whose value applies it) and
+        // recursive definitions (whose auxiliary matcher is declared before the owner and
+        // applied by `<f>._sunfold` when structurally recursive).
+        let matcher = self.build_matcher(&crate::source::matcher::Site {
+            definition,
+            parameters: &parameters,
+            discriminants: &site_discrs,
+            motive_names: &motive_names,
+            result: &result,
+            arms: &elaborated,
+        })?;
+        Ok(Some(Captured {
+            record: Some(Record {
+                declaration: definition.base.name.clone(),
+                arity: parameters.len(),
+                discriminants: positions,
+                motive_names,
+                key,
+                alternatives: closed,
+            }),
+            matcher,
+            recursive,
         }))
     }
 
     fn capture_alternative(
         &mut self,
         parameters: &[FVarId],
-        positions: &[usize],
+        discriminants: &[crate::source::matcher::Discriminant],
         patterns: &[&Syntax],
         rhs: &Syntax,
         result: &Expr,
         recorded: Option<std::sync::Arc<super::macro_replay::Row>>,
     ) -> Result<Option<Alternative>, NatDefinitionElabError> {
-        let mut builder = Builder::default();
+        let mut builder = PatternBuilder::default();
         let mut elaborated: Vec<Expr> = Vec::new();
         for (column, syntax) in patterns.iter().enumerate() {
-            let discriminant = &parameters[positions[column]];
-            let mut expected = self
-                .txn
-                .lctx
-                .find(discriminant)
-                .map(|local| local.type_.clone())
-                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let mut expected = discriminants[column].type_.clone();
             for (earlier, pattern) in elaborated.iter().enumerate() {
-                let Some(replaced) =
-                    replace_fvar(&expected, &parameters[positions[earlier]], pattern)
-                else {
-                    return Ok(None);
-                };
-                expected = replaced;
+                if let Some(position) = discriminants[earlier].parameter {
+                    let Some(replaced) = replace_fvar(&expected, &parameters[position], pattern)
+                    else {
+                        return Ok(None);
+                    };
+                    expected = replaced;
+                }
             }
             // Prepared patterns are the rows the matrix actually compiled.
             // This context has no live provider; RHS replay is installed only
@@ -422,11 +509,12 @@ impl Context {
         }
         let mut expected = result.clone();
         for (column, pattern) in elaborated.iter().enumerate() {
-            let Some(replaced) = replace_fvar(&expected, &parameters[positions[column]], pattern)
-            else {
-                return Ok(None);
-            };
-            expected = replaced;
+            if let Some(position) = discriminants[column].parameter {
+                let Some(replaced) = replace_fvar(&expected, &parameters[position], pattern) else {
+                    return Ok(None);
+                };
+                expected = replaced;
+            }
         }
         // `x@p`: the name is `p` in the right-hand side, as the pin's equations state it
         // (`Match.unfoldNamedPattern`).
@@ -499,10 +587,21 @@ impl Context {
         }))
     }
 
+    /// Expose `capture`'s pattern elaborator for inline `match` declared-matcher elaboration.
+    pub(in crate::source) fn capture_pattern(
+        &mut self,
+        builder: &mut PatternBuilder,
+        syntax: &Syntax,
+        expected: &Expr,
+        name: &Name,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.pattern(builder, syntax, expected, name)
+    }
+
     /// A pattern against `expected`: its value, with its variables added as locals.
     fn pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         syntax: &Syntax,
         expected: &Expr,
         name: &Name,
@@ -534,7 +633,7 @@ impl Context {
 
     fn pattern_inner(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         syntax: &Syntax,
         expected: &Expr,
         name: &Name,
@@ -551,6 +650,9 @@ impl Context {
         if let Syntax::Ident { val, .. } = syntax {
             if let Some(constructor) = self.pattern_constructor(val, expected)? {
                 return self.constructor_pattern(builder, &constructor, &[], expected);
+            }
+            if self.is_non_variable_pattern_ident(syntax, val)? {
+                return Ok(None);
             }
             let erased = val.erase_macro_scopes();
             if erased.is_anonymous() || !erased.parent().is_anonymous() {
@@ -673,7 +775,7 @@ impl Context {
 
     fn list_pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         items: &[&Syntax],
         expected: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
@@ -799,6 +901,60 @@ impl Context {
             .map(|_| constructor))
     }
 
+    /// Whether a bare identifier resolves to a constructor (e.g. of an indexed or different
+    /// inductive) or a `@[match_pattern]` definition rather than a pattern variable
+    /// (`Lean/Elab/PatternVar.lean:344-357`). Capture must refuse rather than silently
+    /// misreading a pattern alias like `@[match_pattern] def yellowString` as a wildcard binder.
+    fn is_non_variable_pattern_ident(
+        &mut self,
+        syntax: &Syntax,
+        name: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let erased = name.erase_macro_scopes();
+        if scope::components(&erased).is_err() {
+            return Ok(false);
+        }
+        if !name.has_macro_scopes() && self.txn.lctx.find_by_user_name(name).is_some() {
+            return Ok(false);
+        }
+        let tags = crate::match_pattern::read(&self.txn.env)
+            .map_err(scope::executable::match_pattern_error)?;
+        let resolved = self.resolve_source_candidates(name)?;
+        match resolved {
+            Ok(Some(resolved))
+                if matches!(self.txn.env.find(&resolved), Some(ConstantInfo::Ctor(_)))
+                    || tags.contains(&resolved) =>
+            {
+                return Ok(true);
+            }
+            Err(candidates)
+                if candidates.iter().any(|candidate| {
+                    matches!(self.txn.env.find(candidate), Some(ConstantInfo::Ctor(_)))
+                        || tags.contains(candidate)
+                }) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if let Syntax::Ident { preresolved, .. } = syntax {
+            for entry in preresolved {
+                self.tick()?;
+                if let fln_syntax::tree::Preresolved::Decl {
+                    name: candidate,
+                    fields,
+                } = entry
+                    && fields.is_empty()
+                    && (matches!(self.txn.env.find(candidate), Some(ConstantInfo::Ctor(_)))
+                        || tags.contains(candidate))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn dotted_constructor(
         &mut self,
         syntax: &Syntax,
@@ -839,7 +995,7 @@ impl Context {
     /// each explicit field and a variable for each other.
     fn constructor_pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         constructor: &fln_env::constants::ConstructorVal,
         arguments: &[&Syntax],
         expected: &Expr,
@@ -983,12 +1139,12 @@ impl Context {
 }
 
 #[derive(Default)]
-struct Builder {
-    fields: Vec<(FVarId, Name)>,
-    named: Vec<(Name, Expr)>,
+pub(in crate::source) struct PatternBuilder {
+    pub fields: Vec<(FVarId, Name)>,
+    pub named: Vec<(Name, Expr)>,
 }
 
-impl Builder {
+impl PatternBuilder {
     fn variable(
         &mut self,
         cx: &mut Context,
@@ -1031,7 +1187,30 @@ fn motive_name(name: &Name) -> Name {
     }
 }
 
-fn mentions(expr: &Expr, id: &FVarId) -> bool {
+/// Whether `expr` applies or names the constant `name`.
+fn mentions_constant(expr: &Expr, name: &Name) -> bool {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr.node() {
+            ExprNode::Const { name: found, .. } if found == name => return true,
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(in crate::source) fn mentions(expr: &Expr, id: &FVarId) -> bool {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         if !expr.has_fvar() {
@@ -1057,7 +1236,7 @@ fn mentions(expr: &Expr, id: &FVarId) -> bool {
 }
 
 /// Binder names erased, metadata dropped, universe parameters renamed by first use.
-fn erase_names(expr: &Expr, level_params: &[Name]) -> Expr {
+pub(in crate::source) fn erase_names(expr: &Expr, level_params: &[Name]) -> Expr {
     let mut order: Vec<Name> = Vec::new();
     fn level(source: &Level, order: &mut Vec<Name>, params: &[Name]) -> Level {
         use fln_core::level::LevelView;
@@ -1189,14 +1368,14 @@ fn rename_lambdas(expr: &Expr, skip: usize, names: &[Name]) -> Expr {
 }
 
 /// A written `match` alternative: its patterns and right-hand side.
-type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax);
+pub(in crate::source) type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax);
 
 /// An inductive type, or a constructor's type, at the levels and parameters of an instance.
 type Instance<T> = (T, Vec<Level>, Vec<Expr>);
 
 /// `body` under `fun x y =>` binders that are plain identifiers: the definition's value
 /// lambdas, which [`Context::capture`] opens with the parameters.
-pub(super) fn under_lambdas(mut body: &Syntax) -> &Syntax {
+pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
     while let Some([keyword, basic]) = node_args(body, &parser_kind(&["Term", "fun"])) {
         let Some([binders, type_, arrow, inner]) =
             node_args(basic, &parser_kind(&["Term", "basicFun"]))
@@ -1217,9 +1396,11 @@ pub(super) fn under_lambdas(mut body: &Syntax) -> &Syntax {
     body
 }
 
-/// The discriminant identifiers and alternatives (patterns, right-hand side) of a `match`
+/// The discriminant term syntaxes and alternatives (patterns, right-hand side) of a `match`
 /// with no motive, generalization or `h :` annotations.
-fn match_parts(body: &Syntax) -> Option<(Vec<&Name>, Vec<WrittenAlternative<'_>>)> {
+pub(in crate::source) fn match_parts(
+    body: &Syntax,
+) -> Option<(Vec<&Syntax>, Vec<WrittenAlternative<'_>>)> {
     let args = node_args(body, &parser_kind(&["Term", "match"]))?;
     let [
         keyword,
@@ -1239,7 +1420,7 @@ fn match_parts(body: &Syntax) -> Option<(Vec<&Name>, Vec<WrittenAlternative<'_>>
     {
         return None;
     }
-    let mut names = Vec::new();
+    let mut terms = Vec::new();
     for discriminant in separated(null_args(discriminants)?)? {
         let [binder, term] = node_args(discriminant, &parser_kind(&["Term", "matchDiscr"]))? else {
             return None;
@@ -1247,10 +1428,7 @@ fn match_parts(body: &Syntax) -> Option<(Vec<&Name>, Vec<WrittenAlternative<'_>>
         if !null_args(binder)?.is_empty() {
             return None;
         }
-        let Syntax::Ident { val, .. } = term else {
-            return None;
-        };
-        names.push(val);
+        terms.push(term);
     }
     let [rows] = node_args(alternatives, &parser_kind(&["Term", "matchAlts"]))? else {
         return None;
@@ -1271,5 +1449,5 @@ fn match_parts(body: &Syntax) -> Option<(Vec<&Name>, Vec<WrittenAlternative<'_>>
         };
         alternatives.push((separated(null_args(patterns)?)?, rhs));
     }
-    (!names.is_empty() && !alternatives.is_empty()).then_some((names, alternatives))
+    (!terms.is_empty() && !alternatives.is_empty()).then_some((terms, alternatives))
 }

@@ -1,6 +1,7 @@
 //! Admission-only source batches. No compiler, VM, or artifact publication.
 use super::*;
 mod constructor_elims;
+mod custom_eliminators;
 pub(crate) mod grammar;
 mod grind_patterns;
 pub mod inspect;
@@ -156,7 +157,7 @@ impl SourceCheckError {
 /// Parser execution limits and unsupported descriptions are nonanswers, not
 /// judgments that the source is malformed. Keep this shared by source checking
 /// and inspection paths that retain parser errors in a module header wrapper.
-pub(crate) fn classify_parse_error(
+pub fn classify_parse_error(
     error: &fln_parse::NatDefinitionParseError,
 ) -> (&'static str, bool, u8) {
     use fln_parse::builtin_interpreter::{CompileError, ParserFailure};
@@ -235,14 +236,19 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
                 | fln_elab::source::scope::options::OptionRefusal::Unsupported { .. },
             ) => ("capability", false, 5),
             SourceInferenceError::Tactic(
-                fln_elab::source::TacticError::SimprocUnsupported(_)
+                fln_elab::source::TacticError::UnsupportedTactic(_)
+                | fln_elab::source::TacticError::AuxLemmaUnsupported(_)
+                | fln_elab::source::TacticError::UnfoldStuckMatch(_)
+                | fln_elab::source::TacticError::SplitMatchUnsupported
+                | fln_elab::source::TacticError::SplitBoundDecision
+                | fln_elab::source::TacticError::SplitDependentCondition
+                | fln_elab::source::TacticError::ConvUnsupported(_)
+                | fln_elab::source::TacticError::SimpSuggestionUnsupported(_)
+                | fln_elab::source::TacticError::SimprocUnsupported(_)
                 | fln_elab::source::TacticError::SimpSetUnsupported(_)
                 | fln_elab::source::TacticError::SimpTraceUnsupported(_)
                 | fln_elab::source::TacticError::ClearNamedPatternEquality,
             ) => ("capability", false, 5),
-            SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {
-                ("capability", false, 5)
-            }
             // A native evaluation this engine could not run is not a verdict on the source.
             SourceInferenceError::NativeEvaluation(
                 fln_elab::native::NativeEvaluationError::Fault(_),
@@ -472,6 +478,9 @@ pub(crate) fn apply_control_command(
         ScopeCommand::Symm(syntax) => {
             return symm::apply_private(engine, scope, &syntax, limits, position);
         }
+        ScopeCommand::CustomEliminator(syntax) => {
+            return custom_eliminators::apply_private(engine, scope, file_base, &syntax, position);
+        }
         ScopeCommand::ConstructorElims(syntax) => {
             return constructor_elims::apply_private(
                 engine, scope, &syntax, limits, position, options,
@@ -696,6 +705,16 @@ pub(crate) fn apply_module_control_command(
             public.as_deref_mut(),
         );
     }
+    if let ScopeCommand::CustomEliminator(syntax) = &control {
+        return custom_eliminators::apply_module(
+            engine,
+            scopes,
+            file_base,
+            syntax,
+            position,
+            public.as_deref_mut(),
+        );
+    }
     if let ScopeCommand::ConstructorElims(syntax) = &control {
         return constructor_elims::apply_module(
             engine,
@@ -915,6 +934,7 @@ pub(crate) fn apply_module_control_command(
             | ScopeCommand::Reducibility(_)
             | ScopeCommand::Executable(_)
             | ScopeCommand::Symm(_)
+            | ScopeCommand::CustomEliminator(_)
             | ScopeCommand::GrindPattern(_)
             | ScopeCommand::ConstructorElims(_)
             | ScopeCommand::Simp(_)
@@ -1141,6 +1161,7 @@ impl Engine {
             None,
             None,
             None,
+            false,
             None,
         )
     }
@@ -1174,6 +1195,7 @@ impl Engine {
         mut public: Option<&mut modules::visibility::PublicWorld<'_>>,
         original_source: Option<(&[u8], fln_parse::BytePos)>,
         mut macros: Option<&mut crate::imported_macros::source::FileSession<'_>>,
+        check_compiler_prerequisites: bool,
         cancellation: Option<&dyn crate::CancellationProbe>,
     ) -> Result<Outcome<SourceFileCheck>, SourceCheckError> {
         if cancellation.is_some_and(crate::CancellationProbe::is_cancelled) {
@@ -1742,7 +1764,7 @@ impl Engine {
                     }
                 }
                 let exported = scope.exports_declaration() && public.is_some();
-                let (next, admitted) = if let Some(parsed) = expanded {
+                let (mut next, admitted) = if let Some(parsed) = expanded {
                     let admitted = if let Some(public) = public.as_deref_mut() {
                         if exported {
                             public.admit_command_syntax(
@@ -1881,6 +1903,53 @@ impl Engine {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     }
                 };
+                if check_compiler_prerequisites {
+                    let noncomputable = crate::runtime::check_source_compiler_prerequisites(
+                        next.environment(),
+                        &admitted,
+                        crate::IngressLimits::default(),
+                        scope.noncomputable_section,
+                    )
+                    .map_err(|error| command_error(file, count, start, error))?;
+                    if !noncomputable.is_empty() {
+                        if exported && let Some(public) = public.as_deref_mut() {
+                            // Preserve the checked public/private split, mirroring
+                            // `evaluate_source_program` (`crates/fln/src/lib.rs`).
+                            let mut tagged_public = public.engine().clone();
+                            for &declaration in &noncomputable {
+                                tagged_public.environment = source_records::tag_noncomputable(
+                                    &tagged_public,
+                                    &admitted.admissions[declaration].declaration,
+                                    &Name::anonymous(),
+                                    &scope,
+                                )
+                                .map_err(|error| command_error(file, count, start, error))?;
+                            }
+                            next = match public
+                                .publish(&next, tagged_public, Vec::new(), &scope, options)
+                                .map_err(|error| command_error(file, count, start, error))?
+                            {
+                                Outcome::Complete(engine) => engine,
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            };
+                        } else {
+                            for &declaration in &noncomputable {
+                                next.environment = source_records::tag_noncomputable(
+                                    &next,
+                                    &admitted.admissions[declaration].declaration,
+                                    &Name::anonymous(),
+                                    &scope,
+                                )
+                                .map_err(|error| command_error(file, count, start, error))?;
+                            }
+                        }
+                    }
+                }
                 theorems += admitted
                     .admissions
                     .iter()
@@ -2137,5 +2206,58 @@ fn command_error(
             .0
             .saturating_add(error.primary_source_offset().map_or(0, |at| at.0)),
         error: Box::new(error),
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use fln_elab::NatDefinitionElabError;
+    use fln_elab::source::{SourceInferenceError, TacticError};
+
+    fn wrap(tactic: TacticError) -> EngineExecutionError {
+        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(tactic)),
+        ))
+    }
+
+    #[test]
+    fn tactic_capability_gaps_classify_as_nonanswer_exit_5_while_rejections_stay_exit_1() {
+        for gap in [
+            TacticError::UnsupportedTactic(Name::from_components([
+                "Lean", "Parser", "Tactic", "t",
+            ])),
+            TacticError::AuxLemmaUnsupported("test"),
+            TacticError::UnfoldStuckMatch(Name::from_components(["f"])),
+            TacticError::SplitMatchUnsupported,
+            TacticError::SplitBoundDecision,
+            TacticError::SplitDependentCondition,
+            TacticError::ConvUnsupported("test"),
+            TacticError::SimpSuggestionUnsupported("test"),
+            TacticError::SimprocUnsupported("test"),
+            TacticError::SimpSetUnsupported("test"),
+            TacticError::SimpTraceUnsupported("test"),
+            TacticError::ClearNamedPatternEquality,
+        ] {
+            assert_eq!(
+                classify(&wrap(gap.clone())),
+                ("capability", false, 5),
+                "tactic gap must classify as capability nonanswer: {gap:?}"
+            );
+        }
+
+        for rejection in [
+            TacticError::ExplicitFailure,
+            TacticError::UnsolvedGoals { count: 1 },
+            TacticError::RewriteNoMatch,
+            TacticError::NoGoals { offset: None },
+            TacticError::ConvFailure("pattern was not found".to_owned()),
+        ] {
+            assert_eq!(
+                classify(&wrap(rejection.clone())),
+                ("elaboration", false, 1),
+                "tactic rejection must keep elaboration exit 1: {rejection:?}"
+            );
+        }
     }
 }

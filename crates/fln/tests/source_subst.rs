@@ -172,3 +172,137 @@ fn substitution_does_not_treat_convertible_heads_or_bare_holes_as_occurrences() 
     let result = check(source);
     assert!(matches!(result, Ok(Outcome::Complete(_))), "{result:?}");
 }
+
+/// `(e :)` (`elabTypeAscription`, `Lean/Elab/BuiltinNotation.lean:433-435`) drops the
+/// outer expected type, synthesizes `e`'s own instance goals without postponing, and
+/// checks the resulting term against the outer expected type.
+#[test]
+fn empty_type_ascription_drops_expected_type_and_synthesizes_locally() {
+    for source in [
+        // Exact `Init/Prelude.lean` `Nat.decLe` shape: `(h' ▸ h :)` drops the
+        // polymorphic expected equality so `▸` rewrites `h` directly.
+        "theorem falseOfTrueEqFalse : true = false → False := by intro h; contradiction\ntheorem t (a : Bool) (h1 : a = true) (h2 : a = false) : False := falseOfTrueEqFalse (h1 ▸ h2 :)",
+        "def okNat : Nat := (1 :)",
+        "def okNested : Nat := ((42 :) :)",
+        "def okFun : Nat → Nat := (fun x => x :)",
+        "def okCdot : Nat → Nat := (· + 1 :)",
+        "def myId {α : Sort u} (a : α) : α := a\ndef okApplied : Nat := (myId :) 1\ndef okUnapplied : Nat → Nat := (myId :)",
+        "theorem okRfl : 1 = 1 := (rfl :)",
+        "theorem okExplicitRfl : 1 = 1 := (@Eq.refl Nat 1 :)",
+        "def okCtor : Bool := (Bool.true :)",
+        "structure Prod (α : Type u) (β : Type v) where\n  fst : α\n  snd : β\ndef okProd : (Nat :) × Nat := (1, 2)",
+        "def okPolyAdd [Add α] (a b : α) : α := (a + b :)",
+        // Pending outer `OfNat` goals remain untouched when `(1 :)` synthesizes locally.
+        "structure Tiny where\n  v : Nat\ninstance : OfNat Tiny 2 := ⟨⟨2⟩⟩\ndef takeAfter (x : Nat) (y : Tiny) : Tiny := y\ndef takeBefore (y : Tiny) (x : Nat) : Tiny := y\ndef okAfter : Tiny := takeAfter (1 :) 2\ndef okBefore : Tiny := takeBefore 2 (1 :)",
+    ] {
+        let result = check(source);
+        assert!(
+            matches!(result, Ok(Outcome::Complete(_))),
+            "{source}: {result:?}"
+        );
+    }
+    // Default `Nat` synthesis followed by coercion to the outer expected type.
+    let coe_source = "structure Wrap where\n  v : Nat\ninstance : Coe Nat Wrap := ⟨Wrap.mk⟩\ndef okCoe : Wrap := (1 :)";
+    let coe_result = Engine::with_coercion_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[coe_source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+    assert!(
+        matches!(coe_result, Ok(Outcome::Complete(_))),
+        "{coe_source}: {coe_result:?}"
+    );
+}
+
+#[test]
+fn empty_type_ascription_refuses_expected_dependent_terms_and_stuck_instances() {
+    for source in [
+        // `1` defaults to `Nat` inside `(1 :)`, so a non-coercible target fails even
+        // when `OfNat Tiny 1` exists.
+        "structure Tiny where\n  v : Nat\ninstance : OfNat Tiny 1 := ⟨⟨1⟩⟩\ndef bad : Tiny := (1 :)",
+        "def bad : Bool := (1 :)",
+        "def bad : Bool := (.true :)",
+        "structure Pair (α β : Type) where\n  a : α\n  b : β\ndef bad : Pair Nat Nat := (⟨1, 2⟩ :)",
+        // `withSynthesize (postpone := .no)` rejects stuck typeclass goals instead of
+        // waiting for the outer expected type to instantiate `?α`.
+        "class MyCls (α : Type) where\n  val : α\ndef getVal {α : Type} [MyCls α] : α := MyCls.val\ninstance : MyCls Nat := ⟨1⟩\ndef bad : Nat := (getVal :)",
+    ] {
+        let error = check(source).expect_err(source);
+        assert_eq!(error.disposition().0, "elaboration", "{source}: {error}");
+    }
+}
+
+/// When abstracting an equality endpoint out of the expected type produces an
+/// ill-typed `Eq.rec` motive (for example because the expected type mentions the
+/// equality witness itself, as in `Init/Prelude.lean`'s `List.hasDecEq.go`),
+/// `elabSubst` falls back to `subst` on a free-variable endpoint.
+#[test]
+fn substitution_falls_back_to_subst_on_ill_typed_dependent_motives() {
+    for source in [
+        // Forward dependent motive mentioning `h : a = b`.
+        "def depFwd {α : Type} (a b : α) {P : (x : α) → a = x → Type} (h : a = b) (v : P a rfl) : P b h := h ▸ v",
+        // Reverse dependent motive mentioning `h : a = b`.
+        "def depRev {α : Type} (a b : α) {P : (x : α) → x = b → Type} (h : a = b) (v : P b rfl) : P a h := h ▸ v",
+        // Prop-valued dependent motive.
+        "theorem depProp {α : Type} (a b : α) {P : (x : α) → a = x → Prop} (h : a = b) (v : P a rfl) : P b h := h ▸ v",
+        // Compound equality proof (`withLocalIdentFor` binds `aux_heq`).
+        "theorem mySymm {α : Type} {a b : α} (h : a = b) : b = a := h ▸ rfl\ndef depCompound {α : Type} (a b : α) {P : (x : α) → a = x → Type} (h : b = a) (v : P a rfl) : P b (mySymm h) := (mySymm h) ▸ v",
+        // Non-FVar operand (`withLocalIdentFor` binds `aux_op`).
+        "def depOpApp {α : Type} (a b : α) {P : (x : α) → a = x → Type} (mk : (x : α) → (q : a = x) → P x q) (h : a = b) : P b h := h ▸ (mk a rfl)",
+        // Dependent local alongside `h : a = b`.
+        "def depExtraLocal {α : Type} (a b : α) {P : (x : α) → a = x → Type} {Q : α → Type} (h : a = b) (q : Q b) (use : Q a → P a rfl) : P b h := h ▸ (use (h ▸ q))",
+        // Exact `Init/Prelude.lean` `List.hasDecEq.go` shape: `Bool.Reflects` on
+        // an unreduced `@isTrue (a = b) h` inside the expected type of `h' ▸ h ▸ rfl`.
+        r#"
+def reflects (b : Bool) (p : Prop) : Prop :=
+  match b with
+  | true => p
+  | false => Not p
+
+structure Dec (p : Prop) where
+  decide : Bool
+  ok : reflects decide p
+
+abbrev yes {p : Prop} (h : p) : Dec p := Dec.mk true h
+
+theorem list_deceq_shape {α : Type} (a b : α) (as bs : List α)
+    (h : reflects true (a = b)) (h' : reflects true (as = bs)) :
+    reflects (Dec.decide (yes h)) (List.cons a as = List.cons b bs) :=
+  h' ▸ h ▸ rfl
+"#,
+    ] {
+        let result = check(source);
+        assert!(
+            matches!(result, Ok(Outcome::Complete(_))),
+            "{source}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn substitution_refuses_bad_motive_without_subst_candidate_and_backtracks_in_first() {
+    for source in [
+        // Neither endpoint is a free variable: `subst` cannot apply.
+        "def badNonVar {α : Type} (f : Nat → α) {P : (x : α) → f 0 = x → Type} (h : f 0 = f 1) (v : P (f 0) rfl) : P (f 1) h := h ▸ v",
+        // Cyclic variable equation `a = f a`: `isSubstCandidate` is false.
+        "def badCyclic {α : Type} (a : α) (f : α → α) {P : (x : α) → a = x → Type} (h : a = f a) (v : P a rfl) : P (f a) h := h ▸ v",
+        // No expected type (`(h ▸ v :)`): `elabSubst` does not run `subst` fallback.
+        "def badNoExp {α : Type} (a b : α) {P : (x : α) → x = b → Type} (h : a = b) (v : P a h) : P b rfl := (h ▸ v :)",
+    ] {
+        let error = check(source).expect_err(source);
+        assert_eq!(error.disposition().0, "elaboration", "{source}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid `▸` notation, failed to compute motive for the substitution"),
+            "{source}: unexpected error {error}"
+        );
+    }
+    let backtrack = "theorem recovers {α : Type} (f : Nat → α) {P : (x : α) → f 0 = x → Prop} (h : f 0 = f 1) (v : P (f 0) rfl) (ok : P (f 1) h) : P (f 1) h := by\n  first\n  | exact (h ▸ v)\n  | exact ok";
+    let result = check(backtrack);
+    assert!(matches!(result, Ok(Outcome::Complete(_))), "{result:?}");
+}

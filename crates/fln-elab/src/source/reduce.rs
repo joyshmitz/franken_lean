@@ -5,6 +5,7 @@
 //! resubmitted in an unproductive loop. Neither reduction nor transparency can
 //! publish a declaration or eliminate an original source typing obligation.
 mod imported_smart;
+mod matcher;
 mod meta;
 pub(in crate::source) use meta::ReduceConfig;
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod projection_tests;
 mod quotient;
 #[cfg(test)]
 mod selected_k_tests;
+mod structure_eta;
 
 use super::*;
 use fln_env::constants::{ConstantInfo, DefinitionVal, RecursorVal};
@@ -174,9 +176,20 @@ impl Context {
     fn reduce_source_head_with_demand(
         &mut self,
         expr: &Expr,
+        transparency: UnificationTransparency,
+        demand_transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_depth(expr, transparency, demand_transparency, zeta_delta, 0)
+    }
+
+    pub(super) fn reduce_source_head_with_depth(
+        &mut self,
+        expr: &Expr,
         mut transparency: UnificationTransparency,
         demand_transparency: UnificationTransparency,
         zeta_delta: bool,
+        structure_eta_depth: u8,
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut head = self.instantiate(expr)?;
         let reductions = self.simp_active_reductions.unwrap_or_default();
@@ -270,12 +283,35 @@ impl Context {
                     }
                     ExprNode::Const { name, levels } => match self.txn.env.find(name).cloned() {
                         Some(ConstantInfo::Defn(definition)) => {
+                            if (crate::source::matcher::journal::matcher_shaped(name)
+                                || self.matcher_unfold)
+                                && !arguments.is_empty()
+                            {
+                                match self.try_reduce_matcher_const(
+                                    &definition,
+                                    levels,
+                                    &arguments,
+                                    reductions.iota,
+                                    demand_transparency,
+                                    zeta_delta,
+                                )? {
+                                    matcher::MatcherHeadStep::Reduced(reduced) => {
+                                        changed = true;
+                                        arguments.clear();
+                                        exposed_arguments = 0;
+                                        head = reduced;
+                                        continue;
+                                    }
+                                    matcher::MatcherHeadStep::Stuck => break,
+                                    matcher::MatcherHeadStep::NotHandled => {}
+                                }
+                            }
                             // `whnfCore` unfolds applied auxiliary recursors even
                             // when ordinary delta is disabled. Their admitted
                             // journal, not a casesOn/brecOn suffix, selects them.
-                            let auxiliary = reductions.iota
-                                && !arguments.is_empty()
-                                && self.is_auxiliary_recursor(name)?;
+                            let auxiliary = !arguments.is_empty()
+                                && ((reductions.iota && self.is_auxiliary_recursor(name)?)
+                                    || self.unfolds_at_matcher(name));
                             if definition.safety != DefinitionSafety::Safe || !auxiliary && !match transparency {
                                 UnificationTransparency::None => false,
                                 UnificationTransparency::Abbreviations => {
@@ -535,7 +571,28 @@ impl Context {
                             self.source_iota(&rec_head, &recursor, &outer, &head, &arguments)?;
                         let reduced = match reduced {
                             Some(reduced) => Some(reduced),
-                            None => self.source_k_iota(&rec_head, &recursor, &outer)?,
+                            None => {
+                                let endpoints = if self.matcher_unfold {
+                                    KEndpointCheck::Kernel
+                                } else {
+                                    KEndpointCheck::Syntactic
+                                };
+                                match self.source_k_iota_checked(
+                                    &rec_head, &recursor, &outer, endpoints,
+                                )? {
+                                    Some(reduced) => Some(reduced),
+                                    None => self.source_structure_eta_iota(
+                                        &rec_head,
+                                        &recursor,
+                                        &outer,
+                                        &head,
+                                        &arguments,
+                                        demand_transparency,
+                                        zeta_delta,
+                                        structure_eta_depth,
+                                    )?,
+                                }
+                            }
                         };
                         if let Some(reduced) = reduced {
                             changed = true;

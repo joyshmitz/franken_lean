@@ -565,6 +565,8 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
         Err(IrExecutionError::Unsupported { .. })
     ));
     for id in [
+        "extern:Array.markLinear",
+        "extern:Array.propagateMark",
         "extern:Array.mk",
         "extern:Array.toList",
         "extern:Array.pop",
@@ -584,8 +586,20 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
             .iter()
             .find(|row| row.id == id)
             .unwrap();
-        assert!(erased_type_runtime_arity(row).unwrap().is_some());
+        let operands = erased_type_operands(row).unwrap().unwrap();
+        assert_eq!(
+            operands.type_prefix,
+            if id == "extern:Array.propagateMark" {
+                2
+            } else {
+                1
+            }
+        );
         for changed in [
+            GeneratedExternRow {
+                levels: row.levels + 1,
+                ..*row
+            },
             GeneratedExternRow {
                 symbol: "foreign_array",
                 ..*row
@@ -603,7 +617,7 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
                 ..*row
             },
         ] {
-            assert!(erased_type_runtime_arity(&changed).is_err());
+            assert!(erased_type_operands(&changed).is_err());
         }
     }
 }
@@ -1251,11 +1265,9 @@ fn live_pinned_thunk_ir_preserves_native_prototypes_laziness_and_boxed_calls() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(directory.join("NativeThunkModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = directory.join("NativeThunkModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(directory.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -1293,11 +1305,9 @@ fn live_pinned_thunk_ir_preserves_native_prototypes_laziness_and_boxed_calls() {
                 .unwrap()
                 .join("lib/lean")
         });
-    let core = crate::decode_ir_artifact(
-        &std::fs::read(library.join("Init/Core.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = library.join("Init/Core.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let core = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let targets = ["Thunk.pure", "Thunk.mk", "Thunk.get"].map(name);
     let prototypes = IrModule {
         decls: core

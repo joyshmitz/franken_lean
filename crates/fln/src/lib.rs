@@ -2464,6 +2464,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         }))
     }
@@ -2543,6 +2544,9 @@ impl Engine {
         let symm = fln_elab::source::scope::symm::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let noncomputable = fln_elab::source::noncomputable_registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -2558,16 +2562,32 @@ impl Engine {
                     ),
                 ))
             })?;
+        let matched = if elaborated.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&elaborated.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let after_matchers = matched.as_ref().map_or(self, |batch| &batch.engine);
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match self.admit_declarations(&elaborated.auxiliary_declarations, options, limits)? {
+            match after_matchers.admit_declarations(
+                &elaborated.auxiliary_declarations,
+                options,
+                limits,
+            )? {
                 Outcome::Complete(admitted) => Some(admitted),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         };
-        let predecessor = auxiliaries.as_ref().map_or(self, |batch| &batch.engine);
+        let predecessor = auxiliaries
+            .as_ref()
+            .map_or(after_matchers, |batch| &batch.engine);
         let result = predecessor
             .admit_declaration(elaborated.declaration, options, limits)
             .map_err(EngineExecutionError::from)?;
@@ -2707,6 +2727,20 @@ impl Engine {
                     admitted.engine.environment = environment;
                     admitted.result_logical_root = admitted.engine.logical_root(options);
                 }
+                if !eliminators.is_empty() {
+                    let (environment, _) = match source_records::tag_eliminators(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &scope,
+                        &eliminators,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.engine.environment = environment;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
                 if let Some(declared) =
                     source_records::declared_name(&admitted.declaration).cloned()
                     && let Some(environment) = source_records::tag_deprecated(
@@ -2748,6 +2782,10 @@ impl Engine {
                     if let Some(auxiliaries) = auxiliaries {
                         admitted.base_logical_root = auxiliaries.base_logical_root;
                         admitted.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    if let Some(matched) = matched {
+                        admitted.base_logical_root = matched.base_logical_root;
+                        admitted.admissions.splice(0..0, matched.admissions);
                     }
                     admitted
                 }));
@@ -3767,6 +3805,7 @@ impl Engine {
                         | ScopeCommand::OmitBinders(_)
                         | ScopeCommand::Simp(_)
                         | ScopeCommand::Symm(_)
+                        | ScopeCommand::CustomEliminator(_)
                         | ScopeCommand::GrindPattern(_)
                         | ScopeCommand::ConstructorElims(_)
                         | ScopeCommand::Executable(_)
@@ -3824,6 +3863,7 @@ impl Engine {
                                                     admissions,
                                                     local_instance: None,
                                                     local_symm: Vec::new(),
+                                                    local_custom_eliminators: Vec::new(),
                                                     local_named_simp: Vec::new(),
                                                 },
                                             },
@@ -4875,6 +4915,16 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_empty();
+                let has_eliminator = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_empty();
                 if fln_elab::source::is_record(parsed.syntax())
                     || fln_elab::source::is_inductive(parsed.syntax())
                     || fln_elab::source::partial::is_partial(parsed.syntax())
@@ -4884,6 +4934,7 @@ impl Engine {
                     || has_deriving
                     || has_macro_inline
                     || has_executable
+                    || has_eliminator
                     || is_noncomputable
                     || (scope.noncomputable_section
                         && parsed.kind() == fln_parse::SourceCommandKind::Definition)
@@ -5059,6 +5110,9 @@ impl Engine {
                                     auxiliary_declarations: Vec::new(),
                                     auxiliary_visibility: Default::default(),
                                     equation_info: None,
+                                    matchers: Vec::new(),
+                                    compiled_value: None,
+                                    compiled_sunfold: None,
                                     local_functions: Vec::new(),
                                     irreducible: false,
                                     noncomputable: false,
@@ -5230,11 +5284,19 @@ impl Engine {
                     original_offset,
                     Some(&grammar.notations()),
                 )?;
+                let elaborated = if is_evaluation {
+                    elaborated.without_matchers()
+                } else {
+                    elaborated
+                };
                 let fln_elab::source::ElaboratedDeclaration {
                     declaration,
                     auxiliary_declarations,
                     auxiliary_visibility: _,
                     equation_info,
+                    matchers,
+                    compiled_value: _,
+                    compiled_sunfold: _,
                     local_functions,
                     irreducible,
                     noncomputable,
@@ -5244,11 +5306,32 @@ impl Engine {
                         detail: "a noncomputable section declaration escaped its admission-only route",
                     });
                 }
-                // Header types may refer to checked auxiliary data. Stage the
-                // actual dual-admitted predecessor before classifying the owner
-                // or compiling it; retain its receipts only after success.
-                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
+                // Matchers and header auxiliaries are dual-admitted predecessors before
+                // classifying or compiling the owner; retain receipts only after success.
+                let source_matchers = if !is_evaluation && !matchers.is_empty() {
                     match engine
+                        .admit_matchers(&matchers, options, limits.admission())
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let after_matchers = source_matchers
+                    .as_ref()
+                    .map_or(&engine, |batch| &batch.engine);
+                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
+                    match after_matchers
                         .admit_declarations(&auxiliary_declarations, options, limits.admission())
                         .map_err(|error| EngineExecutionError::BatchCommand {
                             index: command_index,
@@ -5268,7 +5351,7 @@ impl Engine {
                 };
                 let source_predecessor = source_auxiliaries
                     .as_ref()
-                    .map_or(&engine, |batch| &batch.engine);
+                    .map_or(after_matchers, |batch| &batch.engine);
                 let evaluation_base = evaluation_deriving
                     .as_ref()
                     .map_or(&engine, |deriving| &deriving.engine);
@@ -5427,7 +5510,7 @@ impl Engine {
                         if source_auxiliaries.is_some() || auxiliary_declarations.is_empty() {
                             source_auxiliaries
                         } else {
-                            match engine
+                            match after_matchers
                                 .admit_declarations(
                                     &auxiliary_declarations,
                                     options,
@@ -5447,7 +5530,9 @@ impl Engine {
                                 }
                             }
                         };
-                    let base = auxiliaries.as_ref().map_or(&engine, |batch| &batch.engine);
+                    let base = auxiliaries
+                        .as_ref()
+                        .map_or(after_matchers, |batch| &batch.engine);
                     let mut admission = match base
                         .admit_declarations(&[declaration], options, limits.admission())
                         .map_err(|error| EngineExecutionError::BatchCommand {
@@ -5540,6 +5625,10 @@ impl Engine {
                     if let Some(auxiliaries) = auxiliaries {
                         admission.base_logical_root = auxiliaries.base_logical_root;
                         admission.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    if let Some(matched) = source_matchers {
+                        admission.base_logical_root = matched.base_logical_root;
+                        admission.admissions.splice(0..0, matched.admissions);
                     }
                     let noncomputable = check_compilation(
                         admission.engine.environment(),
@@ -5650,9 +5739,11 @@ impl Engine {
                 } else {
                     None
                 };
-                let execution_base = source_auxiliaries
-                    .as_ref()
-                    .map_or(evaluation_base, |batch| &batch.engine);
+                let execution_base = if is_evaluation {
+                    evaluation_base
+                } else {
+                    source_predecessor
+                };
                 let invoked = execution_base.execute_definition_entry_with_helpers(
                     declaration,
                     &local_functions,
@@ -5782,6 +5873,18 @@ impl Engine {
                     execution.result_logical_root = execution
                         .engine
                         .logical_root(scoped_options.as_ref().unwrap_or(options));
+                }
+                if let Some(matched) = source_matchers {
+                    scopes
+                        .admitted_batch(&matched, matched.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission: matched,
+                        },
+                    );
                 }
                 if let Some(auxiliaries) = source_auxiliaries {
                     scopes
@@ -6860,6 +6963,10 @@ impl Engine {
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
                 .is_empty()
+            || !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
         {
             return Err(EngineExecutionError::Frontend(
                 DefinitionFrontendError::Elaborate(
@@ -6898,13 +7005,30 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        // If a root-match fallback exists, strip the root matcher; otherwise admit any inline
+        // matchers onto a scratch engine before executing.
+        let (scratch_matchers, elaborated) =
+            if elaborated.compiled_value.is_some() || elaborated.matchers.is_empty() {
+                (None, elaborated.without_matchers())
+            } else {
+                let admitted =
+                    match self.admit_matchers(&elaborated.matchers, options, limits.admission())? {
+                        Outcome::Complete(batch) => batch,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                (admitted, elaborated)
+            };
         if !elaborated.auxiliary_declarations.is_empty() {
             return Err(EngineExecutionError::NotImplemented {
                 feature: "auxiliary declarations in a direct executable source definition",
             });
         }
+        let execution_engine = scratch_matchers
+            .as_ref()
+            .map_or(self, |batch| &batch.engine);
         Ok(
-            match self.execute_definition_entry_with_helpers(
+            match execution_engine.execute_definition_entry_with_helpers(
                 elaborated.declaration,
                 &elaborated.local_functions,
                 options,
@@ -8183,7 +8307,7 @@ fn executable_dependencies(
         let mut signature = match private_signature {
             Some(signature) => signature,
             None => {
-                let Some(definition) = preparation.executable_definition(&name)? else {
+                let Some(definition) = preparation.catalog_definition(&name)? else {
                     continue;
                 };
                 let Some(signature) = preparation.signature(&definition, true)? else {
@@ -8192,7 +8316,7 @@ fn executable_dependencies(
                 signature
             }
         };
-        signature.body = preparation.expression(&signature.body)?;
+        signature.body = preparation.definition_body(&name, &signature.body)?;
         let observed = functions.len().saturating_add(1);
         if observed > maximum_functions {
             return Err(IngressError::ResourceLimit {
@@ -9011,6 +9135,9 @@ pub struct DeclarationBatchAdmission {
     /// Symmetry lemmas whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Custom eliminators whose local registrations begin only after this whole
+    /// checked source batch succeeds. Never serialized into module metadata.
+    pub local_custom_eliminators: Vec<fln_elab::custom_eliminators::CustomEliminator>,
     /// Checked named simp entries selected only until the enclosing scope ends.
     pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
 }
@@ -11428,15 +11555,59 @@ mod tests {
         )
     }
 
-    fn olean_fixture(name: &str) -> Vec<u8> {
+    fn c3_fixture_path() -> std::path::PathBuf {
         // Resolve the invoking tree at run time. A cached test binary from a
         // different checkout must never silently read that checkout's fixture.
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(std::path::PathBuf::from)
             .expect("cargo identifies the invoking crate directory");
-        let path = manifest_dir.join("../../tribunal/fixtures/c3").join(name);
+        manifest_dir.join("../../tribunal/fixtures/c3")
+    }
+
+    fn olean_fixture(name: &str) -> Vec<u8> {
+        let path = c3_fixture_path().join(super::OLEAN_PIN_TAG).join(name);
         std::fs::read(&path)
             .unwrap_or_else(|error| panic!("cannot read fixture {}: {error}", path.display()))
+    }
+
+    #[test]
+    fn public_olean_readers_distinguish_current_and_historical_c3_releases() {
+        for (name, relative) in [
+            ("Init.olean", "Init.olean"),
+            ("Init.BinderNameHint.olean", "Init/BinderNameHint.olean"),
+            ("Init.SizeOfLemmas.olean", "Init/SizeOfLemmas.olean"),
+        ] {
+            let old = std::fs::read(c3_fixture_path().join(name)).unwrap();
+            assert_eq!(
+                super::OleanView::parse(&old).unwrap().header.githash,
+                "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+            );
+            assert!(matches!(
+                decode_olean_artifact(&old, OleanDecodeLimits::new(old.len())),
+                Err(OleanDecodeError::HeaderNotPinned { part: None, .. })
+            ));
+            assert!(matches!(
+                rebuild_olean_artifact(&old, old.len()),
+                Err(OleanRebuildError::HeaderNotPinned {
+                    part: super::OleanModulePart::Exported,
+                    ..
+                })
+            ));
+            let current = olean_fixture(name);
+            if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB") {
+                let installed =
+                    std::fs::read(std::path::PathBuf::from(lib).join(relative)).unwrap();
+                assert!(
+                    installed == current,
+                    "{name} differs from the installed Reference"
+                );
+            }
+            let decoded =
+                decode_olean_artifact(&current, OleanDecodeLimits::new(current.len())).unwrap();
+            assert_eq!(decoded.header.githash, super::OLEAN_PIN_COMMIT);
+            let (rebuilt, _) = rebuild_olean_artifact(&current, current.len()).unwrap();
+            assert!(rebuilt == current, "{name} did not round-trip");
+        }
     }
 
     fn standalone_olean(constants: &[ConstantInfo]) -> Vec<u8> {
@@ -15134,7 +15305,7 @@ mod tests {
     }
 
     /// The committed `prelude.olean` chain, byte-identical to the pinned
-    /// v4.32.0 stdlib's `Init/Prelude` exported, server and private parts
+    /// v4.36.0 stdlib's `Init/Prelude` exported, server and private parts
     /// (fln-cli's `olean_verify_rebuild_chain_fixture_is_the_pinned_init_prelude`
     /// holds that against the installed pin), read from the invoking tree.
     pub(crate) fn pinned_prelude_chain() -> [Vec<u8>; 3] {
@@ -15172,11 +15343,19 @@ mod tests {
         let decoded = super::decode_olean_module_artifacts(&exported, &server, &private, limits)
             .expect("the pinned chain still decodes");
         assert!(decoded.companion_parts_loaded);
-        assert_eq!(decoded.constants.len(), 2314);
-        assert!(matches!(
-            decoded.independent,
-            super::IndependentReading::Read(_)
-        ));
+        // Require matching membership before checking the pin's population.
+        // Equal lengths alone cannot detect swapping one name for another.
+        let budget = super::CheckerExecutionLimits::default().decode;
+        let readings = super::ArtifactReadings::for_module(&decoded, budget).unwrap();
+        for info in &decoded.constants {
+            assert!(
+                readings.objection(info, budget).is_none(),
+                "{:?}",
+                info.name()
+            );
+        }
+        assert_eq!(super::OLEAN_PIN_TAG, "v4.36.0");
+        assert_eq!(decoded.constants.len(), 2352);
     }
 
     #[test]
@@ -15214,8 +15393,21 @@ mod tests {
         };
         let public_constants = [axiom("Public", Expr::sort(Level::zero()))];
         let exported = encode(&public_constants, 1);
-        let private = encode(&public_constants, 3);
-        let server = encode(&[axiom("Server", Expr::sort(Level::zero()))], 2);
+        let server_constant = axiom("Server", Expr::sort(Level::zero()));
+        let server = encode(std::slice::from_ref(&server_constant), 2);
+        // The private part must cover both public and server declarations,
+        // even when each earlier part has just one constant.
+        let incomplete = encode(&public_constants, 3);
+        let limits = OleanDecodeLimits::new(exported.len() + server.len() + incomplete.len());
+        assert!(matches!(
+            super::decode_olean_module_artifacts(&exported, &server, &incomplete, limits),
+            Err(OleanDecodeError::CompanionDeclaration {
+                part: super::OleanCompanionPart::Server,
+                error: OleanDeclarationError::PrivatePartIncomplete { missing },
+            }) if missing == Name::from_components(["Server"])
+        ));
+        let complete = [public_constants[0].clone(), server_constant];
+        let private = encode(&complete, 3);
         let limits = OleanDecodeLimits::new(exported.len() + server.len() + private.len());
         let decode = |server: &[u8], limits| {
             super::decode_olean_module_artifacts(&exported, server, &private, limits)
@@ -15224,7 +15416,7 @@ mod tests {
             decode(&server, limits)
                 .expect("valid unshared server")
                 .constants,
-            public_constants
+            complete
         );
 
         // Bind either one of the server's arrays to the exported array. Both
@@ -15268,19 +15460,49 @@ mod tests {
                 BinderInfo::Default,
             );
         }
-        let larger_server = encode(&[axiom("Server", type_)], 2);
+        let larger = axiom("Server", type_);
+        let larger_server = encode(std::slice::from_ref(&larger), 2);
+        let larger_private = encode(&[public_constants[0].clone(), larger], 3);
         let mut limits =
-            OleanDecodeLimits::new(exported.len() + larger_server.len() + private.len());
-        assert!(decode(&larger_server, limits).is_ok());
-        limits.declarations.max_objects = 16;
-        let error = decode(&larger_server, limits).expect_err("unshared server exceeds its budget");
+            OleanDecodeLimits::new(exported.len() + larger_server.len() + larger_private.len());
+        let decode_larger = |limits| {
+            super::decode_olean_module_artifacts(&exported, &larger_server, &larger_private, limits)
+        };
+        assert!(decode_larger(limits).is_ok());
+        // The private superset is decoded before checking an unshared
+        // server. Pair the large server with the small private part too,
+        // so a private budget stop cannot mask a skipped server decode.
         assert!(matches!(
-            error,
-            OleanDecodeError::CompanionDeclaration {
+            decode(&larger_server, limits),
+            Err(OleanDecodeError::CompanionDeclaration {
                 part: super::OleanCompanionPart::Server,
-                error: OleanDeclarationError::Budget { .. },
-            }
+                error: OleanDeclarationError::CompanionDeclarationMismatch { name },
+            }) if name == Name::from_components(["Server"])
         ));
+        limits.declarations.max_objects = 16;
+        let private_error = decode_larger(limits).expect_err("large private exceeds its budget");
+        assert!(
+            matches!(
+                private_error,
+                OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Private,
+                    error: OleanDeclarationError::Budget { .. },
+                }
+            ),
+            "{private_error:?}"
+        );
+        assert!(private_error.is_resource_exhaustion());
+        let error = decode(&larger_server, limits).expect_err("unshared server exceeds its budget");
+        assert!(
+            matches!(
+                error,
+                OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Server,
+                    error: OleanDeclarationError::Budget { .. },
+                }
+            ),
+            "{error:?}"
+        );
         assert!(error.is_resource_exhaustion());
         limits.declarations.max_objects = 0;
         assert!(matches!(
@@ -16673,14 +16895,46 @@ mod tests {
         );
 
         let uncached = Engine::from_environment(engine.environment().clone());
-        let cited = admit(
-            &uncached,
-            theorem(
-                "again",
-                Expr::const_(proposition, Vec::new()),
-                Expr::const_(Name::from_components(["proved"]), Vec::new()),
-            ),
+        let statement = Expr::const_(proposition, Vec::new());
+        let proof = Expr::const_(Name::from_components(["proved"]), Vec::new());
+        let again = Name::from_components(["again"]);
+        let before = uncached.logical_root(&options);
+        let wrong = uncached
+            .admit_declaration(
+                theorem("again", statement.clone(), statement.clone()),
+                &options,
+                limits,
+            )
+            .expect_err("the proposition itself cannot serve as its proof");
+        assert!(matches!(
+            wrong,
+            EngineAdmissionError::KernelRejected {
+                class: RejectClass::DefinitionTypeMismatch,
+                ..
+            }
+        ));
+        assert_eq!(uncached.logical_root(&options), before);
+        assert!(!uncached.environment().contains(&again));
+
+        let admission = uncached
+            .admit_declaration(
+                theorem("again", statement.clone(), proof.clone()),
+                &options,
+                limits,
+            )
+            .expect("the cited theorem proves the statement")
+            .into_complete()
+            .expect("the council must answer");
+        assert_eq!(
+            admission.checker.ground,
+            CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
         );
+        let cited = admission.engine;
+        let Some(ConstantInfo::Thm(published)) = cited.environment().find(&again) else {
+            panic!("the admitted candidate must be published as a theorem");
+        };
+        assert_eq!(published.base.type_, statement);
+        assert_eq!(published.value, proof);
         let projection = cited
             .checker_environment
             .as_ref()
@@ -16696,6 +16950,7 @@ mod tests {
             .find(&wire("proved"))
             .expect("the cited theorem is projected");
         assert_eq!(proved.kind(), super::CheckerConstantKind::Theorem);
+        assert!(proved.has_elided_theorem_body());
         assert!(
             proved.body_value().is_none(),
             "a base theorem is projected without its proof"
@@ -16705,13 +16960,14 @@ mod tests {
             "a constant reached only through a base proof is not projected"
         );
         assert!(projection.find(&wire("P")).is_some());
-        assert!(
-            projection
-                .find(&wire("again"))
-                .and_then(|again| again.body_value())
-                .is_some(),
-            "the admitted candidate itself keeps its checked body"
-        );
+        // A checked candidate becomes a base entry for the next admission.
+        // Its retained projection must identify a hydratable theorem, while
+        // the authoritative environment above keeps the exact checked proof.
+        let retained = projection.find(&wire("again")).expect("retained candidate");
+        assert_eq!(retained.kind(), super::CheckerConstantKind::Theorem);
+        assert_eq!(retained.type_(), proved.type_());
+        assert!(retained.has_elided_theorem_body());
+        assert!(retained.body_value().is_none());
     }
 
     #[test]

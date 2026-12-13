@@ -585,10 +585,42 @@ theorem conditionalPatternShadow_none : Eq (conditionalPatternShadow none 11) 11
     let registry = imported
         .prepare_imported_macros_deferred(compilation, MacroRegistryLimits::default())
         .unwrap();
-    // The exact pinned census has 284 distinct macro owners in this 51-module
-    // closure. Ordinary defaults must retain its complete table, including
-    // inactive scoped entries, instead of selecting only executable candidates.
-    assert_eq!(registry.owners.len(), 284);
+    // Read the final companion of every module independently of the import
+    // receipt. A count alone misses swapped keys, lost duplicates and entries
+    // placed in the wrong scope. Compare multiplicities before checking the
+    // candidate order for each operator below.
+    let mut expected = Vec::new();
+    for (module, parts) in &loaded {
+        let extensions = OleanView::parse_with_dependencies(&parts[2], &[&parts[0], &parts[1]])
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 32 * 1024 * 1024)
+            .unwrap();
+        for entry in macros::decode(&extensions, DecodeLimits::default()).unwrap() {
+            expected.push((module.clone(), entry.scope, entry.key, entry.declaration));
+        }
+    }
+    let mut actual = Vec::new();
+    let scoped = registry
+        .scoped
+        .iter()
+        .map(|(scope, table)| (Some(scope), table));
+    for (scope, table) in std::iter::once((None, registry.global.as_ref())).chain(scoped) {
+        for (key, chain) in table {
+            for entry in chain.iter() {
+                assert_eq!(entry.scope.as_ref(), scope);
+                actual.push((
+                    entry.module.clone(),
+                    entry.scope.clone(),
+                    key.clone(),
+                    entry.declaration.clone(),
+                ));
+            }
+        }
+    }
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected, "complete pinned macro journal");
+    assert_eq!(registry.owners.len(), 282, "v4.36.0 notation owners");
     let retained: BTreeSet<_> = registry
         .global
         .values()
@@ -997,6 +1029,51 @@ fn composite_tactics_from_actual_imports(reference: PathBuf, library: PathBuf, p
             false,
             "theorem falseRwa (P : Nat → Prop) (n m : Nat) (h : Eq n m) : P n := by rwa [h]",
         ),
+        (
+            "rwaOtherAssumption",
+            false,
+            "theorem rwaOtherAssumption (P Q : Nat → Prop) (n m : Nat) (h : Eq n m) (hn : P n) (other : Q m) : Q m := by rwa [h] at hn",
+        ),
+        (
+            "rwaRfl",
+            true,
+            "theorem rwaRfl (n m : Nat) (h : Eq n m) : Eq n m := by rwa [h]",
+        ),
+        (
+            "rwaPremise",
+            true,
+            "theorem rwaPremise (P : Nat → Prop) (n m : Nat) (K : Prop) (h : K → Eq n m) (hm : P m) (hk : K) : P n := by rwa [h]",
+        ),
+        (
+            "rwaRetain",
+            true,
+            "theorem rwaRetain (P : Nat → Prop) (n m : Nat) (K : Prop) (h : K → Eq n m) (hm : P m) (hk : True → K) : P n := by rwa [h]; exact hk True.intro",
+        ),
+        (
+            "rwaGrouped",
+            true,
+            "theorem rwaGrouped (P : Nat → Prop) (n m : Nat) (h : Eq n m) (hn : P n) : P m := by rwa [h] at (hn)",
+        ),
+        (
+            "rwaNotLocal",
+            false,
+            "theorem rwaNotLocal (P : Nat → Prop) (n m : Nat) (h : Eq n m) (hn : P n) (f : P n → P n) : P m := by rwa [h] at (f hn)",
+        ),
+        (
+            "rwaChain",
+            true,
+            "theorem rwaChain (P : Nat → Prop) (n m k : Nat) (h : Eq n m) (g : Eq m k) (hn : P n) : P k := by rwa [h, g] at hn",
+        ),
+        (
+            "rwaLegacy",
+            true,
+            "theorem rwaLegacy (P : Nat → Prop) (n m : Nat) (h : Eq n m) (hn : P n) : P m := by rwa [h] at *",
+        ),
+        (
+            "rwaFocus",
+            true,
+            "theorem rwaFocus (P : Nat → Prop) (n m : Nat) (h : Eq n m) (hm : P m) : And (P n) (P m) := by constructor; rwa [h]; exact hm",
+        ),
     ];
     for (label, accepted, source) in cases {
         let filename = format!("{label}.lean");
@@ -1090,12 +1167,52 @@ fn composite_tactics_from_actual_imports(reference: PathBuf, library: PathBuf, p
     let engine = &imported.engine;
     let before = engine.logical_root(&options);
 
-    // The declaration-only adapter deliberately refuses runtime tactic
-    // dispatch; the owned file session installs that provider during checking.
+    // At v4.36.0 ordinary rwa and rwaAt are builtins. Neither may
+    // acquire an invented macro registration to make this test pass.
+    for kind in ["rwa", "rwaAt", "tacticRwa__"] {
+        assert_eq!(
+            registry
+                .declarations(&name(&format!("Lean.Parser.Tactic.{kind}")))
+                .count(),
+            0
+        );
+    }
+    for (label, _, source) in &cases[..3] {
+        let direct = admit(
+            engine,
+            &registry,
+            source.as_bytes(),
+            MacroTreeLimits::default(),
+            admission(),
+            None,
+        );
+        assert!(
+            matches!(direct.outcome, Outcome::Complete(Ok(_))),
+            "{label}: {:?}",
+            direct.outcome
+        );
+        assert!(direct.attempts.is_empty());
+        assert_eq!(direct.completed_vm_usage.steps, 0);
+    }
+    let legacy_kind = name("Lean.Parser.Tactic.rwaAtLegacyLocation");
+    let legacy_owner = name(
+        "Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwaAtLegacyLocation_1",
+    );
+    assert_eq!(
+        registry.declarations(&legacy_kind).collect::<Vec<_>>(),
+        [&legacy_owner]
+    );
+    // Preserve the declaration-only adapter's refusal on the actual
+    // registered tactic. The file session installs the runtime provider.
     let node_only = admit(
         engine,
         &registry,
-        cases[0].2.as_bytes(),
+        cases
+            .iter()
+            .find(|case| case.0 == "rwaLegacy")
+            .unwrap()
+            .2
+            .as_bytes(),
         MacroTreeLimits::default(),
         admission(),
         None,
@@ -1103,7 +1220,7 @@ fn composite_tactics_from_actual_imports(reference: PathBuf, library: PathBuf, p
     assert!(matches!(
         &node_only.outcome,
         Outcome::Complete(Err(SourceMacroError::TacticExpansion { kind }))
-            if *kind == name("Lean.Parser.Tactic.tacticRwa__")
+            if *kind == legacy_kind
     ));
     assert!(node_only.state.is_none());
     assert!(node_only.attempts.is_empty());
@@ -1178,14 +1295,26 @@ fn composite_tactics_from_actual_imports(reference: PathBuf, library: PathBuf, p
             );
             assert!(report.state.is_none());
         }
-        assert!(
-            !report.attempts.is_empty(),
-            "{label} bypassed imported macros"
+        let legacy_attempts = report
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.declaration == legacy_owner)
+            .count();
+        assert_eq!(
+            legacy_attempts,
+            usize::from(label == "rwaLegacy"),
+            "{label}"
         );
+        if label == "rwaLegacy" || label == "falseTrivial" || label.starts_with("trivial") {
+            assert!(
+                !report.attempts.is_empty(),
+                "{label} bypassed imported macros"
+            );
+            assert!(report.completed_vm_usage.steps > 0);
+        }
         assert!(report.attempts.iter().all(|attempt| {
             attempt.reference_functions.is_empty() && !attempt.native_functions.is_empty()
         }));
-        assert!(report.completed_vm_usage.steps > 0);
         let trivial_order: Option<&[usize]> = match label {
             "trivialTrue" => Some(&[6, 5]),
             "trivialAssumption" => Some(&[6, 5, 4, 3, 2, 1]),
@@ -1329,8 +1458,10 @@ fn live_imported_ir_changes_source_checks_with_the_pins_order_and_scoped_behavio
         name("SourceScoped.sourceChooseLeft")
     );
     assert_eq!(plus_rows[2].scope, Some(name("SourceScoped")));
-    let code = [crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeSourceMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeSourceMacroModule.ir");
+    let code = [crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap()];

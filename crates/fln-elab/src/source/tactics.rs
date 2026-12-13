@@ -17,6 +17,7 @@ mod constructors;
 mod context;
 mod control;
 mod conv;
+mod custom_elim;
 mod decision;
 pub(in crate::source) mod eliminate;
 mod empty;
@@ -158,14 +159,19 @@ pub enum TacticError {
     /// `split` found no `if` or `match` in the goal that it could split.
     SplitGoal {
         hint: Option<&'static str>,
+        trace_failure: bool,
     },
     /// `split at h` found none in the type of `h`.
     SplitHypothesis {
         local: Name,
         hint: Option<&'static str>,
+        trace_failure: bool,
     },
     /// `split at *` found none in the goal or in the hypotheses it tries.
-    SplitWildcard(Vec<Name>),
+    SplitWildcard {
+        hypotheses: Vec<Name>,
+        trace_failure: bool,
+    },
     /// `split at h` naming no local.
     SplitUnknownHypothesis(Name),
     /// The first candidate is a `match`, which the pin splits with its matcher's splitter
@@ -488,22 +494,32 @@ impl std::fmt::Display for TacticError {
                     }
                 )
             }
-            Self::SplitGoal { hint } => {
+            Self::SplitGoal {
+                hint,
+                trace_failure,
+            } => {
                 write!(
                     f,
                     "Tactic `split` failed: Could not split an `if` or `match` expression in the goal"
                 )?;
-                write_split_hints(f, *hint)
+                write_split_hints(f, *hint, !*trace_failure)
             }
-            Self::SplitHypothesis { local, hint } => {
+            Self::SplitHypothesis {
+                local,
+                hint,
+                trace_failure,
+            } => {
                 write!(
                     f,
                     "Tactic `split` failed: Could not split an `if` or `match` expression in the type of `{}`",
                     local.to_display_string()
                 )?;
-                write_split_hints(f, *hint)
+                write_split_hints(f, *hint, !*trace_failure)
             }
-            Self::SplitWildcard(hypotheses) => {
+            Self::SplitWildcard {
+                hypotheses,
+                trace_failure,
+            } => {
                 if hypotheses.is_empty() {
                     write!(
                         f,
@@ -524,7 +540,7 @@ impl std::fmt::Display for TacticError {
                     f,
                     "\n\nNote: `split at *` does not attempt to split at non-propositional hypotheses or those on which other hypotheses depend. It may still be possible to manually split a hypothesis using `split at`"
                 )?;
-                write_split_hints(f, None)
+                write_split_hints(f, None, !*trace_failure)
             }
             Self::SplitUnknownHypothesis(name) => {
                 write!(f, "Unknown identifier `{}`", name.to_display_string())
@@ -673,6 +689,7 @@ fn no_goals(instruction: Option<&Syntax>) -> NatDefinitionElabError {
 fn write_split_hints(
     f: &mut std::fmt::Formatter<'_>,
     hint: Option<&'static str>,
+    show_trace_hint: bool,
 ) -> std::fmt::Result {
     if let Some(kind) = hint {
         write!(
@@ -680,10 +697,13 @@ fn write_split_hints(
             "\n\nHint: If you meant to destruct this {kind}, use the `cases` tactic instead"
         )?;
     }
-    write!(
-        f,
-        "\n\nHint: Use `set_option trace.split.failure true` to display additional diagnostic information"
-    )
+    if show_trace_hint {
+        write!(
+            f,
+            "\n\nHint: Use `set_option trace.split.failure true` to display additional diagnostic information"
+        )?;
+    }
+    Ok(())
 }
 
 /// Application callers select the order of their *real* pending obligations.
@@ -2389,6 +2409,11 @@ impl Context {
             self.unfold_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "delta"]) {
             self.delta_proof_goal(proof, goal, args)?;
+        } else if kind == &parser_kind(&["Tactic", "rwa"])
+            || kind == &parser_kind(&["Tactic", "rwaAt"])
+        {
+            let at = kind == &parser_kind(&["Tactic", "rwaAt"]);
+            self.rewrite_and_close(proof, goal, args, at)?;
         } else if kind == &parser_kind(&["Tactic", "rwSeq"])
             || kind == &parser_kind(&["Tactic", "rewriteSeq"])
         {

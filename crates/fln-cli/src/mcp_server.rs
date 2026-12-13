@@ -12,7 +12,11 @@
 //! The protocol driver keeps reading, delivering cancellation, and answering pings while a tool
 //! runs. The tools share one session, so they execute one at a time.
 
-use crate::{MultiplexerOutput, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, read_bounded};
+use crate::source_check::checked_module::{self, CheckedModuleOptions};
+use crate::{
+    MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
+    read_bounded,
+};
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::runtime::reactor::create_reactor;
@@ -23,9 +27,10 @@ use fastmcp_protocol::{CompleteResult, Content, FinalCallToolResult, ResultMeta,
 use fastmcp_server::providers::{BlockingHandlerLane, BlockingTool};
 use fastmcp_server::{Server, ToolHandler};
 use fastmcp_transport::{NativePipeReader, NativePipeWriter};
-use fln::{Engine, EngineExecutionLimits, Environment, KVMap, Outcome};
+use fln::source_check::modules::reuse::ImportPosture;
 use fln_core::expr::Expr;
 use fln_core::level::Level;
+use fln_core::name::Name;
 use fln_hound::{
     BloodhoundIndex, CandidateGrade, HoundError, HoundInconclusive, HoundLimits,
     IndexedDeclaration, SearchQuery, SearchQueryKind, search_with_pipeline,
@@ -33,8 +38,9 @@ use fln_hound::{
 use fln_ledger::{DiskCasView, LedgerLimits, MANIFEST_FILE_NAME};
 use fln_mcp::{
     CapabilityScope, CapabilityToken, ConsensusPolicy, DataGrade, EnvoyDispatcher, Goal,
-    HandlerOutput, MacaroonSecret, McpError, McpTool, ProofStateSnapshot, ResourceFacts,
-    SnapshotEnvelope, SnapshotStore, ToolBudget, ToolRequest, WriteToolAction, WriteToolRequest,
+    HandlerOutput, MacaroonSecret, McpError, McpLimits, McpTool, ProofStateSnapshot, ResourceFacts,
+    SnapshotDelta, SnapshotEnvelope, SnapshotStore, SnapshotWork, ToolBudget, ToolRequest,
+    WriteToolAction, WriteToolRequest,
 };
 use fln_server::json_string;
 use fln_trace::{
@@ -171,7 +177,9 @@ fn serve_process_stdio(config: McpServerConfig) -> Result<(), ServeFailure> {
     let runtime = RuntimeBuilder::current_thread()
         .with_reactor(reactor)
         .blocking_threads(1, 1)
-        .blocking_thread_stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .blocking_thread_stack_size(
+            OLEAN_CHECK_KERNEL_STACK_BYTES.max(SOURCE_RUN_KERNEL_STACK_BYTES),
+        )
         .thread_name_prefix("fln-serve-mcp")
         .build()
         .map_err(|error| ServeFailure::Startup(format!("could not build the runtime: {error}")))?;
@@ -262,11 +270,13 @@ impl McpSession {
             ..CapabilityScope::default()
         };
         let session_token = CapabilityToken::mint(&secret, "stdio-session", scope);
+        let mut snapshots = SnapshotStore::new();
+        snapshots.set_current_epoch(1);
         Self {
             config,
             dispatcher,
             session_token,
-            snapshots: SnapshotStore::new(),
+            snapshots,
             bloodhound: BloodhoundIndex::new(),
             current_env_root: [0u8; 32],
         }
@@ -315,48 +325,56 @@ impl McpSession {
                         &req,
                         *current_root,
                         ConsensusPolicy::Standard,
-                        |_cap| {
+                        |cap| {
                             if source.len() > max_bytes {
                                 return Err(fln_mcp::McpInconclusive::BudgetExceeded.into());
                             }
                             let started = Instant::now();
-                            let limits = EngineExecutionLimits::for_stack_bytes(
-                                SOURCE_RUN_KERNEL_STACK_BYTES,
+                            let probe = McpCancellationProbe { still_wanted };
+                            let check_result = checked_module::check_inline(
+                                &source,
+                                Name::from_components(["__mcp"]),
+                                CheckedModuleOptions {
+                                    max_bytes,
+                                    jobs: std::num::NonZeroUsize::MIN,
+                                    posture: ImportPosture::ReuseVerified,
+                                    cancellation: Some(&probe),
+                                },
                             );
-                            let check_outcome = Engine::from_environment(Environment::new())
-                                .execute_source_commands_with_checks(
-                                    source.as_bytes(),
-                                    &KVMap::new(),
-                                    limits,
-                                );
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let resources = ResourceFacts {
                                 wall_ms: elapsed_ms,
                                 memory_bytes: source.len() as u64,
                                 heartbeats: 1,
                             };
-                            match check_outcome {
-                                Ok(Outcome::Complete(exec)) => {
-                                    // The admitted root and its declarations become searchable
-                                    // only when this answer will be delivered as accepted.
+                            match check_result {
+                                Ok(view) => {
+                                    let root = view.logical_root_bytes();
+                                    // Capability and commit gates run BEFORE mutating session
+                                    // state so a capability-limited, over-budget, or cancelled
+                                    // check leaves the last verified root and index untouched.
+                                    if !cap.permits_env_root(&root) {
+                                        return Err(McpError::Unauthorized(
+                                            "checked environment root outside capability scope"
+                                                .to_owned(),
+                                        ));
+                                    }
                                     commit_gate(budget, resources, still_wanted)?;
-                                    let root = exec.batch.result_logical_root.0.0;
                                     *current_root = root;
                                     bloodhound.set_index_logical_root(root);
-                                    let env = exec.batch.engine.environment();
                                     let mut indexed = 0usize;
-                                    for (name, info) in env.constants() {
+                                    for decl_entry in &view.declarations {
                                         let decl = IndexedDeclaration {
-                                            name: name.clone(),
-                                            statement: info.constant_val().type_.clone(),
-                                            docstring: None,
-                                            required_imports: Vec::new(),
+                                            name: decl_entry.display_name.clone(),
+                                            statement: decl_entry.info.constant_val().type_.clone(),
+                                            docstring: decl_entry.docstring.clone(),
+                                            required_imports: view.declared_imports.clone(),
                                             required_instances: Vec::new(),
-                                            is_simp: false,
-                                            is_instance: false,
+                                            is_simp: decl_entry.is_simp,
+                                            is_instance: decl_entry.is_instance,
                                             prior_use_count: 0,
                                             fragility_score: 0,
-                                            uses_private_api: false,
+                                            uses_private_api: decl_entry.is_private,
                                             logical_root: root,
                                         };
                                         if bloodhound.upsert(decl, HoundLimits::default()).is_ok() {
@@ -364,50 +382,66 @@ impl McpSession {
                                         }
                                     }
                                     let payload = format!(
-                                        "{{\"accepted\":true,\"resultLogicalRoot\":{},\"declarationsIndexed\":{indexed}}}",
-                                        json_string(&exec.batch.result_logical_root.0.to_hex()),
+                                        "{{\"accepted\":true,\"module\":{},\"seed\":{},\"importPosture\":{},\"prelude\":{},\"baseLogicalRoot\":{},\"resultLogicalRoot\":{},\"declarationsIndexed\":{indexed}}}",
+                                        json_string(&view.identity.module_name.to_display_string()),
+                                        json_string(view.seed_label()),
+                                        json_string(view.posture_label()),
+                                        view.prelude,
+                                        json_string(&view.imported_logical_root.0.to_hex()),
+                                        json_string(&view.logical_root.0.to_hex()),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
                                         resources,
                                         receipt_digest: Some(root),
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: Some(root),
                                     })
                                 }
-                                Ok(Outcome::Inconclusive(inc)) => {
+                                Err(err) if err.is_cancelled() || !still_wanted() => {
+                                    Err(fln_mcp::McpInconclusive::Cancelled.into())
+                                }
+                                Err(err) if err.diagnostic_class == "resource" => {
+                                    Err(fln_mcp::McpInconclusive::BudgetExceeded.into())
+                                }
+                                Err(err) if err.diagnostic_class == "inconclusive" => {
                                     let payload = format!(
                                         "{{\"accepted\":false,\"outcome\":\"inconclusive\",\"detail\":{}}}",
-                                        json_string(&format!("{inc:?}")),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
-                                Ok(Outcome::InternalFault(fault)) => {
+                                Err(err) if err.diagnostic_class == "internal-fault" => {
                                     let payload = format!(
                                         "{{\"accepted\":false,\"outcome\":\"internal-fault\",\"detail\":{}}}",
-                                        json_string(&format!("{fault:?}")),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
                                 Err(err) => {
                                     let payload = format!(
-                                        "{{\"accepted\":false,\"outcome\":\"rejected\",\"detail\":{}}}",
-                                        json_string(&err.to_string()),
+                                        "{{\"accepted\":false,\"outcome\":\"rejected\",\"diagnosticClass\":{},\"detail\":{}}}",
+                                        json_string(err.diagnostic_class),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
                             }
@@ -517,6 +551,7 @@ impl McpSession {
                                 resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(snap_id),
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -547,6 +582,32 @@ impl McpSession {
                             .to_owned(),
                     ),
                 };
+                let export_digest = match args.get("export_digest") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_fork_snapshot `export_digest` must be a boolean".to_owned(),
+                        )
+                    })?,
+                };
+                let export_only = match args.get("export_only") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_fork_snapshot `export_only` must be a boolean".to_owned(),
+                        )
+                    })?,
+                };
+                if export_only && tag.is_some() {
+                    return Err((
+                        -32602,
+                        "fln_fork_snapshot `export_only` cannot be combined with `tag`".to_owned(),
+                    ));
+                }
+                let args_digest =
+                    fork_args_digest(parent_id, tag.as_deref(), export_digest, export_only);
                 let req = ToolRequest {
                     tool: McpTool::ApplyTactic,
                     idempotency_key,
@@ -554,46 +615,133 @@ impl McpSession {
                     snapshot_id: Some(parent_id),
                 };
                 let budget = req.budget;
+                let max_bytes = self.config.max_bytes;
                 let env_root = self.current_env_root;
                 let snapshots = &mut self.snapshots;
                 let res = self
                     .dispatcher
-                    .dispatch_tool(
+                    .dispatch_tool_idempotent(
                         &self.session_token,
                         &req,
                         env_root,
+                        args_digest,
                         ConsensusPolicy::Standard,
                         |_cap| {
-                            let resources = ResourceFacts {
+                            let started = Instant::now();
+                            let export_limits = McpLimits {
+                                max_bytes,
+                                ..McpLimits::default()
+                            };
+                            if export_only {
+                                commit_gate(
+                                    budget,
+                                    ResourceFacts {
+                                        wall_ms: 0,
+                                        memory_bytes: 0,
+                                        heartbeats: 1,
+                                    },
+                                    still_wanted,
+                                )?;
+                                let exported = snapshots.export_snapshot(parent_id, export_limits)?;
+                                let handle = snapshots
+                                    .get_live(parent_id)?;
+                                let lineage = snapshots.lineage(parent_id)?;
+                                let first_tag = handle
+                                    .goal_view(0)
+                                    .and_then(|(g, _)| g.tag.map(str::to_owned));
+                                let resources = ResourceFacts {
+                                    wall_ms: started.elapsed().as_millis() as u64,
+                                    memory_bytes: exported.bytes.len() as u64,
+                                    heartbeats: 1,
+                                };
+                                commit_gate(budget, resources, still_wanted)?;
+                                let parent_json = handle
+                                    .parent_snapshot_id()
+                                    .map_or_else(|| "null".to_owned(), |p| p.to_string());
+                                let tag_json = first_tag
+                                    .as_deref()
+                                    .map_or_else(|| "null".to_owned(), json_string);
+                                let lineage_json: Vec<String> =
+                                    lineage.iter().map(ToString::to_string).collect();
+                                let payload = format!(
+                                    "{{\"parentSnapshotId\":{parent_json},\"snapshotId\":{parent_id},\"journalPosition\":{},\"goalCount\":{},\"firstGoalTag\":{tag_json},\"lineage\":[{}],\"exported\":true,\"encodedBytes\":{},\"contentSha256\":{},\"exportWork\":{}}}",
+                                    handle.journal_position(),
+                                    handle.goal_count(),
+                                    lineage_json.join(","),
+                                    exported.bytes.len(),
+                                    json_string(&hex32(&exported.content_hash)),
+                                    format_snapshot_work(&exported.work),
+                                );
+                                return Ok(HandlerOutput {
+                                    payload,
+                                    resources,
+                                    receipt_digest: None,
+                                    resulting_snapshot_id: Some(parent_id),
+                                    resulting_env_root: None,
+                                });
+                            }
+
+                            let pre_resources = ResourceFacts {
                                 wall_ms: 0,
                                 memory_bytes: 0,
                                 heartbeats: 1,
                             };
                             // The fork stores a snapshot and spends an id, so it commits only
                             // an answer that will be delivered.
-                            commit_gate(budget, resources, still_wanted)?;
-                            let child_id = snapshots.fork(parent_id, |env| {
-                                env.snapshot.journal_position =
-                                    env.snapshot.journal_position.saturating_add(1);
-                                if let (Some(t), Some(first)) =
-                                    (&tag, env.snapshot.goals.first_mut())
-                                {
-                                    first.tag = Some(t.clone());
+                            commit_gate(budget, pre_resources, still_wanted)?;
+                            let receipt = snapshots.fork_delta(
+                                parent_id,
+                                SnapshotDelta::AdvanceJournalAndTagFirst { delta: 1, tag },
+                            )?;
+                            let child_id = receipt.snapshot_id;
+                            let (exported_json, resources) = if export_digest {
+                                let exported = match snapshots.export_snapshot(child_id, export_limits) {
+                                    Ok(exp) => exp,
+                                    Err(err) => {
+                                        let _ = snapshots.prune_subtree(child_id);
+                                        return Err(err);
+                                    }
+                                };
+                                let export_resources = ResourceFacts {
+                                    wall_ms: started.elapsed().as_millis() as u64,
+                                    memory_bytes: exported.bytes.len() as u64,
+                                    heartbeats: 1,
+                                };
+                                if let Err(err) = commit_gate(budget, export_resources, still_wanted) {
+                                    let _ = snapshots.prune_subtree(child_id);
+                                    return Err(err);
                                 }
-                            })?;
-                            let hash_hex = snapshots
-                                .get(child_id)
-                                .map(|s| hex32(&s.content_hash))
-                                .unwrap_or_default();
+                                (
+                                    format!(
+                                        ",\"exported\":true,\"encodedBytes\":{},\"contentSha256\":{},\"exportWork\":{}",
+                                        exported.bytes.len(),
+                                        json_string(&hex32(&exported.content_hash)),
+                                        format_snapshot_work(&exported.work),
+                                    ),
+                                    export_resources,
+                                )
+                            } else {
+                                (
+                                    ",\"exported\":false,\"contentSha256\":null".to_owned(),
+                                    ResourceFacts {
+                                        wall_ms: started.elapsed().as_millis() as u64,
+                                        memory_bytes: 0,
+                                        heartbeats: 1,
+                                    },
+                                )
+                            };
                             let payload = format!(
-                                "{{\"parentSnapshotId\":{parent_id},\"snapshotId\":{child_id},\"contentSha256\":{}}}",
-                                json_string(&hash_hex),
+                                "{{\"parentSnapshotId\":{parent_id},\"snapshotId\":{child_id},\"journalPosition\":{},\"goalCount\":{},\"forkWork\":{}{exported_json}}}",
+                                receipt.journal_position,
+                                receipt.goal_count,
+                                format_snapshot_work(&receipt.work),
                             );
                             Ok(HandlerOutput {
                                 payload,
                                 resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(child_id),
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -709,6 +857,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -780,6 +929,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -849,6 +999,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -1000,6 +1151,44 @@ fn hex32(bytes: &[u8; 32]) -> String {
     out
 }
 
+fn fork_args_digest(
+    parent_id: u64,
+    tag: Option<&str>,
+    export_digest: bool,
+    export_only: bool,
+) -> [u8; 32] {
+    let mut hasher = fln_hash::domain::DomainHasher::new(fln_hash::domain::Domain::LogicalRoot);
+    hasher.update(b"fln.mcp.fork-args/1\0");
+    hasher.update(&parent_id.to_le_bytes());
+    match tag {
+        Some(t) => {
+            hasher.update(&[1]);
+            hasher.update(&(t.len() as u64).to_le_bytes());
+            hasher.update(t.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    hasher.update(&[u8::from(export_digest), u8::from(export_only)]);
+    hasher.finalize().0
+}
+
+fn format_snapshot_work(work: &SnapshotWork) -> String {
+    format!(
+        "{{\"nodesVisited\":{},\"goalsCopied\":{},\"hypothesesCopied\":{},\"mvarsCopied\":{},\"nodesAllocated\":{},\"compactions\":{},\"encodedBytes\":{},\"hashCalls\":{},\"indexOps\":{}}}",
+        work.nodes_visited,
+        work.goals_copied,
+        work.hypotheses_copied,
+        work.mvars_copied,
+        work.nodes_allocated,
+        work.compactions,
+        work.encoded_bytes,
+        work.hash_calls,
+        work.index_ops,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // fastmcp tool adapter
 // ---------------------------------------------------------------------------
@@ -1045,13 +1234,16 @@ const ENVOY_TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "fln_fork_snapshot",
-        description: "O(1) fork a stored ProofStateSnapshot in Envoy SnapshotStore.",
+        description: "O(1) structurally shared fork of a stored ProofStateSnapshot in Envoy SnapshotStore; optionally performs explicit measured FLNSNP01 export.",
         input_schema: || {
             json!({
                 "type": "object",
                 "properties": {
-                    "snapshot_id": {"type": "integer", "description": "The snapshot to fork."},
-                    "tag": {"type": "string", "description": "Optional tag for the fork's first goal."}
+                    "snapshot_id": {"type": "integer", "description": "The snapshot to fork (or export when export_only is true)."},
+                    "tag": {"type": "string", "description": "Optional tag for the fork's first goal."},
+                    "export_digest": {"type": "boolean", "description": "Optional (default false): materialize canonical FLNSNP01 bytes and return contentSha256 as measured export work."},
+                    "export_only": {"type": "boolean", "description": "Optional (default false): export the existing snapshot_id without creating a new fork."},
+                    "idempotency_key": {"type": "string", "description": "Optional idempotency key: identical retries replay without allocating a new snapshot."}
                 },
                 "required": ["snapshot_id"]
             })
@@ -1199,6 +1391,18 @@ impl ToolHandler for EnvoyTool {
             ProtocolError::internal_error(format!("an Envoy result did not encode: {error}"))
         })?;
         Ok(CompleteResult::new(payload, ResultMeta::empty()))
+    }
+}
+
+/// Adapter bridging MCP's `still_wanted` cancellation predicate into
+/// `fln::CancellationProbe` so module checking halts mid-flight when cancelled.
+struct McpCancellationProbe<'a> {
+    still_wanted: &'a dyn Fn() -> bool,
+}
+
+impl fln::CancellationProbe for McpCancellationProbe<'_> {
+    fn is_cancelled(&self) -> bool {
+        !(self.still_wanted)()
     }
 }
 
@@ -1626,5 +1830,237 @@ mod tests {
             matches!(&refused, Err((-32003, msg)) if msg.contains("byte limit")),
             "{refused:?}"
         );
+    }
+
+    /// `fln_check_source` on a real `prelude` module populates `provenance.envRoot` with the
+    /// admitted root (matching `data.resultLogicalRoot` and `provenance.receiptDigest`, never
+    /// zero), and a subsequent invalid, cancelled, over-budget, or capability-limited check leaves
+    /// the last verified index, snapshot, and session root untouched.
+    #[test]
+    fn check_source_updates_provenance_env_root_and_failed_controls_preserve_verified_state() {
+        let base_src = concat!(
+            "prelude\n",
+            "def Proofs.identity (A : Type) (a : A) : A := a\n",
+            "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
+        );
+        let mut session = McpSession::new(McpServerConfig {
+            max_bytes: 256,
+            ..McpServerConfig::default()
+        });
+
+        // 1. Accepted check populates provenance.envRoot == data.resultLogicalRoot == receiptDigest.
+        let mut ok_args = Map::new();
+        ok_args.insert("source".to_owned(), json!(base_src));
+        let ok_raw = session
+            .handle_tool_call("fln_check_source", &ok_args, &|| true)
+            .expect("accept prelude fixture");
+        let ok: Value = serde_json::from_str(&ok_raw).expect("valid json");
+        let expected_root = ok["data"]["resultLogicalRoot"]
+            .as_str()
+            .expect("resultLogicalRoot")
+            .to_owned();
+        assert_eq!(ok["grade"], "verified", "{ok}");
+        assert_eq!(ok["data"]["accepted"], true, "{ok}");
+        assert_eq!(ok["data"]["module"], "__mcp", "{ok}");
+        assert_eq!(ok["data"]["seed"], "empty", "{ok}");
+        assert_eq!(ok["data"]["importPosture"], "reuse-verified", "{ok}");
+        assert_eq!(ok["data"]["prelude"], true, "{ok}");
+        assert_eq!(ok["data"]["declarationsIndexed"], 2, "{ok}");
+        assert_ne!(expected_root, "0".repeat(64), "{ok}");
+        assert_eq!(ok["provenance"]["envRoot"], expected_root, "{ok}");
+        assert_eq!(ok["provenance"]["receiptDigest"], expected_root, "{ok}");
+        let verified_root_bytes = session.current_env_root;
+        assert_eq!(hex32(&verified_root_bytes), expected_root);
+
+        // Store a verified-root snapshot so we can prove failed checks leave snapshots untouched.
+        let mut goal_args = Map::new();
+        goal_args.insert(
+            "source".to_owned(),
+            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+        );
+        let goal_raw = session
+            .handle_tool_call("fln_goal_state", &goal_args, &|| true)
+            .expect("goal state");
+        let goal: Value = serde_json::from_str(&goal_raw).expect("goal json");
+        assert_eq!(goal["data"]["snapshotId"], 1);
+        assert_eq!(goal["provenance"]["envRoot"], expected_root);
+        let snap_count_before = session.snapshots.len();
+        let snap_hash_before = session
+            .snapshots
+            .export_snapshot(1, McpLimits::default())
+            .expect("export snapshot 1")
+            .content_hash;
+
+        // 2. Invalid proof: provisional, accepted=false, provenance.envRoot stays verified_root.
+        let mut invalid_args = Map::new();
+        invalid_args.insert(
+            "source".to_owned(),
+            json!("prelude\ntheorem bad (P : Prop) (Q : Prop) (h : P) : Q := h\n"),
+        );
+        let invalid_raw = session
+            .handle_tool_call("fln_check_source", &invalid_args, &|| true)
+            .expect("invalid proof returns provisional robot result");
+        let invalid: Value = serde_json::from_str(&invalid_raw).expect("invalid json");
+        assert_eq!(invalid["grade"], "provisional", "{invalid}");
+        assert_eq!(invalid["data"]["accepted"], false, "{invalid}");
+        assert_eq!(invalid["provenance"]["envRoot"], expected_root, "{invalid}");
+        assert!(
+            invalid["provenance"]["receiptDigest"].is_null(),
+            "{invalid}"
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 3. Cancelled check: -32003, leaves index/snapshot/root untouched.
+        let mut cancelled_args = Map::new();
+        cancelled_args.insert(
+            "source".to_owned(),
+            json!("prelude\ndef cancelledDecl (P : Prop) (h : P) : P := h\n"),
+        );
+        assert_eq!(
+            session.handle_tool_call("fln_check_source", &cancelled_args, &|| false),
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 4. Budget-limited check (> max_bytes): -32003, leaves index/snapshot/root untouched.
+        let mut big_args = Map::new();
+        big_args.insert(
+            "source".to_owned(),
+            json!(format!(
+                "prelude\n-- {}\ndef overBudget (P : Prop) (h : P) : P := h\n",
+                "x".repeat(300)
+            )),
+        );
+        assert_eq!(
+            session.handle_tool_call("fln_check_source", &big_args, &|| true),
+            Err((
+                -32003,
+                "envoy operation inconclusive: tool budget exceeded".to_owned()
+            ))
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 5. Capability-limited check: attenuate session token to allow ONLY `verified_root_bytes`,
+        //    so advancing to a different valid module's root is refused (-32001) BEFORE mutating
+        //    session state.
+        let secret = MacaroonSecret::from_bytes(*b"fln-envoy-session-macaroon-key01");
+        let restricted_scope = CapabilityScope {
+            allowed_env_roots: Some(std::collections::BTreeSet::from([verified_root_bytes])),
+            ..CapabilityScope::default()
+        };
+        session.session_token =
+            CapabilityToken::mint(&secret, "restricted-session", restricted_scope);
+        let mut cap_args = Map::new();
+        cap_args.insert(
+            "source".to_owned(),
+            json!("prelude\ndef forbiddenNewRoot (P : Prop) (h : P) : P := h\n"),
+        );
+        let cap_refused = session.handle_tool_call("fln_check_source", &cap_args, &|| true);
+        assert!(
+            matches!(&cap_refused, Err((-32001, msg)) if msg.contains("capability scope")),
+            "{cap_refused:?}"
+        );
+
+        // Final verification: index, snapshot, and session root are all intact.
+        assert_eq!(session.current_env_root, verified_root_bytes);
+        assert_eq!(session.snapshots.len(), snap_count_before);
+        assert_eq!(
+            session
+                .snapshots
+                .export_snapshot(1, McpLimits::default())
+                .expect("export snapshot 1")
+                .content_hash,
+            snap_hash_before
+        );
+        assert_eq!(
+            indexed_names(&mut session, "identity"),
+            vec!["Proofs.identity"]
+        );
+        assert!(indexed_names(&mut session, "forbiddenNewRoot").is_empty());
+        assert!(indexed_names(&mut session, "cancelledDecl").is_empty());
+    }
+
+    /// Live `fln_fork_snapshot` performs zero encoding/hashing by default, replays
+    /// idempotently on exact retry, refuses mismatched idempotency keys, refuses
+    /// unauthorized/expired capabilities without creating a child, and exposes
+    /// explicit measured `FLNSNP01` export separately via `export_digest`/`export_only`.
+    #[test]
+    fn fork_snapshot_live_work_idempotency_capability_and_measured_export() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut goal = Map::new();
+        goal.insert(
+            "source".to_owned(),
+            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+        );
+        session
+            .handle_tool_call("fln_goal_state", &goal, &|| true)
+            .expect("goal state");
+        assert_eq!(session.snapshots.len(), 1);
+
+        // 1. Default live fork: O(1) bounded work, zero FLNSNP01 encoding, contentSha256 is null.
+        let mut fork_args = Map::new();
+        fork_args.insert("snapshot_id".to_owned(), json!(1));
+        fork_args.insert("tag".to_owned(), json!("branch-live"));
+        fork_args.insert("idempotency_key".to_owned(), json!("fork-k1"));
+        let first_raw = session
+            .handle_tool_call("fln_fork_snapshot", &fork_args, &|| true)
+            .expect("live fork");
+        let first: Value = serde_json::from_str(&first_raw).expect("fork json");
+        assert_eq!(first["data"]["snapshotId"], 2, "{first}");
+        assert_eq!(first["data"]["exported"], false, "{first}");
+        assert!(first["data"]["contentSha256"].is_null(), "{first}");
+        assert_eq!(first["data"]["forkWork"]["encodedBytes"], 0, "{first}");
+        assert_eq!(first["data"]["forkWork"]["hashCalls"], 0, "{first}");
+        assert_eq!(first["data"]["forkWork"]["goalsCopied"], 0, "{first}");
+        assert_eq!(first["provenance"]["replayedFromIdempotency"], false);
+        assert_eq!(session.snapshots.len(), 2);
+
+        // 2. Exact idempotent retry replays cached response without allocating snapshot 3.
+        let replay_raw = session
+            .handle_tool_call("fln_fork_snapshot", &fork_args, &|| true)
+            .expect("idempotent replay");
+        let replay: Value = serde_json::from_str(&replay_raw).expect("replay json");
+        assert_eq!(replay["provenance"]["replayedFromIdempotency"], true);
+        assert_eq!(replay["data"], first["data"]);
+        assert_eq!(session.snapshots.len(), 2);
+
+        // 3. Reusing the same idempotency_key with a different tag fails closed (-32602).
+        let mut mismatch_args = fork_args.clone();
+        mismatch_args.insert("tag".to_owned(), json!("branch-other"));
+        let mismatch = session.handle_tool_call("fln_fork_snapshot", &mismatch_args, &|| true);
+        assert!(
+            matches!(&mismatch, Err((-32602, msg)) if msg.contains("idempotency")),
+            "{mismatch:?}"
+        );
+        assert_eq!(session.snapshots.len(), 2);
+
+        // 4. Explicit measured export of existing snapshot (`export_only: true`) creates no child.
+        let mut exp_args = Map::new();
+        exp_args.insert("snapshot_id".to_owned(), json!(2));
+        exp_args.insert("export_only".to_owned(), json!(true));
+        let exp_raw = session
+            .handle_tool_call("fln_fork_snapshot", &exp_args, &|| true)
+            .expect("export_only");
+        let exp: Value = serde_json::from_str(&exp_raw).expect("exp json");
+        assert_eq!(exp["data"]["snapshotId"], 2, "{exp}");
+        assert_eq!(exp["data"]["exported"], true, "{exp}");
+        assert_eq!(exp["data"]["lineage"], json!([1, 2]), "{exp}");
+        assert!(exp["data"]["encodedBytes"].as_u64().unwrap() > 64, "{exp}");
+        assert_eq!(exp["data"]["exportWork"]["hashCalls"], 2, "{exp}");
+        assert_eq!(session.snapshots.len(), 2);
+
+        // 5. Denied capability creates NO retrievable child.
+        let secret = MacaroonSecret::from_bytes(*b"fln-envoy-session-macaroon-key01");
+        let no_fork_scope = CapabilityScope {
+            allowed_tools: std::collections::BTreeSet::from([McpTool::SearchLemmas]),
+            ..CapabilityScope::default()
+        };
+        session.session_token = CapabilityToken::mint(&secret, "denied-fork", no_fork_scope);
+        let mut denied_args = Map::new();
+        denied_args.insert("snapshot_id".to_owned(), json!(1));
+        let denied = session.handle_tool_call("fln_fork_snapshot", &denied_args, &|| true);
+        assert!(matches!(&denied, Err((-32001, _))), "{denied:?}");
+        assert_eq!(session.snapshots.len(), 2);
+        assert!(session.snapshots.get(3).is_none());
     }
 }

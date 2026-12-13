@@ -38,6 +38,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
             }));
         }
@@ -200,6 +201,7 @@ impl Engine {
             admissions: public_admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         };
         Ok(Outcome::Complete(PublicAuxiliaries { public, private }))
@@ -223,8 +225,28 @@ impl Engine {
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
-        let auxiliaries = match self.admit_public_auxiliaries(
-            public,
+        let private_matchers = if candidate.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&candidate.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let public_matchers = if candidate.matchers.is_empty() {
+            None
+        } else {
+            match public.admit_matchers(&candidate.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let private_after_matchers = private_matchers.as_ref().map_or(self, |b| &b.engine);
+        let public_after_matchers = public_matchers.as_ref().map_or(public, |b| &b.engine);
+        let auxiliaries = match private_after_matchers.admit_public_auxiliaries(
+            public_after_matchers,
             &candidate.auxiliary_declarations,
             &candidate.auxiliary_visibility,
             false,
@@ -286,11 +308,93 @@ impl Engine {
             };
         // PublicWorld replays the owner's metadata after both successors have
         // succeeded. Reapplying it here would duplicate instance/simp histories.
+        let public = prepend_auxiliaries(public, auxiliaries.public);
+        let public = match public_matchers {
+            Some(matched) => prepend_auxiliaries(public, matched),
+            None => public,
+        };
+        let private = prepend_auxiliaries(private, auxiliaries.private);
+        let private = match private_matchers {
+            Some(matched) => prepend_auxiliaries(private, matched),
+            None => private,
+        };
         Ok(Outcome::Complete(PublicSourceAdmission {
-            public: prepend_auxiliaries(public, auxiliaries.public),
-            private_implementation: Some(prepend_auxiliaries(private, auxiliaries.private)),
+            public,
+            private_implementation: Some(private),
             metadata_complete: false,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_hidden_public_ordinary_group(
+        &self,
+        public: &Engine,
+        members: &[fln_syntax::tree::Syntax],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
+        let worlds = fln_elab::source::TheoremWorlds {
+            public: public.environment(),
+            private: self.environment(),
+            public_scope,
+            private_scope,
+        };
+        let group =
+            match elaboration_outcome(fln_elab::source::partial::elaborate_ordinary_group_public(
+                members,
+                &worlds,
+                limits.kernel,
+            ))? {
+                Outcome::Complete(group) => group,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        let private_implementation =
+            match self.admit_partial_result(&group.private, options, limits)? {
+                Outcome::Complete(checked) => checked,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        let exported: std::collections::BTreeSet<&Name> = group.exported_names.iter().collect();
+        let mut interfaces = Vec::with_capacity(group.exported_names.len());
+        for admitted in &private_implementation.admissions {
+            match &admitted.declaration {
+                Declaration::Defn(definition)
+                    if definition.safety == DefinitionSafety::Safe
+                        && exported.contains(&definition.base.name) =>
+                {
+                    interfaces.push(Declaration::Axiom(AxiomVal {
+                        base: definition.base.clone(),
+                        is_unsafe: false,
+                    }));
+                }
+                Declaration::Thm(theorem) if exported.contains(&theorem.base.name) => {
+                    interfaces.push(Declaration::Axiom(AxiomVal {
+                        base: theorem.base.clone(),
+                        is_unsafe: false,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        if interfaces.len() != group.exported_names.len() {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a hidden public ordinary mutual group must retain every exported member",
+            });
+        }
+        Ok(
+            match public.admit_declarations(&interfaces, options, limits)? {
+                Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
+                    public,
+                    private_implementation: Some(private_implementation),
+                    metadata_complete: true,
+                }),
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -367,6 +471,9 @@ impl Engine {
                     auxiliary_declarations: Vec::new(),
                     auxiliary_visibility: Default::default(),
                     equation_info: None,
+                    matchers: Vec::new(),
+                    compiled_value: None,
+                    compiled_sunfold: None,
                     local_functions: Vec::new(),
                     irreducible: false,
                     noncomputable,
@@ -460,6 +567,9 @@ impl Engine {
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
+        // The module system's matchers are private unless exposed (`mkMatcherAuxDefinition`);
+        // a hidden body keeps this engine's compiled `match`.
+        let candidate = candidate.without_matchers();
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
             &candidate.auxiliary_declarations,

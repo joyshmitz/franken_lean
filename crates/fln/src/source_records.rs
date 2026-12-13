@@ -153,6 +153,55 @@ pub(crate) fn elaboration_outcome<T>(
     }
 }
 
+/// The group admissions record no compiler or tactic-table attributes. Refuse
+/// unsupported member attributes here rather than silently dropping them.
+fn reject_unsupported_mutual_attributes(
+    members: &[fln_syntax::tree::Syntax],
+) -> Result<(), EngineExecutionError> {
+    for member in members {
+        if !fln_elab::source::scope::simp::named::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "named simp registration on a member of a mutual declaration",
+            });
+        }
+        if !fln_elab::source::scope::symm::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "symmetry registration on a member of a mutual declaration",
+            });
+        }
+        if !fln_elab::source::scope::eliminators::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "eliminator registration on a member of a mutual declaration",
+            });
+        }
+        if fln_elab::source::scope::simp::macro_inline_requested(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+        {
+            return Err(EngineExecutionError::Frontend(
+                DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a `macro_inline` attribute on a non-recursive definition",
+                    },
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Register the seed's explicitly declared structures, including its generated
     /// numeric and coercion dictionaries. The normal structure journal checks
@@ -473,41 +522,7 @@ impl Engine {
                 return self.admit_existing_deriving(&request, None, options, limits);
             }
             ScopedCommandSyntax::Mutual(members) => {
-                // The group admissions below record no compiler attribute. The pin refuses
-                // `[macro_inline]` on a member of a recursive group (`isValidMacroInline`);
-                // refuse it on any member here rather than drop it.
-                for member in &members {
-                    if !fln_elab::source::scope::simp::named::registrations(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                        .is_empty()
-                    {
-                        return Err(EngineExecutionError::NotImplemented {
-                            feature: "named simp registration on a member of a mutual declaration",
-                        });
-                    }
-                    if !fln_elab::source::scope::symm::registrations(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                        .is_empty()
-                    {
-                        return Err(EngineExecutionError::NotImplemented {
-                            feature: "symmetry registration on a member of a mutual declaration",
-                        });
-                    }
-                    if fln_elab::source::scope::simp::macro_inline_requested(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                    {
-                        return Err(EngineExecutionError::Frontend(
-                            DefinitionFrontendError::Elaborate(
-                                fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-                                    expected: "a `macro_inline` attribute on a non-recursive definition",
-                                },
-                            ),
-                        ));
-                    }
-                }
+                reject_unsupported_mutual_attributes(&members)?;
                 if members.iter().any(|member| {
                     fln_elab::source::partial::is_partial(member)
                         || fln_elab::source::partial::is_unsafe_definition(member)
@@ -560,6 +575,7 @@ impl Engine {
                                 admissions: Vec::new(),
                                 local_instance: None,
                                 local_symm: Vec::new(),
+                                local_custom_eliminators: Vec::new(),
                                 local_named_simp: Vec::new(),
                             })
                         }
@@ -690,6 +706,22 @@ impl Engine {
                     },
                 );
             }
+            ScopedCommandSyntax::Mutual(members)
+                if members
+                    .iter()
+                    .all(fln_elab::source::partial::is_ordinary_group_member)
+                    && !public_scope.expose_definitions =>
+            {
+                reject_unsupported_mutual_attributes(&members)?;
+                return self.admit_hidden_public_ordinary_group(
+                    public,
+                    &members,
+                    options,
+                    limits,
+                    public_scope,
+                    private_scope,
+                );
+            }
             ScopedCommandSyntax::Definition(parsed)
                 if fln_elab::source::is_definition_body(parsed.syntax())
                     && !public_scope
@@ -760,6 +792,9 @@ impl Engine {
                             auxiliary_declarations: instance.auxiliary_declarations,
                             auxiliary_visibility: instance.auxiliary_visibility,
                             equation_info: None,
+                            matchers: Vec::new(),
+                            compiled_value: None,
+                            compiled_sunfold: None,
                             local_functions: instance.local_functions,
                             irreducible: false,
                             noncomputable: instance.noncomputable,
@@ -1147,6 +1182,9 @@ impl Engine {
         let symm = fln_elab::source::scope::symm::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let noncomputable = fln_elab::source::noncomputable_registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1347,6 +1385,26 @@ impl Engine {
                     batch.local_symm = local;
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
+                if !eliminators.is_empty() {
+                    let [admitted] = batch.admissions.as_slice() else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "eliminator metadata requires one checked declaration",
+                        });
+                    };
+                    let (environment, local) = match tag_eliminators(
+                        &batch.engine,
+                        &admitted.declaration,
+                        scope,
+                        &eliminators,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.engine.environment = environment;
+                    batch.local_custom_eliminators = local;
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                }
                 if let Some(declared) = batch
                     .admissions
                     .first()
@@ -1397,16 +1455,32 @@ impl Engine {
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let matched = if elaborated.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&elaborated.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let after_matchers = matched.as_ref().map_or(self, |batch| &batch.engine);
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match self.admit_declarations(&elaborated.auxiliary_declarations, options, limits)? {
+            match after_matchers.admit_declarations(
+                &elaborated.auxiliary_declarations,
+                options,
+                limits,
+            )? {
                 Outcome::Complete(batch) => Some(batch),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         };
-        let predecessor = auxiliaries.as_ref().map_or(self, |batch| &batch.engine);
+        let predecessor = auxiliaries
+            .as_ref()
+            .map_or(after_matchers, |batch| &batch.engine);
         let result = predecessor.admit_scoped_candidate(
             syntax,
             elaborated.declaration,
@@ -1422,6 +1496,10 @@ impl Engine {
             if let Some(auxiliaries) = auxiliaries {
                 batch.base_logical_root = auxiliaries.base_logical_root;
                 batch.admissions.splice(0..0, auxiliaries.admissions);
+            }
+            if let Some(matched) = matched {
+                batch.base_logical_root = matched.base_logical_root;
+                batch.admissions.splice(0..0, matched.admissions);
             }
             batch
         }))
@@ -1611,6 +1689,15 @@ impl Engine {
                     feature: "symmetry registration on a partial declaration",
                 });
             }
+            if !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "eliminator registration on a partial declaration",
+                });
+            }
             let declarations = match elaboration_outcome(fln_elab::source::partial::elaborate(
                 parsed.syntax(),
                 self.environment(),
@@ -1683,6 +1770,13 @@ impl Engine {
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
+                || fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .iter()
+                    .any(|request| {
+                        request.kind == fln_elab::source::scope::eliminators::Kind::Local
+                    })
                 || fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
@@ -1808,6 +1902,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
             },
             (&request.handlers, &request.targets),
@@ -2393,6 +2488,35 @@ pub(crate) fn tag_symm(
         .map(|_| lemma.clone())
         .collect();
     Ok(Outcome::Complete((environment, local)))
+}
+
+/// Validate and register inline `cases_eliminator`, `induction_eliminator` and
+/// `elab_as_elim` attributes on a newly admitted declaration. Local custom
+/// eliminators stay in the source receipt and never enter module exports.
+pub(crate) fn tag_eliminators(
+    engine: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    requests: &[fln_elab::source::scope::eliminators::Request],
+) -> Result<
+    Outcome<(
+        Environment,
+        Vec<fln_elab::custom_eliminators::CustomEliminator>,
+    )>,
+    EngineExecutionError,
+> {
+    use fln_elab::source::scope::eliminators;
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "eliminator metadata requires one checked constant",
+    })?;
+    let mut scope = scope.clone();
+    elaboration_outcome(eliminators::apply(
+        engine.environment(),
+        &mut scope,
+        name,
+        requests,
+        false,
+    ))
 }
 
 #[cfg(test)]

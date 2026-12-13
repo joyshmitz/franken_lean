@@ -42,6 +42,7 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::computed_fields::tags::supports(descriptor)
         || fln_elab::match_pattern::supports(descriptor)
         || fln_elab::symm::supports(descriptor)
+        || fln_elab::custom_eliminators::supports(descriptor)
         || fln_elab::grind_patterns::supports(descriptor)
         || fln_elab::eliminator_tags::supports(
             fln_elab::eliminator_tags::TagKind::ElabAsElim,
@@ -57,12 +58,14 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::source::scope::simp::defeq::supports(descriptor)
         || fln_elab::source::scope::simp::equations::supports(descriptor)
         || fln_elab::reducibility::export::supports(descriptor)
+        || fln_elab::csimp::supports(descriptor)
         || fln_elab::macro_inline::supports(descriptor)
         || fln_elab::deprecations::supports(descriptor)
         || fln_elab::implemented_by::supports(descriptor)
         || fln_elab::externs::supports(descriptor)
         || fln_elab::records::imported::export::supports(descriptor)
         || fln_elab::source::equation_theorems::journal::supports(descriptor)
+        || fln_elab::source::matcher::journal::supports(descriptor)
 }
 
 impl Export {

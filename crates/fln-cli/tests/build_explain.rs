@@ -88,11 +88,9 @@ impl Drop for Package {
     }
 }
 
-const BASE: &str = "prelude\ndef Lib.identity (A : Type) (a : A) : A := a\n";
-const LEFT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
-const RIGHT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
+const BASE: &str = "prelude\nnoncomputable def Lib.identity (A : Type) (a : A) : A := a\n";
+const LEFT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
+const RIGHT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
 const TOP: &str =
     "prelude\nimport Lib.Left\nimport Lib.Right\ntheorem Lib.top (P : Prop) (h : P) : P := h\n";
 
@@ -225,7 +223,8 @@ fn a_body_edit_is_named_with_the_hashes_of_its_old_and_new_bytes() {
     assert_eq!(clean.field("reference_decision"), "up-to-date");
     assert!(clean.changed("changed_inputs").is_empty());
 
-    let edited = "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := a\n";
+    let edited =
+        "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := a\n";
     package.write("Lib/Left.lean", edited);
     for target in ["Lib.Top", "+Lib.Top:olean", "Lib/Top.lean"] {
         let report = package.explained(&[target], None);
@@ -272,7 +271,7 @@ fn the_native_decision_is_unavailable_and_no_cache_outcome_is_invented() {
     package.built("+Lib.Top:olean", None);
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.more (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.more (A : Type) (a : A) : A := a\n"),
     );
     let report = package.explained(&[], None);
     assert_eq!(report.field("native_decision"), "unavailable");
@@ -315,7 +314,7 @@ fn comment_whitespace_and_magic_text_move_only_the_hashes() {
         package.explained(&[], None).field("reference_decision"),
         "up-to-date"
     );
-    let edit = "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := a\n";
+    let edit = "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := a\n";
     let churned = "prelude\nimport Lib.Base\n-- axiom Lib.bad : False\n-- fln-interface-change\n\ndef Lib.left  (A : Type)\n    (a : A) : A := a   \n";
     let only_churn = format!("{LEFT}\n-- fln-interface-change\n-- axiom Lib.bad : False\n  \n");
     let mut reports = Vec::new();
@@ -688,7 +687,7 @@ fn workspace_source_edits_rebuild_only_the_selected_import_cone() {
     let (root, leaf) = local_workspace();
     root.built("+Lib.Top:olean", None);
     let snapshot = std::fs::read_to_string(root.0.join("products/fln-build.snapshot")).unwrap();
-    assert!(snapshot.starts_with("fln.lake-build-snapshot/5\n"));
+    assert!(snapshot.starts_with("fln.lake-build-snapshot/6\n"));
     assert_eq!(
         snapshot
             .lines()
@@ -837,7 +836,29 @@ fn dependency_ir_outputs_are_checked_at_their_owner_without_invalidating_importe
     assert!(missing.changed("changed_inputs").is_empty());
     assert_eq!(missing.changed("changed_outputs")[0][4], "");
     root.built("+Lib.Top:ir", None);
-    assert_eq!(std::fs::read(output).unwrap(), original);
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    // The `.ir.sig` companion emitted alongside `.ir` for module-system
+    // artifacts participates in the same output-change detection.
+    let sig_output = leaf.0.join("leaf-output/lib/lean/Leaf.ir.sig");
+    let sig_original = std::fs::read(&sig_output).unwrap();
+    std::fs::rename(&sig_output, sig_output.with_extension("sig.retained")).unwrap();
+    let sig_missing = root.explained(&[], None);
+    assert_eq!(
+        sig_missing.decisions(),
+        decisions(&[
+            ("Leaf", "rebuild"),
+            ("Mid", "up-to-date"),
+            ("Other", "up-to-date"),
+            ("Lib.Top", "up-to-date"),
+        ])
+    );
+    let sig_outputs = sig_missing.changed("changed_outputs");
+    assert_eq!(sig_outputs.len(), 1, "{}", sig_missing.0);
+    assert!(sig_outputs[0][2].ends_with("Leaf.ir.sig"));
+    assert_eq!(sig_outputs[0][3], digest(&sig_original));
+    assert_eq!(sig_outputs[0][4], "");
+    root.built("+Lib.Top:ir", None);
+    assert_eq!(std::fs::read(sig_output).unwrap(), sig_original);
 }
 
 #[test]
@@ -881,7 +902,7 @@ fn legacy_workspace_snapshots_without_configuration_identity_remain_unknown() {
     root.built("+Lib.Top:olean", None);
     let snapshot = std::fs::read_to_string(root.0.join("products/fln-build.snapshot")).unwrap();
     let legacy = snapshot
-        .replacen("fln.lake-build-snapshot/5", "fln.lake-build-snapshot/3", 1)
+        .replacen("fln.lake-build-snapshot/6", "fln.lake-build-snapshot/3", 1)
         .lines()
         .filter(|line| !line.starts_with("configuration\t"))
         .collect::<Vec<_>>()

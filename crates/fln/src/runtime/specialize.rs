@@ -30,6 +30,8 @@ pub(super) struct Store {
     // A direct equality function and its instance wrapper have different
     // dependency contracts. Cache each carrier/form only after its full check.
     pub(super) equality_decisions_checked: [[bool; 2]; 2],
+    // All four cells share a compiler-rule snapshot when csimp is active.
+    pub(super) equality_decision_owner: Option<Name>,
     list_recursion_checked: bool,
     nat_recursion_checked: bool,
     definitions: BTreeMap<Name, DefinitionVal>,
@@ -230,6 +232,7 @@ impl Preparation<'_> {
         self.tick()?;
         let name = &definition.base.name;
         if !(name == &super::name("_fln_runtime_char_ofNatAux")
+            || name == &super::name("_fln_runtime_char_decEq")
             || name == &super::name("_fln_runtime_string_decEq")
             || ["decEq", "decLe", "decLt"]
                 .into_iter()
@@ -591,6 +594,22 @@ impl Preparation<'_> {
         &mut self,
         definition: &DefinitionVal,
     ) -> Result<DefinitionVal, IngressError> {
+        // Proof erasure itself consults executable replacements. Bind the
+        // defining context before it runs, including on the first cache fill.
+        // Anonymous lambdas inherit the surrounding body's context.
+        if !self.environment.contains(&definition.base.name) {
+            return self.normalize_signature_in_context(definition);
+        }
+        let previous = self.csimp_owner.replace(definition.base.name.clone());
+        let result = self.normalize_signature_in_context(definition);
+        self.csimp_owner = previous;
+        result
+    }
+
+    fn normalize_signature_in_context(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<DefinitionVal, IngressError> {
         self.tick()?;
         // Both admitted ground definitions and canonical specializations have
         // a stable source identity throughout this preparation. Global
@@ -644,6 +663,24 @@ impl Preparation<'_> {
                 *binder_info,
             ));
             body = inner.clone();
+        }
+        // An older producer can return a decision that a later csimp rule
+        // redirects to that very producer. Once the body is copied into a
+        // caller, revisiting the logical head would reapply the caller's rule
+        // indefinitely. Select its checked adapter in the defining context.
+        if self.csimp.as_ref().is_some_and(|rules| !rules.is_empty())
+            && matches!(body.node(), ExprNode::Const { .. } | ExprNode::App { .. })
+        {
+            let (head, operands) = self.spine(&body)?;
+            if let ExprNode::Const { name, .. } = head.node()
+                && self
+                    .csimp
+                    .as_ref()
+                    .is_some_and(|rules| rules.get(name).is_some())
+                && let Some(decision) = self.native_natural_decision_call(&head, &operands)?
+            {
+                body = decision;
+            }
         }
         for (name, type_, info) in binders.into_iter().rev() {
             body = Expr::lam(name, type_, body, info);

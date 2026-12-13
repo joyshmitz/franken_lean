@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
-import { capital, hms, landmarkRuns, landmarks, matrix, n, reality, scorecard, stdlib, t2 } from "./data";
+import { atPin, capital, hms, landmarkRuns, landmarks, matrix, n, reality, scorecard, stdlib, t2 } from "./data";
 import { label } from "./home";
 
 const root = resolve(import.meta.dir, "..");
@@ -121,9 +121,9 @@ const TILES: [value: string, text: string][] = [
   [`${scorecard.speedup.toFixed(2)}×`, `faster than leanchecker on ${scorecard.targetsWord} landmark proofs`],
   [n(stdlib.declarations), "standard-library declarations, both checkers, 0 failures"],
   [matrix.widths.join(" · "), "threads, one answer: the same digest at every width"],
-  [n(reality.rebuildBytes), "bytes of Lean's Prelude, rebuilt identically"],
-  [`${t2.verdictsAgree} / ${t2.files}`, "source files reach Lean's own verdict"],
-  [`${((100 * reality.parserExact) / reality.parserTotal).toFixed(2)}%`, "of commands parse to Lean's exact syntax tree"],
+  [n(reality.rebuild.bytes), `bytes of Lean's Prelude, rebuilt identically${atPin(reality.rebuild.pin, "short")}`],
+  [`${t2.verdictsAgree} / ${t2.files}`, `source files reach Lean's own verdict${atPin(t2.pin, "short")}`],
+  [`${((100 * reality.parser.exact) / reality.parser.total).toFixed(2)}%`, `of commands parse to Lean's exact syntax tree${atPin(reality.parser.pin, "short")}`],
 ];
 if (stdlib.failed !== 0) throw new Error("The roadmap card says 0 failures; the stdlib receipt no longer does.");
 const roadmap = page(

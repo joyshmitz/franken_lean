@@ -141,11 +141,11 @@ fn real_prelude_decodes_class_outputs_instance_order_and_defaults() {
         );
     }
     // `protectedExt` (vendored src/Lean/Modifiers.lean) is decoded too. The pinned
-    // `lean` reports `(protectedExt.getModuleEntries env idx).size` = 611 for
+    // `lean` (v4.36.0) reports `(protectedExt.getModuleEntries env idx).size` = 623 for
     // Init.Prelude, and `isProtected` true for the first five names below and
     // false for the last four.
     assert!(!decoded.uninterpreted.contains(&n("Lean.protectedExt")));
-    assert_eq!(decoded.protected.len(), 611);
+    assert_eq!(decoded.protected.len(), 623);
     for name in [
         "Nat.add",
         "Nat.lt_irrefl",
@@ -621,7 +621,7 @@ fn coe_decl_decode_refuses_anonymous_duplicate_non_name_and_exhausted_rows() {
 fn real_prelude_decodes_the_reducibility_status_the_pin_reports() {
     let decoded = read(blocks()).unwrap();
     assert!(!decoded.uninterpreted.contains(&n("reducibilityCore")));
-    assert_eq!(decoded.reducibility.len(), 1061);
+    assert_eq!(decoded.reducibility.len(), 1133);
     let status = |name: &str| {
         let rows: Vec<_> = decoded
             .reducibility
@@ -643,12 +643,19 @@ fn real_prelude_decodes_the_reducibility_status_the_pin_reports() {
     ] {
         assert_eq!(
             status(name),
-            ReducibilityStatus::ImplicitReducible,
+            ReducibilityStatus::InstanceReducible,
             "{name}"
         );
     }
     assert_eq!(status("inferInstance"), ReducibilityStatus::Reducible);
-    for name in ["id", "OfNat.ofNat", "Nat.lt", "Nat.le"] {
+    for name in ["id", "Nat.lt"] {
+        assert_eq!(
+            status(name),
+            ReducibilityStatus::ImplicitReducible,
+            "{name}"
+        );
+    }
+    for name in ["OfNat.ofNat", "Nat.le"] {
         assert_eq!(status(name), ReducibilityStatus::Semireducible, "{name}");
     }
 }
@@ -724,11 +731,12 @@ fn real_prelude_decodes_the_inline_attribute_kinds() {
         "dite",
         "ite",
         "instDecidableAnd",
+        "instDecidableEqBool",
         "instDecidableOr",
         "cond",
         "Bool.dcond",
-        "Bool.or",
-        "Bool.and",
+        "Bool.Internal.or",
+        "Bool.Internal.and",
         "Option.getD",
     ]
     .map(n)
@@ -1255,17 +1263,16 @@ fn real_core_decodes_its_deprecations() {
     assert_eq!(renamed.text, None);
     assert_eq!(renamed.since.as_deref(), Some("2025-10-26"));
     assert_eq!(find("PUnit.subsingleton").new_name, Some(n("PUnit.ext")));
-    for declaration in ["Lean.reduceBool", "Lean.reduceNat", "Lean.trustCompiler"] {
-        let entry = find(declaration);
-        assert_eq!(entry.new_name, None, "{declaration}");
-        assert_eq!(
-            entry.text.as_deref(),
-            Some(
-                "in-kernel native reduction is deprecated; assert native evaluations with axioms instead"
-            ),
-            "{declaration}"
-        );
-        assert_eq!(entry.since.as_deref(), Some("2026-02-01"), "{declaration}");
+    for (old, replacement) in [
+        ("if_pos", "ite_eq_left"),
+        ("if_neg", "ite_eq_right"),
+        ("dif_pos", "dite_eq_left"),
+        ("dif_neg", "dite_eq_right"),
+    ] {
+        let entry = find(old);
+        assert_eq!(entry.new_name, Some(n(replacement)), "{old}");
+        assert_eq!(entry.text, None, "{old}");
+        assert_eq!(entry.since.as_deref(), Some("2026-07-21"), "{old}");
     }
 }
 
@@ -1526,4 +1533,65 @@ fn eliminator_tags_refuse_bad_names_duplicates_and_private_identity_lookalikes()
     let decoded = read(&lookalike).unwrap();
     assert!(decoded.sparse_cases_on.is_empty());
     assert_eq!(decoded.uninterpreted, [string_zero]);
+}
+
+#[test]
+fn matcher_info_extension_decodes_prelude_and_refuses_malformed_or_duplicate_rows() {
+    use fln_olean::source_extensions::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo};
+    let decoded = read(blocks()).unwrap();
+    assert!(!decoded.uninterpreted.contains(&n(MATCHER_INFO_EXTENSION)));
+    assert!(
+        !decoded.matcher_infos.is_empty(),
+        "prelude.olean must contain Lean.Meta.Match.Extension.extension entries"
+    );
+    let get_d = decoded
+        .matcher_infos
+        .iter()
+        .find(|row| row.matcher == n("Option.getD.match_1"))
+        .or_else(|| decoded.matcher_infos.first())
+        .unwrap();
+    assert!(get_d.num_discrs > 0);
+    assert!(!get_d.alt_infos.is_empty());
+    assert_eq!(get_d.discr_h_names.len(), get_d.num_discrs as usize);
+    if get_d.matcher == n("Option.getD.match_1") {
+        assert_eq!(get_d.num_params, 1);
+        assert_eq!(get_d.num_discrs, 1);
+        assert_eq!(get_d.u_elim_pos, Some(1));
+        assert_eq!(
+            get_d.alt_infos,
+            vec![
+                MatcherAltParamInfo {
+                    num_fields: 1,
+                    num_overlaps: 0,
+                    has_unit_thunk: false,
+                },
+                MatcherAltParamInfo {
+                    num_fields: 0,
+                    num_overlaps: 0,
+                    has_unit_thunk: true,
+                },
+            ]
+        );
+    }
+    // Duplicate entry must be refused as a shape error.
+    let first_block = blocks()
+        .iter()
+        .find(|b| b.name == n(MATCHER_INFO_EXTENSION))
+        .unwrap();
+    let dup = vec![OpaqueExtensionBlock {
+        name: n(MATCHER_INFO_EXTENSION),
+        entries: vec![
+            first_block.entries[0].clone(),
+            first_block.entries[0].clone(),
+        ],
+    }];
+    assert!(!read(&dup).unwrap_err().is_resource());
+    // Non-constructor / wrong-shape payload must be refused.
+    for bad in [Obj::mk_nat(0), inject_name(&n("Bad.match_1"))] {
+        assert!(
+            !read(&one(MATCHER_INFO_EXTENSION, &bad))
+                .unwrap_err()
+                .is_resource()
+        );
+    }
 }

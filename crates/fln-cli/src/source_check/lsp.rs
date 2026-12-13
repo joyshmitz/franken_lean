@@ -165,19 +165,14 @@ impl Checker {
                 return CheckOutcome::Complete(project(
                     uri,
                     text,
-                    &diagnostic(
-                        uri,
-                        text.as_bytes(),
-                        error.primary_offset().map_or(0, |p| p.0),
-                        &error.to_string(),
-                    ),
+                    &header_failure(uri, text.as_bytes(), &error),
                 ));
             }
         }
         let sources = match editor::load(uri, text, documents, SOURCE_RUN_DEFAULT_MAX_BYTES) {
             Ok(sources) => sources,
             Err(error) => {
-                let snapshot = failure(uri, text.as_bytes(), 0, error.class, &error.detail);
+                let snapshot = failure(uri, text.as_bytes(), 0, None, error.class, &error.detail);
                 return CheckOutcome::Complete(project(uri, text, &snapshot));
             }
         };
@@ -581,15 +576,23 @@ fn fault(invariant: &'static str, detail: &str) -> ProjectionSnapshot {
         evidence: None,
     })
 }
-fn diagnostic(uri: &str, source: &[u8], offset: usize, message: &str) -> ProjectionSnapshot {
+fn diagnostic(
+    uri: &str,
+    source: &[u8],
+    offset: usize,
+    end_offset: Option<usize>,
+    message: &str,
+) -> ProjectionSnapshot {
+    let pos = source_position_at(source, offset)
+        .unwrap_or(fln_core::pos::Position { line: 1, column: 0 });
+    let end_pos = end_offset.and_then(|end| source_position_at(source, end));
     ProjectionSnapshot::Complete {
         diagnostics: vec![StructuredDiagnostic {
             // Preserve the entire URI; re-encoding an already escaped path
             // would disconnect this publication from its open document.
             file_name: BoundedText::new(uri.to_owned()),
-            pos: source_position_at(source, offset)
-                .unwrap_or(fln_core::pos::Position { line: 1, column: 0 }),
-            end_pos: None,
+            pos,
+            end_pos,
             severity: Severity::Error,
             error_name: None,
             caption: BoundedText::new(message.to_owned()),
@@ -602,17 +605,44 @@ fn diagnostic(uri: &str, source: &[u8], offset: usize, message: &str) -> Project
         }],
     }
 }
+fn engine_error_end_offset(error: &fln::EngineExecutionError) -> Option<fln_parse::BytePos> {
+    match error {
+        fln::EngineExecutionError::BatchCommand { error, .. } => engine_error_end_offset(error),
+        fln::EngineExecutionError::Frontend(frontend) => frontend.primary_end_offset(),
+        _ => None,
+    }
+}
+
+fn header_failure(
+    uri: &str,
+    source: &[u8],
+    error: &fln_parse::NatDefinitionParseError,
+) -> ProjectionSnapshot {
+    let (class, _, _) = fln::source_check::classify_parse_error(error);
+    let offset = error.primary_offset().map_or(0, |p| p.0);
+    let end_offset = error.primary_end_offset().map(|p| p.0);
+    failure(uri, source, offset, end_offset, class, &error.to_string())
+}
+
 fn failure(
     uri: &str,
     source: &[u8],
     offset: usize,
+    end_offset: Option<usize>,
     class: &'static str,
     detail: &str,
 ) -> ProjectionSnapshot {
     match class {
         "internal-fault" => fault("source-check", detail),
         "resource" | "inconclusive" | "cancelled" => nonanswer(class, detail),
-        _ => diagnostic(uri, source, offset, detail),
+        "capability" => {
+            let detail = match source_position_at(source, offset) {
+                Some(pos) => format!("{uri}:{}:{}: {detail}", pos.line, pos.column),
+                None => detail.to_owned(),
+            };
+            nonanswer(class, &detail)
+        }
+        _ => diagnostic(uri, source, offset, end_offset, detail),
     }
 }
 
@@ -771,7 +801,14 @@ fn check_sources_with_cancel(
                 messages: project(
                     uri,
                     text,
-                    &self::failure(uri, text.as_bytes(), 0, failure.class, &failure.detail),
+                    &self::failure(
+                        uri,
+                        text.as_bytes(),
+                        0,
+                        None,
+                        failure.class,
+                        &failure.detail,
+                    ),
                 ),
                 cache_hit: None,
                 authoritative: false,
@@ -844,29 +881,56 @@ fn check_sources_with_cancel(
             authoritative: false,
         },
         Err(error) => {
-            let offset = match &error {
+            let (offset, end_offset) = match &error {
                 SourceModuleCheckError::Header { module, error } if module == &sources.names[0] => {
-                    error.primary_offset().map_or(0, |p| p.0)
+                    (
+                        error.primary_offset().map_or(0, |p| p.0),
+                        error.primary_end_offset().map(|p| p.0),
+                    )
                 }
                 SourceModuleCheckError::Source {
                     module,
                     error:
-                        fln::SourceCheckError::Command { offset, .. }
-                        | fln::SourceCheckError::Scope { offset, .. },
-                } if module == &sources.names[0] => *offset,
-                _ => 0,
+                        fln::SourceCheckError::Command {
+                            offset,
+                            error: cause,
+                            ..
+                        },
+                } if module == &sources.names[0] => {
+                    let start = cause
+                        .lean_source_diagnostic(fln_parse::BytePos(*offset))
+                        .map_or(*offset, |(at, _, _)| at.0.max(*offset));
+                    let end = cause
+                        .primary_source_offset()
+                        .zip(engine_error_end_offset(cause))
+                        .and_then(|(raw_start, raw_end)| raw_end.0.checked_sub(raw_start.0))
+                        .and_then(|width| start.checked_add(width));
+                    (start, end)
+                }
+                SourceModuleCheckError::Source {
+                    module,
+                    error: fln::SourceCheckError::Scope { offset, .. },
+                } if module == &sources.names[0] => (*offset, None),
+                _ => (0, None),
             };
             let (class, _, _) = error.disposition();
             CheckRunOutcome::Completed {
                 messages: project(
                     uri,
                     text,
-                    &failure(uri, &sources.sources[0], offset, class, &error.to_string()),
+                    &failure(
+                        uri,
+                        &sources.sources[0],
+                        offset,
+                        end_offset,
+                        class,
+                        &error.to_string(),
+                    ),
                 ),
                 cache_hit: None,
                 authoritative: !matches!(
                     class,
-                    "internal-fault" | "resource" | "inconclusive" | "cancelled"
+                    "internal-fault" | "resource" | "inconclusive" | "cancelled" | "capability"
                 ),
             }
         }
@@ -1133,4 +1197,122 @@ fn inspect_sources(
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_routes_capability_to_inconclusive_with_position_and_keeps_rejections_as_errors() {
+        let uri = "file:///tmp/Cap.lean";
+        let source = b"def a : Nat := 1\nset_option foo true\n";
+        let offset = 17; // start of line 2, col 0
+
+        let cap = failure(
+            uri,
+            source,
+            offset,
+            None,
+            "capability",
+            "unknown option `foo`",
+        );
+        match cap {
+            ProjectionSnapshot::Inconclusive(value) => {
+                assert_eq!(value.cause_class, "capability");
+                assert_eq!(
+                    value.detail.text(),
+                    "file:///tmp/Cap.lean:2:0: unknown option `foo`"
+                );
+            }
+            other => panic!("capability must project as Inconclusive, got {other:?}"),
+        }
+
+        for rejection in ["input", "elaboration"] {
+            let err = failure(uri, source, offset, None, rejection, "bad term");
+            match err {
+                ProjectionSnapshot::Complete { diagnostics } => {
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(diagnostics[0].severity, Severity::Error);
+                    assert_eq!(diagnostics[0].pos.line, 2);
+                    assert_eq!(diagnostics[0].pos.column, 0);
+                    assert_eq!(diagnostics[0].end_pos, None);
+                }
+                other => panic!("{rejection} must project as Error diagnostic, got {other:?}"),
+            }
+        }
+
+        let ranged = failure(
+            uri,
+            b"prelude\n#check (1   ]\n",
+            17,
+            Some(21),
+            "input",
+            "unexpected token ']'",
+        );
+        match ranged {
+            ProjectionSnapshot::Complete { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(
+                    diagnostics[0].pos,
+                    fln_core::pos::Position { line: 2, column: 9 }
+                );
+                assert_eq!(
+                    diagnostics[0].end_pos,
+                    Some(fln_core::pos::Position {
+                        line: 2,
+                        column: 13
+                    })
+                );
+            }
+            other => panic!("ranged parse failure must project end_pos, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_failure_classifies_parse_errors_before_projecting() {
+        let uri = "file:///tmp/Header.lean";
+        let source = b"module\npublic import all Foo\n";
+
+        let rejection = fln::source_check::modules::parse_source_header(source).unwrap_err();
+        assert!(matches!(
+            header_failure(uri, source, &rejection),
+            ProjectionSnapshot::Complete { diagnostics }
+                if diagnostics.len() == 1 && diagnostics[0].severity == Severity::Error
+        ));
+
+        let capability = fln_parse::NatDefinitionParseError::GeneratedParser {
+            at: fln_parse::BytePos(7),
+            error: fln_parse::builtin_interpreter::ParserFailure::Description(
+                fln_parse::builtin_interpreter::CompileError::UnresolvedDecl(
+                    "Test.unsupported".to_owned(),
+                ),
+            ),
+        };
+        match header_failure(uri, source, &capability) {
+            ProjectionSnapshot::Inconclusive(value) => {
+                assert_eq!(value.cause_class, "capability");
+                assert!(
+                    value
+                        .detail
+                        .text()
+                        .starts_with("file:///tmp/Header.lean:2:0:"),
+                    "{}",
+                    value.detail.text()
+                );
+            }
+            other => panic!("header capability stop must project as Inconclusive, got {other:?}"),
+        }
+
+        let resource = fln_parse::NatDefinitionParseError::GeneratedParser {
+            at: fln_parse::BytePos(7),
+            error: fln_parse::builtin_interpreter::ParserFailure::Description(
+                fln_parse::builtin_interpreter::CompileError::DepthExceeded("Test.deep".to_owned()),
+            ),
+        };
+        assert!(matches!(
+            header_failure(uri, source, &resource),
+            ProjectionSnapshot::Inconclusive(value) if value.cause_class == "resource"
+        ));
+    }
 }

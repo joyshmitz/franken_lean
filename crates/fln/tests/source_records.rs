@@ -191,7 +191,11 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
          structure SI (A : Type) [d : Dep A] where\n  val : Nat\n\
          class Chain (n : Nat) where\n  ty : Type\n  val : ty\n\
          class Methods (A : Type) where\n  hidden : {x : A} -> Nat\n  visible : (x : A) -> Nat\n\
-         class Semi (A : semiOutParam Type) where\n  val : Nat",
+         class Semi (A : semiOutParam Type) where\n  val : Nat\n\
+         structure Toggle (A : Type) where\n  ordinary : A\n  written (A) : A\n  hidden {A} : A\n  strictValue ⦃A⦄ : A\n  method (A) (x : A) : A\n  shadow (A : Nat) : Nat\n\
+         def entry : Toggle Nat := Toggle.mk 1 2 3 4 (fun x => x) (fun n => n)\n\
+         theorem entry_ok : Toggle.written Nat entry = 2 := rfl\n\
+         theorem method_ok : Toggle.method Nat entry 5 = 5 := rfl",
     );
     for (name, expected) in [
         ("C.val", vec![E, C]),
@@ -205,6 +209,13 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
         ("Methods.hidden", vec![E, C, I]),
         ("Methods.visible", vec![I, C, E]),
         ("Semi.val", vec![E, C]),
+        ("Toggle.mk", vec![I, E, E, E, E, E, E]),
+        ("Toggle.ordinary", vec![I, E]),
+        ("Toggle.written", vec![E, E]),
+        ("Toggle.hidden", vec![I, E]),
+        ("Toggle.strictValue", vec![BinderInfo::StrictImplicit, E]),
+        ("Toggle.method", vec![E, E, E]),
+        ("Toggle.shadow", vec![I, E, E]),
     ] {
         let info = result.engine.environment().find(&n(name)).unwrap();
         let mut ty = &info.constant_val().type_;
@@ -231,6 +242,29 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
             ..
         }
     ));
+}
+
+#[test]
+fn field_binder_overrides_require_header_parameters_and_leave_other_fields_unchanged() {
+    let base = engine();
+    let result = check(
+        &base,
+        "class Evidence (p : Prop) where\n  intro ::\n  holds (p) : p\n\
+         def witnessed {p : Prop} (h : p) : Evidence p := ⟨h⟩\n\
+         theorem useEvidence {p : Prop} [Evidence p] : p := Evidence.holds p",
+    );
+    assert!(result.engine.environment().contains(&n("witnessed")));
+    assert!(result.engine.environment().contains(&n("useEvidence")));
+    let bad = "section\nvariable (A : Type)\nstructure Wrong where\n  x (A) : A\nend";
+    assert!(
+        base.check_source_files(
+            &[bad.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .is_err()
+    );
+    assert!(!base.environment().contains(&n("Wrong")));
 }
 
 #[test]
@@ -396,4 +430,99 @@ fn empty_records_and_checker_resource_stops_remain_distinct() {
         Ok(Outcome::Inconclusive(_))
     ));
     assert!(!base.environment().contains(&n("Choice")));
+}
+
+#[test]
+fn multifield_structure_eta_reduces_recursors_and_no_confusion_end_to_end() {
+    let base = engine();
+    let result = check(
+        &base,
+        r#"
+structure Wrap (w : Nat) where
+  mk ::
+  val : Nat
+
+structure DepPair (n : Nat) where
+  val : Nat
+  eq : val = n
+
+structure Outer (n : Nat) where
+  inner : DepPair n
+  tag : Nat
+
+abbrev WrapZero := Wrap 0
+
+axiom sampleWrap : Wrap 0
+
+theorem wrap_cases_fvar {w : Nat} (x : Wrap w) :
+    Wrap.casesOn (motive := fun _ => Nat) x (fun v => v) = x.val :=
+  rfl
+
+theorem wrap_rec_alias (x : WrapZero) :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) x = x.val :=
+  rfl
+
+theorem wrap_rec_const :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) sampleWrap = sampleWrap.val :=
+  rfl
+
+theorem wrap_rec_app (f : Nat → Wrap 0) (k : Nat) :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) (f k) = (f k).val :=
+  rfl
+
+theorem dep_pair_rec_proj {n : Nat} (o : Outer n) :
+    DepPair.rec (motive := fun _ => Nat) (fun v _ => v) o.inner = o.inner.val :=
+  rfl
+
+def wrapNoConfType (P : Prop) {w : Nat} (x y : Wrap w) : Prop :=
+  Wrap.casesOn (motive := fun _ => Prop) x (fun a =>
+    Wrap.casesOn (motive := fun _ => Prop) y (fun b => (a = b → P) → P))
+
+theorem wrap_no_conf_apply {w : Nat} (x y : Wrap w)
+    (h : wrapNoConfType (x.val = y.val) x y) : x.val = y.val :=
+  h (fun h' => h')
+"#,
+    );
+    assert_eq!(result.theorems, 7);
+}
+
+#[test]
+fn prop_recursive_and_indexed_single_ctor_types_do_not_structure_eta_reduce() {
+    let base = engine();
+    for source in [
+        r#"
+structure SProp (P : Prop) : Prop where
+  h : P
+
+theorem sprop_no_eta {P : Prop} (x : SProp P) :
+    SProp.rec (motive := fun _ => Nat) (fun _ => 42) x = 42 :=
+  rfl
+"#,
+        r#"
+inductive Loop where
+  | mk : Loop → Loop
+
+theorem loop_no_eta (x : Loop) :
+    Loop.rec (motive := fun _ => Nat) (fun _ _ => 7) x = 7 :=
+  rfl
+"#,
+        r#"
+inductive Tag : Nat → Type where
+  | mk : (n : Nat) → Tag n
+
+theorem tag_no_eta (n : Nat) (x : Tag n) :
+    Tag.rec (motive := fun _ _ => Nat) (fun _ => 7) x = 7 :=
+  rfl
+"#,
+    ] {
+        let outcome = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(
+            !matches!(outcome, Ok(Outcome::Complete(_))),
+            "unexpectedly accepted non-eta case:\n{source}"
+        );
+    }
 }

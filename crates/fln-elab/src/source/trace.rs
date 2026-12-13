@@ -154,16 +154,22 @@ pub fn elaborate_definition(
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.traces.enable();
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers =
+        !(context.source_scope.exports_declaration() && !context.source_scope.expose_definitions);
     context.native = scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     let traces = context.observations()?;
+    let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ObservedDeclaration {
         candidate: ElaboratedDeclaration {
             declaration,
             auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
             auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
             equation_info: context.equation_info.take(),
+            matchers,
+            compiled_value,
+            compiled_sunfold,
             local_functions,
             irreducible: context.well_founded_definition,
             noncomputable: context.noncomputable_definition,
@@ -199,6 +205,8 @@ pub fn elaborate_example_with_auxiliaries(
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.native = scope.native.clone();
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers = true;
+    context.inline_matcher_as_auxiliary = true;
     context.traces.enable();
     let declaration = scope::example_in_context(syntax, name, &mut context)?;
     let traces = context.observations()?;
@@ -406,7 +414,7 @@ impl Context {
         self.infos.push(SourceTrace {
             at,
             content: TraceContent::Info(message),
-            scope: self.source_scope.clone(),
+            scope: self.source_scope.as_ref().clone(),
         });
         Ok(())
     }
@@ -497,7 +505,7 @@ impl Context {
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
             content: TraceContent::Message(message),
-            scope: self.source_scope.clone(),
+            scope: self.source_scope.as_ref().clone(),
         })
     }
 
@@ -685,7 +693,7 @@ impl Context {
         }
         // The goals print under the options in force at the trace, a `set_option … in` around
         // the tactic included: they decide how the pin's `ppGoal` prints them.
-        let mut scope = self.source_scope.clone();
+        let mut scope = self.source_scope.as_ref().clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
@@ -727,7 +735,7 @@ impl Context {
             }
         }
         block.locals = locals;
-        let mut scope = self.source_scope.clone();
+        let mut scope = self.source_scope.as_ref().clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at,

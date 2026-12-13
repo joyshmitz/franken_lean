@@ -170,6 +170,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.split",
+        Bool(true),
+        "Lean/Meta/Tactic/SplitIf.lean:131",
+        Honored,
+    ),
+    row(
         "bootstrap.genMatcherCode",
         Bool(true),
         "Lean/Meta/Match/Match.lean:1076",
@@ -205,6 +211,13 @@ pub const ROWS: &[Row] = &[
         "tactic.skipAssignedInstances",
         Bool(true),
         "Lean/Meta/Tactic/Util.lean:176",
+        Honored,
+    ),
+    // Read by `cases` and `induction` custom-eliminator selection (`tactics/eliminate.rs`).
+    row(
+        "tactic.customEliminators",
+        Bool(true),
+        "Lean/Elab/Tactic/Induction.lean:23",
         Honored,
     ),
     // Read by the elaborator's monad-lift coercion (`coercions/monad.rs`).
@@ -683,6 +696,12 @@ pub const ROWS: &[Row] = &[
         "trace.Meta.Tactic.simp.rewrite",
         Bool(false),
         "Lean/Meta/Tactic/Simp.lean:29",
+        Honored,
+    ),
+    row(
+        "trace.split.failure",
+        Bool(false),
+        "Lean/Meta/Tactic/Split.lean:387",
         Honored,
     ),
 ];
@@ -1164,10 +1183,12 @@ mod tests {
                 "bootstrap.inductiveCheckResultingUniverse",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
+                "backward.split",
                 "checkBinderAnnotations",
                 "allowUnsafeReducibility",
                 "simprocs",
                 "tactic.skipAssignedInstances",
+                "tactic.customEliminators",
                 "autoLift",
                 "eval.derive.repr",
                 "stderrAsMessages",
@@ -1214,7 +1235,8 @@ mod tests {
                 "pp.explicit",
                 "pp.proofs",
                 "trace.Meta.Tactic.simp.discharge",
-                "trace.Meta.Tactic.simp.rewrite"
+                "trace.Meta.Tactic.simp.rewrite",
+                "trace.split.failure"
             ]
         );
     }

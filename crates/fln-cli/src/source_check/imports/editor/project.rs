@@ -14,9 +14,9 @@ impl Library {
         library_module_is_buildable(module, &self.roots, self.globs.as_deref())
     }
 }
-pub(super) struct Project {
-    pub(super) root: PathBuf,
-    pub(super) config: PathBuf,
+pub(in crate::source_check) struct Project {
+    pub(in crate::source_check) root: PathBuf,
+    pub(in crate::source_check) config: PathBuf,
     libraries: Vec<Library>,
 }
 fn exists(path: &Path) -> Result<bool, Failure> {
@@ -71,7 +71,7 @@ fn module_name(parts: impl IntoIterator<Item = String>) -> Result<Name, Failure>
     Ok(Name::from_components(parts.iter().map(String::as_str)))
 }
 impl Project {
-    pub(super) fn discover(entry: &Path) -> Result<Option<(Self, Name)>, Failure> {
+    pub(in crate::source_check) fn discover(entry: &Path) -> Result<Option<(Self, Name)>, Failure> {
         for (depth, root) in entry
             .parent()
             .into_iter()
@@ -94,12 +94,7 @@ impl Project {
             }
             let bytes =
                 read_bounded(&config, 64 * 1024, "editor Lake configuration").map_err(|error| {
-                    Failure {
-                        class: error.class(),
-                        detail: error.to_string(),
-                        authority: false,
-                        exit: error.exit_code(),
-                    }
+                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
                 })?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| Failure::input("editor Lake configuration is not UTF-8"))?;
@@ -174,7 +169,10 @@ impl Project {
         }
         Ok(None)
     }
-    pub(super) fn source_root(&self, name: &Name) -> Result<Option<&Path>, Failure> {
+    pub(in crate::source_check) fn source_root(
+        &self,
+        name: &Name,
+    ) -> Result<Option<&Path>, Failure> {
         let mut found: Option<&Path> = None;
         for library in &self.libraries {
             if library.contains(name) {

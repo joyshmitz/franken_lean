@@ -685,11 +685,9 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(directory.join("NativeBaseIOTaskModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = directory.join("NativeBaseIOTaskModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(directory.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -753,16 +751,16 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
             "ST.Prim.mkRef",
             "ST.Prim.Ref.get",
             "ST.Prim.Ref.put",
+            "ST.Prim.Ref.take",
+            "ST.Prim.Ref.swap",
         ])
         .map(name)
         .collect();
     let mut prototypes = IrModule::default();
     for relative in ["Init/Core.ir", "Init/System/ST.ir", "Init/System/IO.ir"] {
-        let imported = crate::decode_ir_artifact(
-            &std::fs::read(library.join(relative)).unwrap(),
-            32 * 1024 * 1024,
-        )
-        .unwrap();
+        let path = library.join(relative);
+        let bytes = std::fs::read(&path).unwrap();
+        let imported = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         prototypes
             .decls
             .extend(imported.decls.into_iter().filter(|declaration| {
@@ -788,6 +786,7 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
         "baseIOBindTask",
         "baseIOShared",
         "baseIOPipeline",
+        "baseIOModify",
         "baseIOObserve",
         "baseIOCallable",
         "baseIOBoundCallable",
@@ -852,6 +851,17 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
             .unwrap_or_else(|error| {
                 panic!("{target} {value}, prototypes={include_prototypes}: {error}; {directory:?}")
             });
+            let required: &[&str] = match target {
+                "baseIOPipeline" => &["extern:ST.Prim.Ref.swap"],
+                "baseIOModify" => &["extern:ST.Prim.Ref.take", "extern:ST.Prim.Ref.put"],
+                _ => &[],
+            };
+            for operation in required {
+                assert!(
+                    compiled.native_externs().iter().any(|row| row == operation),
+                    "{target} {value}, prototypes={include_prototypes}: missing {operation}"
+                );
+            }
             exercised.extend(compiled.native_externs().iter().cloned());
             arrays_reference::assert_nat_replay(&compiled, expected);
             assert!(
